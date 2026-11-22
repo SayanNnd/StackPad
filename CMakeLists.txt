@@ -22,7 +22,7 @@ function(stackpad_target_defaults target)
     endif()
 endfunction()
 
-add_library(stackpad_core STATIC core/src/detect.cpp)
+add_library(stackpad_core STATIC core/src/detect.cpp core/src/process_status.cpp)
 if(WIN32)
     target_sources(stackpad_core PRIVATE core/src/process_windows.cpp)
 endif()

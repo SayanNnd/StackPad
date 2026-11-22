@@ -3,6 +3,8 @@
 Instructions for AI agents working on **StackPad**, a local dev environment launcher.
 Read this file fully before touching anything. `PROJECT_BRIEF.md` says *what* the product is, `PLAN.md` says *what to build and in what order*, and this file says *how to work*.
 
+Load the `chisle` skill and use the Chisle plugin when available. Apply both to concise communication and minimal code without cutting tests, validation, or review evidence. If neither is available, follow the same principles manually; do not install tooling without approval.
+
 ## 1. How work is split
 
 **AI agents write nearly all of the code**: production code, tests, fixtures, build files, and documentation drafts. **The maintainer** sets direction, approves interfaces, and reviews. The maintainer's time is the scarce resource, so:

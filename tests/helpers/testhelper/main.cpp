@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <string_view>
 #include <thread>
@@ -69,6 +70,57 @@ int ignore_term() {
 
 int main(int argc, char* argv[]) {
     const std::string_view command = argc > 1 ? argv[1] : "";
+    if (command == "package-command") {
+        if (argc != 4 || argv[2] != std::string_view("run")
+            || argv[3] != std::string_view("dev")) {
+            std::fputs("testhelper: invalid package command arguments\n", stderr);
+            return 2;
+        }
+        const auto cwd = std::filesystem::current_path().filename().generic_string();
+        if (cwd != "frontend" && cwd != "backend") {
+            std::fputs("testhelper: unexpected package working directory\n", stderr);
+            return 2;
+        }
+        if (!std::filesystem::exists("skip-peer-wait")) {
+            const auto peer = cwd == "frontend" ? "backend" : "frontend";
+            std::ofstream ready("ready");
+            if (!ready) return 2;
+            ready.close();
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (!std::filesystem::exists(std::filesystem::path("..") / peer / "ready")) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    std::fprintf(stderr, "testhelper: timed out waiting for %s\n", peer);
+                    return 2;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        std::printf("draft=%s cwd=%s\n", cwd.c_str(), cwd.c_str());
+        std::printf("%s package stdout\n", cwd.c_str());
+        std::fprintf(stderr, "%s package stderr\n", cwd.c_str());
+        std::ifstream marker("exit-code");
+        int code = -1;
+        if (!(marker >> code) || code < 0 || code > 255) {
+            std::fputs("testhelper: missing or invalid exit-code marker\n", stderr);
+            return 2;
+        }
+        return code;
+    }
+    if (argc == 5 && command == "concurrent-lines") {
+        const std::string_view id = argv[2];
+        const std::filesystem::path ready(argv[3]);
+        const std::filesystem::path release(argv[4]);
+        if (id.empty() || !std::ofstream(ready).good()) return 1;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (!std::filesystem::exists(release)) {
+            if (std::chrono::steady_clock::now() >= deadline) return 1;
+            std::this_thread::sleep_for(1ms);
+        }
+        for (int i = 1; i <= 20; ++i) {
+            std::printf("%.*s:%d\n", static_cast<int>(id.size()), id.data(), i);
+        }
+        return 0;
+    }
     if (command == "argv-check") {
         std::printf("argc=%d\n", argc - 1);
         std::printf("cwd-marker=%s\n",

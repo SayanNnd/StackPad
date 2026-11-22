@@ -105,10 +105,10 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 4: Several processes at once
 
-- [ ] **4.1 [A] Run two instances concurrently** without mixing: each line carries its instance id; order within one instance is preserved.
-- [ ] **4.2 [A] Instance state machine:** `Idle, Starting, Running, Exited(code), Stopped, Failed`. Acceptance: transition table tested, invalid transitions rejected, and an intentional stop of an active run reports `Stopped` without losing its exit details.
-- [ ] **4.3 [A] One instance failing does not affect the others.**
-- [ ] **4.4 [A] `stackpad-cli run-project <path>`:** detect, then start all proposed instances with labeled output.
+- [x] **4.1 [A] Run two instances concurrently** without mixing: each line carries its instance id; order within one instance is preserved.
+- [x] **4.2 [A] Instance state machine:** `Idle, Starting, Running, Exited(code), Stopped, Failed`. Acceptance: transition table tested, invalid transitions rejected, and an intentional stop of an active run reports `Stopped` without losing its exit details.
+- [x] **4.3 [A] One instance failing does not affect the others.**
+- [x] **4.4 [A] `stackpad-cli run-project <path>`:** detect, then start all proposed instances with labeled output.
 
 ---
 

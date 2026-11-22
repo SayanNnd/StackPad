@@ -16,6 +16,7 @@
 #include <system_error>
 #include <thread>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -389,6 +390,170 @@ TEST_CASE("Windows backend delivers live, complete stdout and stderr lines",
     CHECK(stderr_lines == expected_stderr);
 }
 
+TEST_CASE("Windows backend keeps concurrent instance output separate and ordered",
+          "[process][windows][callbacks]") {
+    TemporaryFixture fixture(true);
+    const auto ready_one = fixture.working_directory() / "one.ready";
+    const auto ready_two = fixture.working_directory() / "two.ready";
+    const auto release = fixture.working_directory() / "release";
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::pair<stackpad::InstanceId, std::string>> lines;
+    std::vector<stackpad::InstanceId> exits;
+    auto backend = stackpad::makeProcessBackend();
+
+    const auto make_instance = [&](std::string id, const std::filesystem::path& ready) {
+        auto instance = launch_check_instance(fixture.working_directory());
+        instance.id = id;
+        instance.command.args = {"concurrent-lines", id, ready.filename().string(),
+                                 release.filename().string()};
+        return instance;
+    };
+    const auto callbacks = [&] {
+        return stackpad::ProcessCallbacks{
+            [&](const stackpad::InstanceId& callback_id, const stackpad::LogLine& line) {
+                {
+                    std::lock_guard lock(mutex);
+                    lines.emplace_back(callback_id, line.text);
+                }
+                changed.notify_all();
+            },
+            [&](const stackpad::InstanceId& callback_id, stackpad::ProcessExit) {
+                {
+                    std::lock_guard lock(mutex);
+                    exits.push_back(callback_id);
+                }
+                changed.notify_all();
+            }};
+    };
+
+    auto started_one = backend->start(make_instance("instance-one", ready_one), callbacks());
+    REQUIRE(started_one.has_value());
+    auto run_one = std::move(*started_one);
+    auto started_two = backend->start(make_instance("instance-two", ready_two), callbacks());
+    REQUIRE(started_two.has_value());
+    auto run_two = std::move(*started_two);
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while ((!std::filesystem::exists(ready_one) || !std::filesystem::exists(ready_two)) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE(std::filesystem::exists(ready_one));
+    REQUIRE(std::filesystem::exists(ready_two));
+    std::ofstream(release).put('\n');
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return exits.size() == 2; }));
+    }
+
+    CHECK(backend->stop(*run_one).has_value());
+    CHECK(backend->stop(*run_two).has_value());
+    std::vector<std::string> one_lines;
+    std::vector<std::string> two_lines;
+    {
+        std::lock_guard lock(mutex);
+        CHECK(lines.size() == 40);
+        for (const auto& [id, text] : lines) {
+            if (id == "instance-one") one_lines.push_back(text);
+            else if (id == "instance-two") two_lines.push_back(text);
+            else FAIL("unexpected instance id: " << id);
+        }
+    }
+    std::vector<std::string> expected_one;
+    std::vector<std::string> expected_two;
+    for (int i = 1; i <= 20; ++i) {
+        expected_one.push_back("instance-one:" + std::to_string(i));
+        expected_two.push_back("instance-two:" + std::to_string(i));
+    }
+    CHECK(one_lines == expected_one);
+    CHECK(two_lines == expected_two);
+}
+
+TEST_CASE("Windows backend isolates a failed instance from a blocked survivor",
+          "[process][windows][callbacks]") {
+    TemporaryFixture fixture(true);
+    const auto ready = fixture.working_directory() / "survivor.ready";
+    const auto release = fixture.working_directory() / "survivor.release";
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::pair<stackpad::InstanceId, stackpad::ProcessExit>> exits;
+    std::vector<std::pair<stackpad::InstanceId, std::string>> lines;
+    auto backend = stackpad::makeProcessBackend();
+    const auto callbacks = [&] {
+        return stackpad::ProcessCallbacks{
+            [&](const stackpad::InstanceId& id, const stackpad::LogLine& line) {
+                {
+                    std::lock_guard lock(mutex);
+                    lines.emplace_back(id, line.text);
+                }
+                changed.notify_all();
+            },
+            [&](const stackpad::InstanceId& id, stackpad::ProcessExit exit) {
+                {
+                    std::lock_guard lock(mutex);
+                    exits.emplace_back(id, exit);
+                }
+                changed.notify_all();
+            }};
+    };
+
+    auto survivor = launch_check_instance(fixture.working_directory());
+    survivor.id = "survivor";
+    survivor.command.args = {"concurrent-lines", survivor.id, ready.filename().string(),
+                             release.filename().string()};
+    auto started_survivor = backend->start(survivor, callbacks());
+    REQUIRE(started_survivor.has_value());
+    auto survivor_run = std::move(*started_survivor);
+
+    const auto ready_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!std::filesystem::exists(ready) &&
+           std::chrono::steady_clock::now() < ready_deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE(std::filesystem::exists(ready));
+
+    auto failing = launch_check_instance(fixture.working_directory());
+    failing.id = "failing";
+    failing.command.args = {"exit", "7"};
+    auto started_failing = backend->start(failing, callbacks());
+    REQUIRE(started_failing.has_value());
+    auto failing_run = std::move(*started_failing);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] {
+            return std::any_of(exits.begin(), exits.end(), [](const auto& entry) {
+                return entry.first == "failing";
+            });
+        }));
+        REQUIRE(exits.size() == 1);
+        CHECK(exits.front().second.code == 7);
+        CHECK(exits.front().second.cause == stackpad::ProcessExitCause::Unrequested);
+        CHECK(lines.empty());
+    }
+
+    std::ofstream(release).put('\n');
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return exits.size() == 2; }));
+    }
+    CHECK(backend->stop(*failing_run).has_value());
+    CHECK(backend->stop(*survivor_run).has_value());
+    {
+        std::lock_guard lock(mutex);
+        REQUIRE(exits.size() == 2);
+        CHECK(exits[1].first == "survivor");
+        CHECK(exits[1].second.code == 0);
+        CHECK(exits[1].second.cause == stackpad::ProcessExitCause::Unrequested);
+        REQUIRE(lines.size() == 20);
+        for (int i = 1; i <= 20; ++i) {
+            CHECK(lines[static_cast<std::size_t>(i - 1)].first == "survivor");
+            CHECK(lines[static_cast<std::size_t>(i - 1)].second ==
+                  "survivor:" + std::to_string(i));
+        }
+    }
+}
+
 TEST_CASE("Windows backend reports an unrequested exit once and finished stop is a no-op",
           "[process][windows][callbacks]") {
     TemporaryFixture fixture;
@@ -521,4 +686,55 @@ TEST_CASE("Windows backend reports the actual exit code for a forced stop",
         CHECK(exits.front().cause == stackpad::ProcessExitCause::RequestedStop);
     }
     CloseHandle(process);
+}
+
+TEST_CASE("InstanceStatus applies actual backend intentional-stop details",
+          "[process][windows][status]") {
+    TemporaryFixture fixture;
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"ignore-term"};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool ready = false;
+    std::optional<stackpad::ProcessExit> exit;
+    auto backend = stackpad::makeProcessBackend();
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            if (line.text == "ready") {
+                {
+                    std::lock_guard lock(mutex);
+                    ready = true;
+                }
+                changed.notify_all();
+            }
+        },
+        [&](const stackpad::InstanceId&, stackpad::ProcessExit result) {
+            {
+                std::lock_guard lock(mutex);
+                exit = result;
+            }
+            changed.notify_all();
+        }
+    });
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+    stackpad::InstanceStatus status;
+    REQUIRE(status.transitionTo(stackpad::InstanceState::Starting));
+    REQUIRE(status.transitionTo(stackpad::InstanceState::Running));
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return ready; }));
+    }
+    REQUIRE(backend->stop(*run).has_value());
+    {
+        std::lock_guard lock(mutex);
+        REQUIRE(exit.has_value());
+        REQUIRE(exit->cause == stackpad::ProcessExitCause::RequestedStop);
+        REQUIRE(status.transitionTo(stackpad::InstanceState::Stopped, *exit));
+    }
+    CHECK(status.state() == stackpad::InstanceState::Stopped);
+    REQUIRE(status.exit().has_value());
+    CHECK(status.exit()->code == exit->code);
+    CHECK(status.exit()->forced == exit->forced);
+    CHECK(status.exit()->cause == exit->cause);
 }

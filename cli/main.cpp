@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -55,6 +56,81 @@ int run(bool validCommand, const std::filesystem::path& path) {
 }
 
 #ifdef _WIN32
+struct RunningCommand {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool exited = false;
+    std::uint32_t exitCode = 1;
+    std::unique_ptr<stackpad::ProcessHandle> token;
+};
+
+int runProject(int argc, wchar_t* argv[]) {
+    if (argc != 3) {
+        std::cerr << "Usage: stackpad-cli run-project <directory>\n";
+        return 2;
+    }
+    const std::filesystem::path root(argv[2]);
+    std::error_code error;
+    if (!std::filesystem::is_directory(root, error) || error) {
+        std::cerr << "Invalid or missing directory: " << pathText(root) << '\n';
+        return 2;
+    }
+
+    stackpad::Detector detector;
+    auto drafts = detector.suggestInstances(root);
+    if (drafts.empty()) {
+        std::cerr << "No runnable project drafts found in: " << pathText(root) << '\n';
+        return 1;
+    }
+
+    std::unordered_map<std::string, std::size_t> names;
+    for (const auto& draft : drafts) ++names[draft.name];
+    auto backend = stackpad::makeProcessBackend();
+    std::mutex outputMutex;
+    std::vector<RunningCommand> runs(drafts.size());
+    bool failed = false;
+    for (std::size_t i = 0; i < drafts.size(); ++i) {
+        auto& instance = drafts[i];
+        instance.id = "cli-project-" + std::to_string(i);
+        const auto label = names[instance.name] == 1
+            ? instance.name
+            : instance.name + " (" + pathText(instance.workingDir.lexically_relative(root)) + ")";
+        auto& run = runs[i];
+        auto started = backend->start(instance, {
+            [label, &outputMutex](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+                std::lock_guard lock(outputMutex);
+                auto& stream = line.stream == stackpad::OutputStream::Stdout ? std::cout : std::cerr;
+                stream << '[' << label << "] " << line.text << '\n' << std::flush;
+            },
+            [&run](const stackpad::InstanceId&, stackpad::ProcessExit result) {
+                {
+                    std::lock_guard lock(run.mutex);
+                    run.exitCode = result.code;
+                    run.exited = true;
+                }
+                run.changed.notify_one();
+            }});
+        if (!started) {
+            std::lock_guard lock(outputMutex);
+            std::cerr << '[' << label << "] Could not start command: " << started.error().message() << '\n';
+            failed = true;
+            continue;
+        }
+        run.token = std::move(*started);
+    }
+
+    for (auto& run : runs) {
+        if (!run.token) continue;
+        {
+            std::unique_lock lock(run.mutex);
+            run.changed.wait(lock, [&] { return run.exited; });
+        }
+        if (run.exitCode != 0) failed = true;
+        run.token.reset();
+    }
+    return failed ? 1 : 0;
+}
+
 std::string utf8(const wchar_t* value) {
     const int size = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
     if (size <= 1) return {};
@@ -112,6 +188,7 @@ int runCommand(int argc, wchar_t* argv[]) {
 #ifdef _MSC_VER
 int wmain(int argc, wchar_t* argv[]) {
     if (argc > 1 && std::wstring_view(argv[1]) == L"run") return runCommand(argc, argv);
+    if (argc > 1 && std::wstring_view(argv[1]) == L"run-project") return runProject(argc, argv);
     return run(argc == 3 && argv[1] == std::wstring_view(L"detect"),
                argc > 2 ? std::filesystem::path(argv[2]) : std::filesystem::path{});
 }
@@ -119,6 +196,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
     if (argc > 1 && std::string_view(argv[1]) == "run") {
         std::cerr << "stackpad-cli run is supported on Windows only\n";
+        return 2;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "run-project") {
+        std::cerr << "stackpad-cli run-project is supported on Windows only\n";
         return 2;
     }
     return run(argc == 3 && std::string_view(argv[1]) == "detect",
