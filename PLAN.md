@@ -1,0 +1,236 @@
+# PLAN.md
+
+Build plan for **StackPad**, a local dev environment launcher.
+Workflow: see `AGENTS.md` (TDD + subagents). Product details: `PROJECT_BRIEF.md`.
+
+**Stack:** C++23, Qt 6.11+ (Qt Quick), CMake 3.28+ and Ninja. **Windows x64 first** with MSVC 2022; Linux later.
+**Who does what:** `[A]` = AI agent cycle (Test Author, Implementer, Reviewer, Explainer). `[M]` = maintainer action (approval, a manual check, or supplying something only they have). Almost everything is `[A]`.
+**Task size:** each task is reviewable in about 30-60 minutes. If it feels bigger, split it.
+
+---
+
+## Decisions (already made)
+
+| # | Decision |
+|---|---|
+| ADR-001 | C++23 core with no Qt dependency; Qt 6 (Qt Quick/QML) for the GUI; CMake build |
+| ADR-002 | Projects saved in one central JSON file: `%APPDATA%\stackpad\projects.json` (Linux later: `~/.config/stackpad/projects.json`) |
+| ADR-003 | Exit code is authoritative for "failed". Keyword matching (`error`, `ERR!`, `Traceback`) only marks log lines as error-looking for display |
+| ADR-004 | Closing the app always stops all instances (confirmation if any are running). Detaching can be a later option |
+| ADR-005 | First stacks: plain Node (`package.json` scripts), Vite, Expo. Others after the MVP |
+| ADR-006 | MVP = Phases 1-13 (core + Qt GUI). Sharing outside the network and the `.env` editor are post-MVP |
+| ADR-007 | Windows first; Linux backend after the MVP behind the same `ProcessBackend` interface |
+| [ADR-008](docs/adr/008-mit-license.md) | MIT license for StackPad's own code |
+| [ADR-009](docs/adr/009-windows-toolchain.md) | MSVC 2022 x64 with the matching Qt kit from the Qt Online Installer; Qt 6.11 minimum, 6.11.3 verified locally |
+| [ADR-010](docs/adr/010-log-file-cap.md) | 20 MB cap on each instance log file; add a truncation marker if capped |
+
+## Project structure
+
+One CMake project. `stackpad-cli` and the Qt app (`stackpad`) both link to `stackpad_core`; neither depends on the other. Core, CLI, and Catch2 tests build without Qt. Add directories as their phases need them, not all at once.
+
+```text
+StackPad/
+├── CMakeLists.txt
+├── core/
+│   ├── include/stackpad/     # Public contracts and data types
+│   ├── src/                  # detect, process, logstore, store, urlscan, classify, session
+│   │   └── process/         # Win32 launch, pipes, Job Objects, stop, metrics
+│   └── tests/                # Catch2 unit and process integration tests
+├── cli/                      # stackpad-cli; core acceptance harness
+├── app/
+│   ├── main.cpp              # Wires up Qt and owns app services
+│   ├── viewmodels/           # ProjectList, AddProject, Project, Log
+│   ├── qml/
+│   │   ├── Main.qml          # Shared sidebar, search, and status bar
+│   │   ├── Theme.qml         # Colors, typography, spacing, and radii
+│   │   ├── components/      # Shared buttons, badges, pills, cards, and tabs
+│   │   ├── screens/         # Projects, Add Project, Project Detail
+│   │   ├── panels/          # Instance Logs, Settings, Environment, and Expo
+│   │   └── dialogs/         # Quit confirmation
+│   └── tests/                # Qt Test and Qt Quick Test
+├── tests/
+│   ├── fixtures/             # Sample project folders and captured logs
+│   └── helpers/testhelper/    # Compiled process fixture
+└── docs/
+    ├── adr/                  # Architecture decisions
+    ├── proposals/            # Interface proposals
+    └── review-notes/         # One note per finished task
+```
+
+Core `Session` coordinates one project. App-level code owns active sessions independently of screens, so destroying a view cannot stop its processes. C++ view-models marshal core events to the UI thread; QML handles layout, bindings, and styling.
+
+The [Figma reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) maps to three screens plus states and a dialog. Projects and its empty state share a screen. Project Detail shares one instance inspector across Logs, Settings, and Environment; Expo and stopped are detail states. Split view reuses the log panel twice. Use 1440×900 as a visual reference, not a fixed window size. Confirm standalone Logs and Settings destinations and folder drag-and-drop at the UI gate; the mockup alone does not add scope. Use **StackPad** as the product name.
+
+---
+
+## Phase 0: Setup decisions
+
+- [x] **0.1 [M] Confirm license, Windows toolchain and Qt setup, and the log file cap.** Agents record the decisions as ADRs in `docs/adr/`.
+- [ ] **0.2 [A] Create the repo skeleton:** folders from `AGENTS.md` section 3, `.gitignore`, `README.md` stub, license file.
+
+---
+
+## Phase 1: Foundation
+
+Goal: a working build and test loop, and approved module contracts.
+
+- [ ] **1.1 [A] CMake scaffold + Catch2 + `ctest`.** Targets: `stackpad_core` (library), `stackpad_core_tests`, `testhelper`. Acceptance: one trivial test runs through `ctest`; strict warnings on (`-Wall -Wextra` or `/W4`); C++23 enabled; commands filled into `AGENTS.md` section 8.
+- [ ] **1.2 [A] `testhelper` program** (one small C++ file) with subcommands: `print-lines <n>` (stdout and stderr), `exit <code>`, `slow-output` (a line every 100 ms), `spawn-grandchild` (starts a sleeping child and prints its pid), `ignore-term` (survives graceful stop until force-killed). Acceptance: each subcommand has a test.
+- [ ] **1.3 [A] Interface gate: Architect drafts the headers** in `core/include/stackpad/`: `Project`, `Instance` (name, working dir, command, flags, env vars, optional URL), `DetectedStack`, `InstanceState`, and contracts for `Detector`, `ProcessBackend`, `LogStore`, `ProjectStore`, `UrlScanner`, `LineClassifier`, `Session`.
+- [ ] **1.4 [M] Approve or request changes to the headers.** Headers are frozen after approval.
+- [ ] **1.5 [A] Header compile check:** every public header compiles standalone and the data structs can be constructed.
+
+---
+
+## Phase 2: Stack detection (no processes)
+
+- [ ] **2.1 [A] Fixtures** in `tests/fixtures/`: small realistic project layouts: `vite-react`, `plain-node-api`, `expo-app`, `monorepo-front-back` (frontend and backend subfolders), `empty`, `unknown`. Only files detection reads. *(Optional [M]: add one or two real projects as extra fixtures, secrets stripped.)*
+- [ ] **2.2 [A] Detect one folder's stack** from `package.json`: Node, Vite (dependency or script), Expo (`expo` dependency or `app.json`). Acceptance: each fixture returns the expected stack and suggested run command.
+- [ ] **2.3 [A] Package manager detection** from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`), npm as default.
+- [ ] **2.4 [A] Scan subfolders and propose instances.** `monorepo-front-back` yields two instances with working dirs; depth limit 2; skip `node_modules`, `.git`, build dirs.
+- [ ] **2.5 [A] Robustness:** malformed JSON, missing scripts, unreadable or empty folders, paths with spaces. Returns "unknown" or an error value, never crashes.
+- [ ] **2.6 [A] Tiny CLI `stackpad-cli detect <path>`** that prints the result.
+
+---
+
+## Phase 3: Running one process (Windows backend)
+
+- [ ] **3.1 [A] `ProcessBackend::start` (Windows):** `CreateProcess` with redirected pipes, a given working directory and env vars; returns a handle. Acceptance: process runs in the right directory; env vars arrive.
+- [ ] **3.2 [A] Stream output line by line** via callback, stdout and stderr tagged separately; handles `\r\n` and `\n`; no mid-line splits; the partial last line is flushed on exit.
+- [ ] **3.3 [A] Exit detection:** exit code, and whether the process was force-terminated. Acceptance: `testhelper exit 3` yields 3.
+- [ ] **3.4 [A] Command resolution:** `npm`, `pnpm`, `yarn` resolve to their `.cmd` launchers (or run via `cmd.exe /c`) without quoting bugs; paths with spaces work.
+- [ ] **3.5 [A] `stackpad-cli run <cmd>`** prints labeled output (`[name] line`).
+
+---
+
+## Phase 4: Several processes at once
+
+- [ ] **4.1 [A] Run two instances concurrently** without mixing: each line carries its instance id; order within one instance is preserved.
+- [ ] **4.2 [A] Instance state machine:** `Idle, Starting, Running, Exited(code), Failed`. Acceptance: transition table tested, invalid transitions rejected.
+- [ ] **4.3 [A] One instance failing does not affect the others.**
+- [ ] **4.4 [A] `stackpad-cli run-project <path>`:** detect, then start all proposed instances with labeled output.
+
+---
+
+## Phase 5: Log files
+
+- [ ] **5.1 [A] `LogStore` writes one file per instance** under a logs directory, named by project, instance and start time.
+- [ ] **5.2 [A] Timestamp and stream tag per line** in the file; the in-memory callback is unaffected.
+- [ ] **5.3 [A] Size cap and truncation marker** per the decision in Phase 0.
+- [ ] **5.4 [A] Secret safety:** env var values never appear in log headers or metadata.
+
+---
+
+## Phase 6: Clean stop (hardest part, review carefully)
+
+- [ ] **6.1 [A] Assign each instance to its own Job Object** with kill-on-close, started in a new process group. Acceptance: the instance and its children are in that job; two instances are in different jobs.
+- [ ] **6.2 [A] Graceful-stop spike:** try Ctrl+Break to the process group from a console-less GUI-style host, measure what works, and record the chosen mechanism and fallback in an ADR. Acceptance: ADR written, a test proves the chosen mechanism.
+- [ ] **6.3 [A] `stop(instance)`:** graceful stop, wait a grace period, then `TerminateJobObject`. Acceptance: `testhelper spawn-grandchild` leaves no process alive after stop (checked by pid, with polling and a timeout).
+- [ ] **6.4 [A] Stubborn process:** `testhelper ignore-term` is force-killed after the grace period.
+- [ ] **6.5 [A] `stopAll` and stop-on-destruction:** the backend never leaves orphans if the app exits or the object is destroyed normally; closing the job handle kills the tree.
+- [ ] **6.6 [A] Already-exited and double-stop are safe** (no error, no action against a reused pid).
+- [ ] **6.7 [M] Manual check** with a real `npm run dev` project: start, stop, then confirm the port is free (`netstat -ano | findstr :<port>`).
+
+---
+
+## Phase 7: Saving projects
+
+- [ ] **7.1 [A] JSON serialization** of `Project` and `Instance` with a `schemaVersion`; round-trip test.
+- [ ] **7.2 [A] `ProjectStore`:** add, list, update, remove in the central file; creates the file and folder if missing.
+- [ ] **7.3 [A] Corrupt or unknown-version file:** a backup is kept and a clear error is returned; never silently overwritten.
+- [ ] **7.4 [A] Atomic writes:** write to a temp file then rename.
+- [ ] **7.5 [A] Custom instances** (including two instances of the same folder) survive save and load.
+
+---
+
+## Phase 8: URL detection and error recognition
+
+- [ ] **8.1 [A] Capture real output samples** from Vite, Next.js, Expo and a plain Node server into `tests/fixtures/logs/` (nothing private). *(Optional [M]: add samples from your own projects.)*
+- [ ] **8.2 [A] `UrlScanner`:** extract `http(s)://localhost:<port>` and `127.0.0.1` URLs; handle ANSI color codes and trailing punctuation. Each sample log yields the expected URL.
+- [ ] **8.3 [A] Choose the right URL when several appear** (for example Vite "Local" vs "Network"); a manual URL field overrides.
+- [ ] **8.4 [A] Expo:** parse the `exp://` address from output and return it.
+- [ ] **8.5 [A] `LineClassifier`** per ADR-003. Table of positive and negative samples, including false positives such as "0 errors".
+- [ ] **8.6 [A] Errors are attributed per instance only:** a test with two instances where only one emits errors.
+
+---
+
+## Phase 9: Session layer and CLI harness
+
+Goal: one object the GUI can drive, so the GUI stays thin.
+
+- [ ] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line).
+- [ ] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`.
+- [ ] **9.3 [A] Process metrics:** CPU and memory per instance (Win32), sampled on an interval, exposed through `Session`.
+- [ ] **9.4 [A] `stackpad-cli` end-to-end:** detect, save, run all, show labeled logs, stop all, with real processes. This is the core's acceptance test.
+- [ ] **9.5 [M] Run `stackpad-cli` on 3-5 real projects** and report misses; new fixtures come from that.
+
+---
+
+## Phase 10: Qt app shell
+
+Interface gate first: the Architect proposes the view-model contracts for Phases 10-13.
+
+- [ ] **10.1 [A] CMake integration for Qt 6** (Core, Gui, Quick, Test); an empty Qt Quick window opens; core is linked without Qt leaking into it.
+- [ ] **10.2 [A] `Theme.qml` singleton** (colors, radii, spacing, fonts) and reusable components: `Button`, `StatusPill`, `Badge`, `Card`, `TableRow`, `TabBar`, `IconButton`. Dark theme per `PROJECT_BRIEF.md` section 4.
+- [ ] **10.3 [A] App shell:** left sidebar with icon nav (Projects, Logs, Settings), top bar with search, bottom status bar (running count, total CPU, memory).
+- [ ] **10.4 [A] `ProjectListViewModel`** backed by `ProjectStore` (tested without a window).
+- [ ] **10.5 [A] Projects screen:** table with status, name and path, stack badges, instance counts, last run, row actions; empty state.
+- [ ] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks.
+
+---
+
+## Phase 11: Add project flow
+
+- [ ] **11.1 [A] `AddProjectViewModel`:** folder chosen, calls detection, exposes editable detected instances.
+- [ ] **11.2 [A] Add project screen:** folder picker, "Detected setup" cards (checkbox, name, folder, command, stack badge), "Add custom instance", Save.
+- [ ] **11.3 [A] Validation:** missing folder, no instances selected, duplicate names; clear inline errors.
+
+---
+
+## Phase 12: Project detail and logs
+
+- [ ] **12.1 [A] `ProjectViewModel`** wrapping `Session`: instance rows with state, port link, CPU, memory, actions.
+- [ ] **12.2 [A] Project detail screen:** header with status and "Run all" / "Stop all", stat cards, instances table with one-click actions.
+- [ ] **12.3 [A] `LogViewModel`:** bounded in-memory scrollback per instance, search, errors-only filter, clear, auto-scroll toggle.
+- [ ] **12.4 [A] Logs tab:** monospace log view, toolbar, error lines tinted, "Open log file".
+- [ ] **12.5 [A] Split view:** two instances' logs side by side.
+- [ ] **12.6 [A] Failed-instance state** shown only on that instance (pill, highlighted lines); others unaffected.
+
+---
+
+## Phase 13: Instance settings, browser button, Expo QR
+
+- [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store.
+- [ ] **13.2 [A] Environment tab:** key-value table, values masked with an eye toggle; never logged.
+- [ ] **13.3 [A] Open-in-browser button** using the detected or manual URL.
+- [ ] **13.4 [A] Expo card:** QR code (vendored QR library) and the `exp://` address instead of the browser button.
+- [ ] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
+- [ ] **13.6 [A] Quit confirmation:** dialog when instances are running; "Stop all and quit" ends every job, verified with `testhelper` processes.
+- [ ] **13.7 [M] MVP check:** use it on real projects and record issues in `docs/dogfood.md`.
+
+---
+
+## Phase 14: Packaging and polish
+
+- [ ] **14.1 [A] Windows deployment:** `windeployqt` step in CMake, a portable zip, and an installer (e.g. NSIS or WiX). Bundle the Qt runtime and QML dependencies; have the installer install the official x64 Visual C++ Redistributable if needed. Verify the installer on Windows without developer tools.
+- [ ] **14.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
+- [ ] **14.3 [A] App icon, About dialog, version number.**
+- [ ] **14.4 [A] README with screenshots and a quick start.**
+
+---
+
+## Post-MVP (each needs its own ADR before starting)
+
+- **Linux backend** (POSIX: `setsid`, `killpg`, `SIGTERM` then `SIGKILL`) behind `ProcessBackend`; the same core tests pass unchanged.
+- **More stacks:** Next.js, Python (`requirements.txt`), Go, Rust, workspaces.
+- **Public sharing** through a tunnel tool: clear warning, one-click stop, off by default. Needs a security review task before any code.
+- **`.env` editor:** values masked, never written to logs.
+- **Light theme, keyboard shortcuts, system tray.**
+
+---
+
+## Working agreement
+
+- One task at a time; checkpoint rules are in `AGENTS.md` section 1.
+- If a task stays red or the Implementer and Reviewer disagree after 2 rounds, stop and discuss rather than looping.
+- If scope has to shrink, drop work from the end of the plan, never the test-first step.
