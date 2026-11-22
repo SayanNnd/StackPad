@@ -66,7 +66,7 @@ The [Figma reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitl
 ## Phase 0: Setup decisions
 
 - [x] **0.1 [M] Confirm license, Windows toolchain and Qt setup, and the log file cap.** Agents record the decisions as ADRs in `docs/adr/`.
-- [ ] **0.2 [A] Create the repo skeleton:** folders from `AGENTS.md` section 3, `.gitignore`, `README.md` stub, license file.
+- [x] **0.2 [A] Create the repo skeleton:** folders from `AGENTS.md` section 3, `.gitignore`, `README.md` stub, license file.
 
 ---
 

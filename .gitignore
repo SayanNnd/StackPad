@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/cmake-build-*/
+
+*.log
+!/tests/fixtures/logs/**/*.log
+
+.env
+.env.*
