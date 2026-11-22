@@ -1,9 +1,18 @@
+# CMake build output and local IDE settings
 /build/
 /build-*/
 /cmake-build-*/
+/out/
+/Testing/
+/CMakeUserPresets.json
+/.vs/
+/.qtcreator/
+/CMakeLists.txt.user*
 
+# Runtime logs; keep captured test fixtures
 *.log
 !/tests/fixtures/logs/**/*.log
 
+# Local environment files
 .env
 .env.*

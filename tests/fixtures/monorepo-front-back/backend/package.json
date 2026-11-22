@@ -1,0 +1,7 @@
+{
+  "name": "fixture-backend",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  }
+}

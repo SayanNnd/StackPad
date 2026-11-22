@@ -7,15 +7,15 @@ Read this file fully before touching anything. `PROJECT_BRIEF.md` says *what* th
 
 **AI agents write nearly all of the code**: production code, tests, fixtures, build files, and documentation drafts. **The maintainer** sets direction, approves interfaces, and reviews. The maintainer's time is the scarce resource, so:
 
-- Work in **small tasks**: one module or one screen per task, one task per commit group.
+- Work in **small tasks**: one module or one screen per task, with changes the maintainer can review and commit separately.
 - Keep diffs small. If a task needs more than ~400 changed lines of non-test code, stop and split it.
 - Prefer boring, readable code over clever code. Modern C++ idioms are welcome where they make code shorter and safer; no macro tricks, no template metaprogramming for its own sake.
 - Every finished task ends with a **review note** (section 7) so the maintainer can review in minutes.
 - Explain *why* in review notes, in plain language.
 
 **Maintainer checkpoints** (agents stop and wait at each one):
-1. **Interface gate:** at the start of each phase, after the Architect proposes headers and module contracts.
-2. **End of each task:** after the review note is written, unless the maintainer asks to start, run, or finish a whole phase. A phase request authorizes all remaining agent tasks in that phase, with a review note for each. Still stop at interface gates, tasks requiring maintainer input, and the end of the phase.
+1. **Interface gate:** stop where `PLAN.md` requires approval after the Architect proposes headers or module contracts.
+2. **End of each task:** stop after the review note unless the maintainer authorized a whole phase or multiple phases. Continue through the authorized work with a review note per task. Stop for interface approval, other required maintainer decisions, or completion of the requested scope.
 
 ## 2. Stack (decided)
 
@@ -92,9 +92,11 @@ Every task follows **Red, Green, Refactor**, performed by different roles (secti
 
 The main agent is the **orchestrator**. It does not write production code itself. For each task in `PLAN.md` it runs subagents **in sequence** (each depends on the previous one) using the `Agent` tool, and gives each one only the context listed below.
 
+For every provider, explicitly select a smaller chat model for subagents and use low reasoning effort when the launcher supports it. For OpenAI, prefer `openai/gpt-6-luna`, with `openai/gpt-6.1-terra` as fallback. For other providers, verify the exact smaller model ID before launching. Do not fall back to a flagship model without maintainer approval.
+
 ### Roles
 
-**0. Architect** (interface gate only, start of each phase)
+**0. Architect** (interface gate only, where scheduled in `PLAN.md`)
 - Input: the phase text in `PLAN.md`, `PROJECT_BRIEF.md`, existing headers.
 - Allowed to edit: `core/include/**`, `docs/proposals/**`, `docs/adr/**` (drafts).
 - Output: proposed headers and module contracts for the phase, with a short rationale. Then **stop for maintainer approval.**
@@ -157,7 +159,7 @@ Parallel subagents are allowed only for **read-only** work: exploring fixtures, 
 
 ## 8. Commands
 
-On Windows, build from the **x64 Native Tools Command Prompt for VS 2022**. `cl` must report `for x64`. Task 1.1 verifies the commands below after adding the CMake scaffold. Core builds do not require Qt.
+On Windows, build from the **x64 Native Tools Command Prompt for VS 2022**. `cl` must report `for x64`. Core builds do not require Qt. The first configure downloads nlohmann/json and fetches Catch2 with Git if tests are enabled. The tests run offline.
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -165,11 +167,12 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-## 9. Git and commits
+## 9. Git workflow
 
-- One branch per phase (`phase-2-detect`), small commits per task: `test(detect): ...` for Red, `feat(detect): ...` for Green, `refactor(...)` after.
-- Commit the failing tests *before* the implementation so history shows Red then Green.
-- Never commit build output, logs, `.env` files, or machine-specific paths.
+- Start from a clean `main` and create a branch for each requested phase or group of phases, e.g. `phase-2-detect`. Keep all work on that branch.
+- Only the maintainer stages and commits, after each iteration. Agents never stage, commit, amend, or push. Keep Red-before-Green verification and record both results in the review note; do not create test commits.
+- When work is finished, report the branch and leave it checked out. After the maintainer commits and explicitly asks to merge, verify the working tree is clean, switch to `main`, and fast-forward with `git merge --ff-only`. If it cannot fast-forward, stop and ask. The maintainer pushes.
+- Keep build output, runtime logs, `.env` files, and machine-specific paths out of version control.
 
 ## 10. When to stop and ask
 

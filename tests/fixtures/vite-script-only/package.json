@@ -1,0 +1,7 @@
+{
+  "name": "vite-script-only",
+  "private": true,
+  "scripts": {
+    "dev": "vite"
+  }
+}

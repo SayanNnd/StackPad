@@ -1,0 +1,7 @@
+{
+  "name": "unicode-path-fixture",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  }
+}

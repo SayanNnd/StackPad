@@ -1,0 +1,10 @@
+{
+  "name": "expo-app-fixture",
+  "private": true,
+  "scripts": {
+    "start": "expo start"
+  },
+  "dependencies": {
+    "expo": "~52.0.0"
+  }
+}

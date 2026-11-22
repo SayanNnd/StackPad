@@ -1,0 +1,7 @@
+{
+  "name": "plain-node-api-fixture",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  }
+}

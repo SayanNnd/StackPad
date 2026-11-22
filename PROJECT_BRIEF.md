@@ -80,7 +80,8 @@ The Windows installer will include the app's runtime dependencies; users won't n
 - **Stopping processes cleanly is the hard part.** Commands like `npm run dev` start child processes of their own, and killing only the parent leaves orphans holding ports. On Windows, each instance runs inside its own **Job Object**, and stopping ends the whole tree.
 - **Stack detection** is mostly reading files: `package.json` scripts, Expo config, lockfiles to find the package manager, and workspace folders in monorepos. First supported stacks: plain Node, Vite, Expo.
 - **URL detection** scans each instance's output for local addresses such as `http://localhost:<port>`, with a manual URL field as fallback. Expo's `exp://` address is parsed and a QR code is drawn by the app.
-- **Error recognition:** the process exit code decides whether an instance failed; keyword matching (for example `error`, `ERR!`) only highlights suspicious log lines.
+- **Error recognition:** a nonzero exit marks an instance as failed unless it was intentionally stopped. Keyword matching (for example `error`, `ERR!`) only highlights suspicious log lines.
+- **Log availability:** if the app cannot open a log file, it warns and keeps the instance and its live output available.
 - **Saved project fields** per instance: name, working folder, command, flags, environment variables, optional URL. The file carries a schema version.
 - **App close:** all instances are stopped when the app closes, with a confirmation if any are running.
 

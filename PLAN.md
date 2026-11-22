@@ -15,7 +15,7 @@ Workflow: see `AGENTS.md` (TDD + subagents). Product details: `PROJECT_BRIEF.md`
 |---|---|
 | ADR-001 | C++23 core with no Qt dependency; Qt 6 (Qt Quick/QML) for the GUI; CMake build |
 | ADR-002 | Projects saved in one central JSON file: `%APPDATA%\stackpad\projects.json` (Linux later: `~/.config/stackpad/projects.json`) |
-| ADR-003 | Exit code is authoritative for "failed". Keyword matching (`error`, `ERR!`, `Traceback`) only marks log lines as error-looking for display |
+| ADR-003 | Nonzero exit means `Failed` unless the run was intentionally stopped. Keyword matching (`error`, `ERR!`, `Traceback`) only marks log lines as error-looking for display |
 | ADR-004 | Closing the app always stops all instances (confirmation if any are running). Detaching can be a later option |
 | ADR-005 | First stacks: plain Node (`package.json` scripts), Vite, Expo. Others after the MVP |
 | ADR-006 | MVP = Phases 1-13 (core + Qt GUI). Sharing outside the network and the `.env` editor are post-MVP |
@@ -74,22 +74,22 @@ The [Figma reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitl
 
 Goal: a working build and test loop, and approved module contracts.
 
-- [ ] **1.1 [A] CMake scaffold + Catch2 + `ctest`.** Targets: `stackpad_core` (library), `stackpad_core_tests`, `testhelper`. Acceptance: one trivial test runs through `ctest`; strict warnings on (`-Wall -Wextra` or `/W4`); C++23 enabled; commands filled into `AGENTS.md` section 8.
-- [ ] **1.2 [A] `testhelper` program** (one small C++ file) with subcommands: `print-lines <n>` (stdout and stderr), `exit <code>`, `slow-output` (a line every 100 ms), `spawn-grandchild` (starts a sleeping child and prints its pid), `ignore-term` (survives graceful stop until force-killed). Acceptance: each subcommand has a test.
-- [ ] **1.3 [A] Interface gate: Architect drafts the headers** in `core/include/stackpad/`: `Project`, `Instance` (name, working dir, command, flags, env vars, optional URL), `DetectedStack`, `InstanceState`, and contracts for `Detector`, `ProcessBackend`, `LogStore`, `ProjectStore`, `UrlScanner`, `LineClassifier`, `Session`.
-- [ ] **1.4 [M] Approve or request changes to the headers.** Headers are frozen after approval.
-- [ ] **1.5 [A] Header compile check:** every public header compiles standalone and the data structs can be constructed.
+- [x] **1.1 [A] CMake scaffold + Catch2 + `ctest`.** Targets: `stackpad_core` (library), `stackpad_core_tests`, `testhelper`. Acceptance: one trivial test runs through `ctest`; strict warnings on (`-Wall -Wextra` or `/W4`); C++23 enabled; commands filled into `AGENTS.md` section 8.
+- [x] **1.2 [A] `testhelper` program** (one small C++ file) with subcommands: `print-lines <n>` (stdout and stderr), `exit <code>`, `slow-output` (a line every 100 ms), `spawn-grandchild` (starts a sleeping child and prints its pid), `ignore-term` (survives graceful stop until force-killed). Acceptance: each subcommand has a test.
+- [x] **1.3 [A] Interface gate: Architect drafts the headers** in `core/include/stackpad/`: `Project`, `Instance` (name, working dir, command, flags, env vars, optional URL), `DetectedStack`, `InstanceState`, and contracts for `Detector`, `ProcessBackend`, `LogStore`, `ProjectStore`, `UrlScanner`, `LineClassifier`, `Session`.
+- [x] **1.4 [M] Approve or request changes to the headers.** Headers are frozen after approval.
+- [x] **1.5 [A] Header compile check:** every public header compiles standalone and the data structs can be constructed.
 
 ---
 
 ## Phase 2: Stack detection (no processes)
 
-- [ ] **2.1 [A] Fixtures** in `tests/fixtures/`: small realistic project layouts: `vite-react`, `plain-node-api`, `expo-app`, `monorepo-front-back` (frontend and backend subfolders), `empty`, `unknown`. Only files detection reads. *(Optional [M]: add one or two real projects as extra fixtures, secrets stripped.)*
-- [ ] **2.2 [A] Detect one folder's stack** from `package.json`: Node, Vite (dependency or script), Expo (`expo` dependency or `app.json`). Acceptance: each fixture returns the expected stack and suggested run command.
-- [ ] **2.3 [A] Package manager detection** from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`), npm as default.
-- [ ] **2.4 [A] Scan subfolders and propose instances.** `monorepo-front-back` yields two instances with working dirs; depth limit 2; skip `node_modules`, `.git`, build dirs.
-- [ ] **2.5 [A] Robustness:** malformed JSON, missing scripts, unreadable or empty folders, paths with spaces. Returns "unknown" or an error value, never crashes.
-- [ ] **2.6 [A] Tiny CLI `stackpad-cli detect <path>`** that prints the result.
+- [x] **2.1 [A] Fixtures** in `tests/fixtures/`: small realistic project layouts: `vite-react`, `plain-node-api`, `expo-app`, `monorepo-front-back` (frontend and backend subfolders), `empty`, `unknown`. Only files detection reads. *(Optional [M]: add one or two real projects as extra fixtures, secrets stripped.)*
+- [x] **2.2 [A] Detect one folder's stack** from `package.json`: Node, Vite (dependency or script), Expo (`expo` dependency or `app.json`). Acceptance: each fixture returns the expected stack and suggested run command.
+- [x] **2.3 [A] Package manager detection** from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`), npm as default.
+- [x] **2.4 [A] Scan subfolders and propose instances.** `monorepo-front-back` yields two instances with working dirs; depth limit 2; skip `node_modules`, `.git`, build dirs.
+- [x] **2.5 [A] Robustness:** malformed JSON, missing scripts, unreadable or empty folders, paths with spaces. Returns "unknown" or an error value, never crashes.
+- [x] **2.6 [A] Tiny CLI `stackpad-cli detect <path>`** that prints the result.
 
 ---
 
@@ -106,7 +106,7 @@ Goal: a working build and test loop, and approved module contracts.
 ## Phase 4: Several processes at once
 
 - [ ] **4.1 [A] Run two instances concurrently** without mixing: each line carries its instance id; order within one instance is preserved.
-- [ ] **4.2 [A] Instance state machine:** `Idle, Starting, Running, Exited(code), Failed`. Acceptance: transition table tested, invalid transitions rejected.
+- [ ] **4.2 [A] Instance state machine:** `Idle, Starting, Running, Exited(code), Stopped, Failed`. Acceptance: transition table tested, invalid transitions rejected, and an intentional stop of an active run reports `Stopped` without losing its exit details.
 - [ ] **4.3 [A] One instance failing does not affect the others.**
 - [ ] **4.4 [A] `stackpad-cli run-project <path>`:** detect, then start all proposed instances with labeled output.
 
@@ -158,7 +158,7 @@ Goal: a working build and test loop, and approved module contracts.
 
 Goal: one object the GUI can drive, so the GUI stays thin.
 
-- [ ] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line).
+- [ ] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line). If a log file cannot open, emit a warning and continue with live output.
 - [ ] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`.
 - [ ] **9.3 [A] Process metrics:** CPU and memory per instance (Win32), sampled on an interval, exposed through `Session`.
 - [ ] **9.4 [A] `stackpad-cli` end-to-end:** detect, save, run all, show labeled logs, stop all, with real processes. This is the core's acceptance test.
