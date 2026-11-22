@@ -114,10 +114,10 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 5: Log files
 
-- [ ] **5.1 [A] `LogStore` writes one file per instance** under a logs directory, named by project, instance and start time.
-- [ ] **5.2 [A] Timestamp and stream tag per line** in the file; the in-memory callback is unaffected.
-- [ ] **5.3 [A] Size cap and truncation marker** per the decision in Phase 0.
-- [ ] **5.4 [A] Secret safety:** env var values never appear in log headers or metadata.
+- [x] **5.1 [A] `LogStore` writes one file per instance** under a logs directory, named by project, instance and start time.
+- [x] **5.2 [A] Timestamp and stream tag per line** in the file; the in-memory callback is unaffected.
+- [x] **5.3 [A] Size cap and truncation marker** per the decision in Phase 0.
+- [x] **5.4 [A] Secret safety:** env var values never appear in log headers or metadata.
 
 ---
 
