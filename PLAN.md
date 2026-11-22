@@ -95,11 +95,11 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 3: Running one process (Windows backend)
 
-- [ ] **3.1 [A] `ProcessBackend::start` (Windows):** `CreateProcess` with redirected pipes, a given working directory and env vars; returns a handle. Acceptance: process runs in the right directory; env vars arrive.
-- [ ] **3.2 [A] Stream output line by line** via callback, stdout and stderr tagged separately; handles `\r\n` and `\n`; no mid-line splits; the partial last line is flushed on exit.
-- [ ] **3.3 [A] Exit detection:** exit code, and whether the process was force-terminated. Acceptance: `testhelper exit 3` yields 3.
-- [ ] **3.4 [A] Command resolution:** `npm`, `pnpm`, `yarn` resolve to their `.cmd` launchers (or run via `cmd.exe /c`) without quoting bugs; paths with spaces work.
-- [ ] **3.5 [A] `stackpad-cli run <cmd>`** prints labeled output (`[name] line`).
+- [x] **3.1 [A] `ProcessBackend::start` (Windows):** `CreateProcess` with redirected pipes, a given working directory and env vars; returns a handle. Acceptance: process runs in the right directory; env vars arrive.
+- [x] **3.2 [A] Stream output line by line** via callback, stdout and stderr tagged separately; handles `\r\n` and `\n`; no mid-line splits; the partial last line is flushed on exit.
+- [x] **3.3 [A] Exit detection:** exit code, and whether the process was force-terminated. Acceptance: `testhelper exit 3` yields 3.
+- [x] **3.4 [A] Command resolution:** `npm`, `pnpm`, `yarn` resolve to their `.cmd` launchers (or run via `cmd.exe /c`) without quoting bugs; paths with spaces work.
+- [x] **3.5 [A] `stackpad-cli run <cmd>`** prints labeled output (`[name] line`).
 
 ---
 

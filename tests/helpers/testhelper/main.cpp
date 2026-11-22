@@ -9,6 +9,8 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <iterator>
 #include <string_view>
 #include <thread>
 
@@ -67,6 +69,116 @@ int ignore_term() {
 
 int main(int argc, char* argv[]) {
     const std::string_view command = argc > 1 ? argv[1] : "";
+    if (command == "argv-check") {
+        std::printf("argc=%d\n", argc - 1);
+        std::printf("cwd-marker=%s\n",
+                    std::filesystem::exists("cwd.marker") ? "present" : "missing");
+        for (int i = 1; i < argc; ++i) {
+            std::printf("arg=%s\n", argv[i]);
+        }
+        return 0;
+    }
+#ifdef _WIN32
+    if (argc == 3 && command == "callback-lines") {
+        const auto stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        const auto stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+        constexpr char live[] = "live\n";
+        DWORD written = 0;
+        if (!WriteFile(stdout_handle, live, sizeof(live) - 1, &written, nullptr) ||
+            written != sizeof(live) - 1) return 1;
+
+        const std::filesystem::path marker(argv[2]);
+        bool acknowledged = false;
+        for (int i = 0; i < 500; ++i) {
+            std::error_code error;
+            if (std::filesystem::exists(marker, error) && !error) {
+                acknowledged = true;
+                break;
+            }
+            Sleep(10);
+        }
+        if (!acknowledged) return 1;
+
+        const std::string out = "stdout-lf\nstdout-crlf\r\n\n" +
+                                std::string(8192, 'L') + "\nstdout-final";
+        const std::string err = "stderr-lf\nstderr-crlf\r\n\nstderr-final";
+        return WriteFile(stdout_handle, out.data(), static_cast<DWORD>(out.size()),
+                         &written, nullptr) && written == out.size() &&
+                       WriteFile(stderr_handle, err.data(), static_cast<DWORD>(err.size()),
+                                 &written, nullptr) && written == err.size()
+                   ? 0 : 1;
+    }
+#endif
+#ifdef _WIN32
+    if ((argc == 2 || argc == 3) && command == "launch-check") {
+        wchar_t override_value[128]{};
+        wchar_t inherited_value[128]{};
+        std::size_t value_size = 0;
+        const auto override_error = _wgetenv_s(
+            &value_size, override_value, std::size(override_value), L"STACKPAD_PROCESS_TEST_VALUE");
+        const auto inherited_error = _wgetenv_s(
+            &value_size, inherited_value, std::size(inherited_value), L"STACKPAD_PRESERVE_TEST_VALUE");
+
+        const auto stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        const auto stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+        const auto stdout_type = GetFileType(stdout_handle);
+        const auto stderr_type = GetFileType(stderr_handle);
+        constexpr DWORD chunk_size = 64 * 1024;
+        char chunk[chunk_size]{};
+        for (int i = 0; i < 16; ++i) {
+            DWORD written = 0;
+            if (!WriteFile(stdout_handle, chunk, chunk_size, &written, nullptr) ||
+                written != chunk_size ||
+                !WriteFile(stderr_handle, chunk, chunk_size, &written, nullptr) ||
+                written != chunk_size) {
+                return 1;
+            }
+        }
+
+        wchar_t directory[32768]{};
+        const auto length = GetCurrentDirectoryW(static_cast<DWORD>(std::size(directory)), directory);
+        if (length == 0 || length >= std::size(directory)) {
+            return 1;
+        }
+
+        const wchar_t* marker_name = L"launch.marker";
+        const wchar_t* temporary_name = L"launch.marker.tmp";
+        const auto marker = CreateFileW(temporary_name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (marker == INVALID_HANDLE_VALUE) {
+            return 1;
+        }
+        const DWORD flags[4] = {
+            stdout_type == FILE_TYPE_PIPE ? 1u : 0u,
+            stderr_type == FILE_TYPE_PIPE ? 1u : 0u,
+            stdout_handle != stderr_handle ? 1u : 0u,
+            override_error == 0 && std::wstring_view(override_value) == L"override-value" &&
+                    inherited_error == 0 &&
+                    std::wstring_view(inherited_value) == L"preserved-value"
+                ? 1u
+                : 0u};
+        DWORD written = 0;
+        const auto cwd_bytes = static_cast<DWORD>((length + 1) * sizeof(wchar_t));
+        const auto process_id = GetCurrentProcessId();
+        const bool marker_written =
+            WriteFile(marker, &length, sizeof(length), &written, nullptr) &&
+            written == sizeof(length) &&
+            WriteFile(marker, directory, cwd_bytes, &written, nullptr) &&
+            written == cwd_bytes &&
+            WriteFile(marker, &process_id, sizeof(process_id), &written, nullptr) &&
+            written == sizeof(process_id) &&
+            WriteFile(marker, flags, sizeof(flags), &written, nullptr) &&
+            written == sizeof(flags);
+        CloseHandle(marker);
+        if (!marker_written || !MoveFileExW(temporary_name, marker_name, MOVEFILE_REPLACE_EXISTING)) {
+            return 1;
+        }
+        if (argc == 3 && std::string_view(argv[2]) == "hold") {
+            Sleep(30000);
+        }
+        return 0;
+    }
+#endif
     if (argc == 3 && (command == "print-lines" || command == "exit")) {
         const std::string_view argument = argv[2];
         const auto end = argument.data() + argument.size();

@@ -100,4 +100,8 @@ public:
         const ProcessHandle& run) = 0;
 };
 
+#ifdef _WIN32
+[[nodiscard]] std::unique_ptr<ProcessBackend> makeProcessBackend();
+#endif
+
 } // namespace stackpad

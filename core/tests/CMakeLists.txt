@@ -28,10 +28,16 @@ add_test(NAME HeaderStandaloneIncludes
     COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --target stackpad_header_checks)
 
 if(WIN32)
-    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp)
+    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp process_test.cpp)
     target_compile_definitions(stackpad_core_tests PRIVATE
         "STACKPAD_TESTHELPER_PATH=L\"$<TARGET_FILE:testhelper>\"")
     add_dependencies(stackpad_core_tests testhelper)
+    add_test(NAME CliRun
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCLI=$<TARGET_FILE:stackpad-cli>"
+            "-DTESTHELPER=$<TARGET_FILE:testhelper>"
+            "-DTEST_TMP=${PROJECT_BINARY_DIR}/cli-run-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_run_test.cmake")
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
