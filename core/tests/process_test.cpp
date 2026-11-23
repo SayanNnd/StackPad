@@ -1,4 +1,5 @@
 #include "stackpad/process.hpp"
+#include "stackpad/classify.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -19,6 +20,7 @@
 #include <system_error>
 #include <thread>
 #include <mutex>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -138,6 +140,68 @@ stackpad::Instance launch_check_instance(const std::filesystem::path& directory,
     // Deliberately use different casing from the inherited Windows key.
     instance.environment["stackpad_process_test_value"] = "override-value";
     return instance;
+}
+
+TEST_CASE("Windows backend attributes error-looking output to its own instance",
+          "[process][windows][callbacks]") {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<stackpad::InstanceId, std::vector<std::string>> lines{
+        {"only-error", {}}, {"benign", {}}};
+    std::map<stackpad::InstanceId, std::optional<stackpad::ProcessExit>> exits{
+        {"only-error", std::nullopt}, {"benign", std::nullopt}};
+    std::map<stackpad::InstanceId, std::size_t> errorCounts{
+        {"only-error", 0}, {"benign", 0}};
+    std::vector<stackpad::InstanceId> unknownIds;
+    const stackpad::LineClassifier classifier;
+    stackpad::ProcessCallbacks callbacks{
+            [&](const stackpad::InstanceId& id, const stackpad::LogLine& line) {
+                std::lock_guard lock(mutex);
+                const auto found = lines.find(id);
+                if (found == lines.end()) {
+                    unknownIds.push_back(id);
+                } else {
+                    found->second.push_back(line.text);
+                    if (classifier.isErrorLooking(line.text)) ++errorCounts.at(id);
+                }
+                changed.notify_all();
+            },
+            [&](const stackpad::InstanceId& id, stackpad::ProcessExit exit) {
+                std::lock_guard lock(mutex);
+                const auto found = exits.find(id);
+                if (found == exits.end()) unknownIds.push_back(id);
+                else found->second = exit;
+                changed.notify_all();
+            }};
+    auto backend = stackpad::makeProcessBackend();
+    stackpad::Instance instances[2];
+    for (std::size_t i = 0; i != 2; ++i) {
+        instances[i].id = i == 0 ? "only-error" : "benign";
+        instances[i].workingDir = std::filesystem::current_path();
+        instances[i].command.executable = STACKPAD_TESTHELPER_PATH;
+        instances[i].command.args = {"emit", i == 0 ? "error: fixture failure" : "server ready"};
+    }
+    auto first = backend->start(instances[0], callbacks);
+    REQUIRE(first.has_value());
+    auto second = backend->start(instances[1], callbacks);
+    REQUIRE(second.has_value());
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] {
+            return exits.at("only-error") && exits.at("benign");
+        }));
+        CHECK(unknownIds.empty());
+        CHECK(errorCounts.at("only-error") == 1);
+        CHECK(errorCounts.at("benign") == 0);
+        REQUIRE(lines.at("only-error").size() == 1);
+        REQUIRE(lines.at("benign").size() == 1);
+        CHECK(lines.at("only-error")[0] == "error: fixture failure");
+        CHECK(lines.at("benign")[0] == "server ready");
+        CHECK(exits.at("only-error")->code == 0);
+        CHECK(exits.at("benign")->code == 0);
+    }
+    first->reset();
+    second->reset();
 }
 
 bool read_marker(const std::filesystem::path& path, LaunchMarker& result) {

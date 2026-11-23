@@ -147,12 +147,12 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 8: URL detection and error recognition
 
-- [ ] **8.1 [A] Capture real output samples** from Vite, Next.js, Expo and a plain Node server into `tests/fixtures/logs/` (nothing private). *(Optional [M]: add samples from your own projects.)*
-- [ ] **8.2 [A] `UrlScanner`:** extract `http(s)://localhost:<port>` and `127.0.0.1` URLs; handle ANSI color codes and trailing punctuation. Each sample log yields the expected URL.
-- [ ] **8.3 [A] Choose the right URL when several appear** (for example Vite "Local" vs "Network"); a manual URL field overrides.
-- [ ] **8.4 [A] Expo:** parse the `exp://` address from output and return it.
-- [ ] **8.5 [A] `LineClassifier`** per ADR-003. Table of positive and negative samples, including false positives such as "0 errors".
-- [ ] **8.6 [A] Errors are attributed per instance only:** a test with two instances where only one emits errors.
+- [x] **8.1 [A] Capture real output samples** from Vite, Next.js, Expo and a plain Node server into `tests/fixtures/logs/` (nothing private). *(Optional [M]: add samples from your own projects.)*
+- [x] **8.2 [A] `UrlScanner`:** extract `http(s)://localhost:<port>` and `127.0.0.1` URLs; handle ANSI color codes and trailing punctuation. Each sample log yields the expected URL.
+- [x] **8.3 [A] Choose the right URL when several appear** (for example Vite "Local" vs "Network"); a manual URL field overrides.
+- [x] **8.4 [A] Expo:** parse the `exp://` address from output and return it.
+- [x] **8.5 [A] `LineClassifier`** per ADR-003. Table of positive and negative samples, including false positives such as "0 errors".
+- [x] **8.6 [A] Errors are attributed per instance only:** a test with two instances where only one emits errors.
 
 ---
 

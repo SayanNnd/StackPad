@@ -359,6 +359,10 @@ int main(int argc, char* argv[]) {
             return 0;
         }
     }
+    if (argc == 3 && command == "emit") {
+        std::puts(argv[2]);
+        return 0;
+    }
     if (command == "slow-output") {
         const bool step = argc == 3 && std::string_view(argv[2]) == "--step";
         if (argc == 2 || step) {

@@ -7,7 +7,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Catch2)
 
-add_executable(stackpad_core_tests foundation_test.cpp detect_test.cpp)
+add_executable(stackpad_core_tests foundation_test.cpp detect_test.cpp urlscan_test.cpp classify_test.cpp)
 target_link_libraries(stackpad_core_tests PRIVATE
     stackpad_core Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
 target_compile_definitions(stackpad_core_tests PRIVATE

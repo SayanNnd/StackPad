@@ -9,15 +9,15 @@ Load the `chisle` skill and use the Chisle plugin when available. Apply both to 
 
 **AI agents write nearly all of the code**: production code, tests, fixtures, build files, and documentation drafts. **The maintainer** sets direction, approves interfaces, and reviews. The maintainer's time is the scarce resource, so:
 
-- Work in **small tasks**: one module or one screen per task, with changes the maintainer can review and commit separately.
-- Keep diffs small. If a task needs more than ~400 changed lines of non-test code, stop and split it.
+- Work one **phase** at a time. Keep its numbered tasks small and independently reviewable: one module or screen per task.
+- If a task needs more than ~400 changed lines of non-test code, split it into smaller reviewable changes within the phase.
 - Prefer boring, readable code over clever code. Modern C++ idioms are welcome where they make code shorter and safer; no macro tricks, no template metaprogramming for its own sake.
-- Every finished task ends with a **review note** (section 7) so the maintainer can review in minutes.
+- Every finished phase ends with one **review note** (section 7) covering all its tasks.
 - Explain *why* in review notes, in plain language.
 
 **Maintainer checkpoints** (agents stop and wait at each one):
 1. **Interface gate:** stop where `PLAN.md` requires approval after the Architect proposes headers or module contracts.
-2. **End of each task:** stop after the review note unless the maintainer authorized a whole phase or multiple phases. Continue through the authorized work with a review note per task. Stop for interface approval, other required maintainer decisions, or completion of the requested scope.
+2. **End of phase:** continue through all tasks in the approved phase without pausing between them. Stop at the end of the phase or earlier for an interface gate or another required maintainer decision.
 
 ## 2. Stack (decided)
 
@@ -48,14 +48,14 @@ tests/fixtures/**          sample project folders and captured logs
 tests/helpers/testhelper   tiny compiled helper program for process tests
 docs/adr/**                decision records
 docs/proposals/**          interface-change proposals
-docs/review-notes/**       one note per finished task
+docs/review-notes/**       one note per finished phase
 ```
 
 | Area | Rule |
 |---|---|
 | `core/include/**` | Drafted by the Architect, **approved by the maintainer at the interface gate, then frozen.** Later changes need a proposal in `docs/proposals/NNN-title.md` and approval. |
 | `docs/adr/**` | Agents draft, maintainer accepts. |
-| `PLAN.md`, `AGENTS.md`, `PROJECT_BRIEF.md` | Agents may only tick checkboxes in `PLAN.md` for fully finished tasks. |
+| `PLAN.md`, `AGENTS.md`, `PROJECT_BRIEF.md` | Agents may tick `PLAN.md` checkboxes for fully finished tasks. Other edits require explicit maintainer direction. |
 | `tests/fixtures/**` | Agents may add; never edit or delete existing fixtures without approval. |
 | Everything else | Agents own it, within the TDD rules. |
 
@@ -77,7 +77,7 @@ The UI is a dark, dashboard-style desktop app: left sidebar navigation, rounded 
 
 ## 6. TDD rules (non-negotiable)
 
-Every task follows **Red, Green, Refactor**, performed by different roles (section 7).
+Every task follows **Red, Green, Refactor**, performed by different roles (section 7). Run the roles across the phase and record evidence against each numbered task.
 
 1. **Red:** write failing tests first from the task's acceptance criteria. Run them. They must fail *for the right reason* (missing behavior, not a typo or missing file). Record the failing output in the review note.
 2. **Green:** write the *minimum* code that passes. No extra features, no speculative options.
@@ -92,7 +92,7 @@ Every task follows **Red, Green, Refactor**, performed by different roles (secti
 
 ## 7. Subagent workflow
 
-The main agent is the **orchestrator**. It does not write production code itself. For each task in `PLAN.md` it runs subagents **in sequence** (each depends on the previous one) using the `Agent` tool, and gives each one only the context listed below.
+The main agent is the **orchestrator**. It does not write production code itself. For each approved phase in `PLAN.md` it runs subagents **in sequence** (each depends on the previous one) using the `Agent` tool, and gives each one only the context listed below. Each role covers the whole phase, with results mapped to the numbered tasks.
 
 For every provider, explicitly select a smaller chat model for subagents and use low reasoning effort when the launcher supports it. For OpenAI, prefer `openai/gpt-6-luna`, with `openai/gpt-6.1-terra` as fallback. For other providers, verify the exact smaller model ID before launching. Do not fall back to a flagship model without maintainer approval.
 
@@ -104,55 +104,55 @@ For every provider, explicitly select a smaller chat model for subagents and use
 - Output: proposed headers and module contracts for the phase, with a short rationale. Then **stop for maintainer approval.**
 
 **1. Test Author (Red)**
-- Input: the task text, relevant headers, section 6 of this file, existing fixtures.
+- Input: the phase and task text, relevant headers, section 6 of this file, existing fixtures.
 - Allowed to edit: `core/tests/**`, `app/tests/**`, `tests/fixtures/**` (add only), `tests/helpers/**`.
 - Forbidden: `core/src/**`, `app/` non-test code, `core/include/**`.
 - Output: failing tests, the exact failing output, and a list of acceptance criteria each test covers.
 
 **2. Implementer (Green)**
-- Input: the task text, the headers, the new tests (read-only).
+- Input: the phase and task text, the headers, the new tests (read-only).
 - Allowed to edit: `core/src/**`, `app/` (non-test), build files.
 - Forbidden: editing tests or public headers.
 - Output: minimal implementation, all tests green, notes on any assumptions.
 
 **3. Reviewer (read-only, fresh context)**
-- Input: the diff only, the task text, this file. It does NOT see the Implementer's reasoning.
+- Input: the diff only, the phase and task text, this file. It does NOT see the Implementer's reasoning.
 - Allowed to edit: nothing. It reads code and runs tests.
 - Checks: acceptance criteria met, tests assert behavior rather than implementation, edge cases, leaks, orphan processes, threading mistakes, secret leakage, scope creep, boundary violations.
 - Output: verdict (`approve` or `changes requested`) with numbered findings.
 
 **4. Explainer**
 - Input: the final diff and the Reviewer's findings.
-- Allowed to edit: `docs/review-notes/NNN-<task-id>.md` only.
-- Output: the review note (template below).
+- Allowed to edit: `docs/review-notes/NNN-phase-<phase-id>.md` only.
+- Output: one phase review note (template below), with evidence for each task.
 
 ### Loop
 
 ```
-for each task in PLAN.md (in order):
+for the approved phase in PLAN.md:
   1. Test Author  -> failing tests        (orchestrator runs them and verifies they fail correctly)
   2. Implementer  -> passing code         (orchestrator re-runs the full suite itself)
   3. Reviewer     -> findings
        "changes requested": findings go back to the Implementer (max 2 rounds), then re-review
        tests need changing: back to the Test Author, then restart from step 2
   4. Explainer    -> review note
-  5. Orchestrator ticks the PLAN.md checkbox and applies the checkpoint rule in section 1.
+  5. Orchestrator ticks completed PLAN.md tasks and stops at the phase checkpoint.
 ```
 
 The orchestrator re-runs the test suite itself at steps 1 and 2. Never trust a subagent's claim that tests passed.
 
 ### Parallelism
 
-Parallel subagents are allowed only for **read-only** work: exploring fixtures, researching how a tool (Vite, Expo, Next.js) prints its URL, or reviewing independent finished tasks. Never run two Implementers on the same module at once. Two Implementers on clearly separate modules (for example a core module and an unrelated QML screen) may run in parallel only if their file sets do not overlap.
+Run editing roles in sequence. Parallel subagents are allowed only for read-only exploration, research, or review.
 
-### Review note template (`docs/review-notes/NNN-<task-id>.md`)
+### Review note template (`docs/review-notes/NNN-phase-<phase-id>.md`)
 
 ```
-# <task id>: <title>
+# Phase <phase id>: <title>
 ## What changed (3-5 lines, plain language)
 ## Why it is built this way (the design choice and the alternative not taken)
-## Tests: what they prove, and what they do NOT prove
-## Red evidence (failing output before implementation)
+## Tests by task: what they prove, and what they do NOT prove
+## Red evidence by task (failing output before implementation)
 ## Reviewer findings and how each was resolved
 ## Manual check (UI tasks: what to look at and what it should show)
 ## Things to look at first (max 3)
@@ -171,9 +171,9 @@ ctest --test-dir build --output-on-failure
 
 ## 9. Git workflow
 
-- Start from a clean `main` and create a branch for each requested phase or group of phases, e.g. `phase-2-detect`. Keep all work on that branch.
+- Start from a clean `main` and create one branch for the requested phase, e.g. `phase-2-detect`. Keep phase work on that branch.
 - After creating the branch, run the `grilling` (Grill Me) skill with the maintainer before starting each new phase. Review the phase in `PLAN.md`, ask about unresolved scope, design, and acceptance criteria in rounds, and wait for the maintainer to confirm the agreed scope before drafting interfaces or writing tests or code. This does not replace any later approval gate.
-- Only the maintainer stages and commits, after each iteration. Agents never stage, commit, amend, or push. Keep Red-before-Green verification and record both results in the review note; do not create test commits.
+- Only the maintainer stages and commits. Agents never stage, commit, amend, or push. Keep Red-before-Green verification and record both results in the phase review note; do not create test commits.
 - When work is finished, report the branch and leave it checked out. After the maintainer commits and explicitly asks to merge, verify the working tree is clean, switch to `main`, and fast-forward with `git merge --ff-only`. If it cannot fast-forward, stop and ask. The maintainer pushes.
 - Keep build output, runtime logs, `.env` files, and machine-specific paths out of version control.
 
@@ -187,11 +187,11 @@ Stop and ask the maintainer (do not guess) if:
 - the work would exceed the task's scope or size limit,
 - anything touches security (secrets, network exposure, terminating processes outside our own jobs).
 
-## 11. Definition of done (per task)
+## 11. Definition of done (per phase)
 
-- [ ] Tests written first and seen failing for the right reason
+- [ ] Each task's tests written first and seen failing for the right reason
 - [ ] Full suite green, no warnings, nothing skipped
 - [ ] Reviewer approved
-- [ ] Review note written
-- [ ] No public header, fixture, or plan file changed without approval
-- [ ] Checkbox in `PLAN.md` ticked, checkpoint rule applied
+- [ ] Phase review note written
+- [ ] No public headers, existing fixtures, or plan text changed without approval
+- [ ] Completed task checkboxes in `PLAN.md` ticked, phase checkpoint applied

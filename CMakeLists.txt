@@ -42,7 +42,7 @@ function(stackpad_target_defaults target)
     endif()
 endfunction()
 
-add_library(stackpad_core STATIC core/src/detect.cpp core/src/logstore.cpp core/src/process_status.cpp)
+add_library(stackpad_core STATIC core/src/detect.cpp core/src/logstore.cpp core/src/process_status.cpp core/src/urlscan.cpp core/src/classify.cpp)
 if(WIN32)
     target_sources(stackpad_core PRIVATE core/src/process_windows.cpp core/src/store.cpp)
     target_link_libraries(stackpad_core PRIVATE libsodium)
