@@ -52,9 +52,10 @@ public:
     [[nodiscard]] std::expected<std::vector<ProjectSummary>, StoreError> list() const;
     [[nodiscard]] std::expected<std::vector<Project>, StoreError> listUnlocked() const;
 
-    // Full project writes require unlock. Locked metadata writes preserve
-    // ciphertext; addMetadata requires no instances, addInstanceMetadata adds
-    // one instance without overrides, and updateMetadata cannot add/remove IDs.
+    // Full project writes require unlock. Metadata writes preserve ciphertext
+    // and vault state. addMetadata atomically adds a project and its instances
+    // without overrides; addInstanceMetadata adds one instance without
+    // overrides; updateMetadata cannot add/remove IDs.
     [[nodiscard]] std::expected<void, StoreError> add(const Project& project);
     [[nodiscard]] std::expected<void, StoreError> addMetadata(const Project& project);
     [[nodiscard]] std::expected<void, StoreError>

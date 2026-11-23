@@ -183,9 +183,9 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ## Phase 11: Add project flow
 
-- [ ] **11.1 [A] `AddProjectViewModel`:** folder chosen, calls detection, exposes editable detected instances.
-- [ ] **11.2 [A] Add project screen:** folder picker, "Detected setup" cards (checkbox, name, folder, command, stack badge), "Add custom instance", Save.
-- [ ] **11.3 [A] Validation:** missing folder, no instances selected, duplicate names; clear inline errors.
+- [x] **11.1 [A] `AddProjectViewModel`:** folder chosen, calls detection, exposes editable detected instances.
+- [x] **11.2 [A] Add project screen:** folder picker, "Detected setup" cards (checkbox, name, folder, command, stack badge), "Add custom instance", Save.
+- [x] **11.3 [A] Validation:** missing folder, no instances selected, duplicate names; clear inline errors.
 
 ---
 
@@ -202,7 +202,7 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ## Phase 13: Instance settings, browser button, Expo QR
 
-- [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store.
+- [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.
 - [ ] **13.2 [A] Environment tab and vault controls:** key-value table with values masked by default and an eye toggle; never log values. Unlock on demand to view or change secrets or launch an instance that needs them. Lock manually or on app exit. Locking leaves project metadata accessible and does not affect running instances.
 - [ ] **13.3 [A] Open-in-browser button** using the detected or manual URL.
 - [ ] **13.4 [A] Expo card:** QR code (vendored QR library) and the `exp://` address instead of the browser button.

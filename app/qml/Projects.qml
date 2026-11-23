@@ -6,6 +6,8 @@ import StackPad
 Item {
     id: screen
     property var projectList: null
+    property var addProject: null
+    signal addProjectRequested()
     property string pendingRemovalId: ""
     readonly property real tableContentWidth: Math.max(0, projectsCard.width - Theme.spacing * 8)
     readonly property bool compactTable: projectsCard.width < 900
@@ -48,8 +50,9 @@ Item {
             Button {
                 objectName: "addProjectButton"
                 text: "Add project"
-                enabled: false
-                Accessible.name: "Add project (available in a later release)"
+                enabled: !!screen.addProject
+                Accessible.name: "Add project"
+                onClicked: screen.addProjectRequested()
             }
         }
 

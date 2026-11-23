@@ -439,7 +439,137 @@ TEST_CASE("ProjectStore preserves independent custom instances sharing a folder"
     CHECK(summaries->front().project.instances.size() == 2);
 }
 
+TEST_CASE("ProjectStore atomically adds locked metadata with instances",
+          "[store][atomic-locked-add]") {
+    TemporaryDirectory temp;
+    const auto file = temp.path() / "projects.json";
+    auto project = sampleProject();
+    project.id = "metadata-project";
+    project.instances[0].environment.clear();
+    auto second = project.instances[0];
+    second.id = "metadata-instance-two";
+    second.name = "Second";
+    project.instances.push_back(second);
+
+    stackpad::ProjectStore store(file);
+    REQUIRE(store.addMetadata(project));
+    auto summaries = store.list();
+    REQUIRE(summaries);
+    REQUIRE(summaries->size() == 1);
+    REQUIRE(summaries->front().project.instances.size() == 2);
+    CHECK_FALSE(summaries->front().hasSavedOverrides.at(project.instances[0].id));
+    CHECK_FALSE(summaries->front().hasSavedOverrides.at(second.id));
+    const auto envelope = nlohmann::json::parse(readFile(file));
+    CHECK(envelope["vault"].is_null());
+    CHECK(envelope["projects"].size() == 1);
+    CHECK(envelope["projects"][0]["environments"].is_object());
+    CHECK(envelope["projects"][0]["environments"].empty());
+}
+
+TEST_CASE("ProjectStore adds locked metadata beside encrypted projects",
+          "[store][atomic-locked-add]") {
+    TemporaryDirectory temp;
+    const auto file = temp.path() / "projects.json";
+    auto existing = sampleProject();
+    {
+        stackpad::ProjectStore store(file);
+        REQUIRE(store.unlock("vault-test-passphrase"));
+        REQUIRE(store.add(existing));
+        store.lock();
+    }
+    const auto before = nlohmann::json::parse(readFile(file));
+    const auto oldVault = before["vault"];
+    const auto oldEnvironments = before["projects"][0]["environments"];
+    auto metadata = existing;
+    metadata.id = "metadata-project";
+    metadata.instances[0].id = "metadata-instance";
+    metadata.instances[0].environment.clear();
+
+    stackpad::ProjectStore locked(file);
+    REQUIRE(locked.addMetadata(metadata));
+    const auto after = nlohmann::json::parse(readFile(file));
+    CHECK(after["vault"] == oldVault);
+    CHECK(after["projects"][0]["environments"] == oldEnvironments);
+    CHECK(readFile(file).find("test-secret-value") == std::string::npos);
+    REQUIRE(locked.unlock("vault-test-passphrase"));
+    auto projects = locked.listUnlocked();
+    REQUIRE(projects);
+    REQUIRE(projects->size() == 2);
+    CHECK(projects->front().instances.front().environment.size() == 2);
+}
+
+TEST_CASE("ProjectStore rejects invalid locked metadata without changing file",
+          "[store][atomic-locked-add]") {
+    TemporaryDirectory temp;
+    const auto file = temp.path() / "projects.json";
+    stackpad::ProjectStore store(file);
+    auto valid = sampleProject();
+    valid.instances.front().environment.clear();
+    REQUIRE(store.addMetadata(valid));
+    const auto before = readFile(file);
+
+    auto withEnvironment = valid;
+    withEnvironment.id = "environment-project";
+    withEnvironment.instances.front().environment["SYNTHETIC_KEY"] = "synthetic-value";
+    auto invalidId = valid;
+    invalidId.id = "";
+    auto duplicateInstance = valid;
+    duplicateInstance.id = "duplicate-instance-project";
+    duplicateInstance.instances.push_back(duplicateInstance.instances.front());
+    const auto envRejected = store.addMetadata(withEnvironment);
+    const auto idRejected = store.addMetadata(invalidId);
+    const auto instanceRejected = store.addMetadata(duplicateInstance);
+    const auto duplicateProject = store.addMetadata(valid);
+    CHECK((!envRejected && envRejected.error().kind == stackpad::StoreErrorKind::InvalidProject));
+    CHECK((!idRejected && idRejected.error().kind == stackpad::StoreErrorKind::InvalidProject));
+    CHECK((!instanceRejected && instanceRejected.error().kind == stackpad::StoreErrorKind::InvalidProject));
+    CHECK((!duplicateProject && duplicateProject.error().kind == stackpad::StoreErrorKind::AlreadyExists));
+    const bool unchanged = readFile(file) == before;
+    CHECK(unchanged);
+}
+
+TEST_CASE("ProjectStore metadata add after uninitialized unlock leaves vault null",
+          "[store][atomic-locked-add]") {
+    TemporaryDirectory temp;
+    const auto file = temp.path() / "projects.json";
+    stackpad::ProjectStore store(file);
+    REQUIRE(store.unlock("vault-test-passphrase"));
+    auto project = sampleProject();
+    project.instances.front().environment.clear();
+    REQUIRE(store.addMetadata(project));
+    const auto envelope = nlohmann::json::parse(readFile(file));
+    CHECK(envelope["vault"].is_null());
+    auto projects = store.listUnlocked();
+    REQUIRE(projects);
+    REQUIRE(projects->size() == 1);
+    CHECK(projects->front().instances.front().environment.empty());
+}
+
 #ifdef _WIN32
+TEST_CASE("ProjectStore metadata add failure preserves file",
+          "[store][atomic-locked-add]") {
+    TemporaryDirectory temp;
+    const auto file = temp.path() / "projects.json";
+    auto original = sampleProject();
+    original.instances.front().environment.clear();
+    stackpad::ProjectStore store(file);
+    REQUIRE(store.addMetadata(original));
+    const auto before = readFile(file);
+
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(handle != INVALID_HANDLE_VALUE);
+    auto added = original;
+    added.id = "second-project";
+    added.instances.front().id = "second-instance";
+    const auto blocked = store.addMetadata(added);
+    CHECK_FALSE(blocked);
+    if (!blocked) CHECK(blocked.error().kind == stackpad::StoreErrorKind::Io);
+    const bool preserved = readFile(file) == before;
+    CHECK(preserved);
+    CHECK(CloseHandle(handle) != 0);
+}
+
 TEST_CASE("ProjectStore atomic replacement preserves encrypted file when destination is locked",
           "[store][atomic][vault]") {
     TemporaryDirectory temp;

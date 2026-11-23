@@ -25,6 +25,7 @@ class ProjectListViewModel final : public QObject {
     Q_PROPERTY(QString selectedProjectId READ selectedProjectId NOTIFY selectedProjectIdChanged)
 public:
     explicit ProjectListViewModel(stackpad::ProjectStore& store, QObject* parent = nullptr);
+    ProjectListViewModel(stackpad::ProjectStore& store, std::mutex& storeMutex, QObject* parent = nullptr);
     ~ProjectListViewModel() override;
     QAbstractItemModel* projects() noexcept;
     int totalCount() const noexcept;
@@ -47,10 +48,13 @@ signals:
     void removeProjectCompleted(const QString& projectId, bool succeeded);
 private:
     class Model;
+    ProjectListViewModel(stackpad::ProjectStore& store, std::mutex* storeMutex, QObject* parent);
     void enqueue(std::function<void()> task);
     void setBusy(bool busy);
     void finishOperation();
     stackpad::ProjectStore& store_;
+    std::mutex ownedStoreMutex_;
+    std::mutex* storeMutex_ = &ownedStoreMutex_;
     std::unique_ptr<Model> model_;
     QString searchText_;
     QString errorText_;

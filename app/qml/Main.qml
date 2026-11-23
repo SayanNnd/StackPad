@@ -16,6 +16,11 @@ Window {
 
     property alias searchText: searchField.text
     property var projectList: null
+    property var addProject: null
+    property bool showingAddProject: false
+    property string pendingLeave: ""
+    property bool allowClose: false
+    property bool closeAfterSave: false
 
     onProjectListChanged: {
         if (projectList) {
@@ -37,6 +42,79 @@ Window {
             searchField.forceActiveFocus()
             searchField.selectAll()
                              }
+    }
+
+    function requestLeave(destination) {
+        if (!showingAddProject) {
+            showingAddProject = destination === "add"
+            return
+        }
+        if (!addProject || !addProject.dirty) {
+            if (addProject) addProject.cancel()
+            showingAddProject = false
+            if (destination === "close") {
+                allowClose = true
+                close()
+            }
+            return
+        }
+        if (addProject.busy)
+            return
+        pendingLeave = destination
+        unsavedDraftConfirmation.open()
+    }
+
+    function completeLeave(discard) {
+        const destination = pendingLeave
+        pendingLeave = ""
+        unsavedDraftConfirmation.close()
+        if (discard && addProject)
+            addProject.cancel()
+        if (destination === "close") {
+            allowClose = true
+            close()
+        } else {
+            showingAddProject = destination === "add"
+        }
+    }
+
+    onClosing: function(close) {
+        if (allowClose)
+            return
+        if (!showingAddProject)
+            return
+        if (addProject && addProject.busy) {
+            close.accepted = false
+            return
+        }
+        if (addProject && addProject.dirty) {
+            close.accepted = false
+            requestLeave("close")
+            return
+        }
+        if (addProject) addProject.cancel()
+        showingAddProject = false
+    }
+
+    Connections {
+        target: shell.addProject
+        function onSaved(projectId) {
+            if (shell.projectList) shell.projectList.refresh()
+            shell.showingAddProject = false
+            if (shell.closeAfterSave) {
+                shell.closeAfterSave = false
+                shell.allowClose = true
+                shell.close()
+            }
+        }
+        function onErrorTextChanged() {
+            if (shell.addProject && shell.addProject.errorText)
+                shell.closeAfterSave = false
+        }
+        function onCancelled() {
+            shell.showingAddProject = false
+            shell.pendingLeave = ""
+        }
     }
 
     RowLayout {
@@ -63,6 +141,7 @@ Window {
                         radius: Theme.radius
                         color: Theme.selected
                     }
+                    onClicked: shell.requestLeave("projects")
                     contentItem: Column {
                         spacing: 5
                         Image {
@@ -98,7 +177,7 @@ Window {
                     anchors.leftMargin: 28
                     anchors.rightMargin: 28
                     Text {
-                        text: "Projects"
+                        text: shell.showingAddProject ? "Add project" : "Projects"
                         color: Theme.text
                         font.family: Theme.fontFamily
                         font.pixelSize: 20
@@ -166,6 +245,17 @@ Window {
                 Projects {
                     anchors.fill: parent
                     projectList: shell.projectList
+                    addProject: shell.addProject
+                    visible: !shell.showingAddProject
+                    onAddProjectRequested: shell.requestLeave("add")
+                }
+                AddProject {
+                    id: addProjectScreen
+                    anchors.fill: parent
+                    addProject: shell.addProject
+                    visible: shell.showingAddProject
+                    onLeaveRequested: shell.requestLeave("projects")
+                    onSaveConfirmationRequested: saveProjectConfirmation.open()
                 }
             }
 
@@ -208,4 +298,101 @@ Window {
             }
         }
     }
+
+    Dialog {
+        id: saveProjectConfirmation
+        objectName: "saveProjectConfirmation"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(shell.width - 32, 420)
+        title: "Save project?"
+        standardButtons: Dialog.NoButton
+        ColumnLayout {
+            width: parent.width
+            Label {
+                Layout.fillWidth: true
+                text: "Add this project and its selected instances to StackPad?"
+                color: Theme.text
+                font.family: Theme.fontFamily
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Button {
+                    objectName: "cancelSaveProjectButton"
+                    text: "Cancel"
+                    onClicked: {
+                        shell.closeAfterSave = false
+                        saveProjectConfirmation.close()
+                    }
+                }
+                Button {
+                    objectName: "confirmSaveProjectButton"
+                    text: "Save project"
+                    highlighted: true
+                    enabled: !!shell.addProject && !shell.addProject.busy
+                    onClicked: {
+                        shell.closeAfterSave = false
+                        saveProjectConfirmation.close()
+                        shell.addProject.save()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: unsavedDraftConfirmation
+        objectName: "unsavedDraftConfirmation"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(shell.width - 32, 460)
+        title: "Unsaved project"
+        standardButtons: Dialog.NoButton
+        closePolicy: Popup.NoAutoClose
+        ColumnLayout {
+            width: parent.width
+            Label {
+                Layout.fillWidth: true
+                text: "Save this project before leaving?"
+                color: Theme.text
+                font.family: Theme.fontFamily
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Button {
+                    objectName: "keepEditingButton"
+                    text: "Keep editing"
+                    onClicked: {
+                        shell.pendingLeave = ""
+                        unsavedDraftConfirmation.close()
+                    }
+                }
+                Button {
+                    objectName: "discardDraftButton"
+                    text: "Discard"
+                    enabled: !shell.addProject || !shell.addProject.busy
+                    onClicked: shell.completeLeave(true)
+                }
+                Button {
+                    objectName: "saveDraftAndLeaveButton"
+                    text: "Save"
+                    highlighted: true
+                    enabled: !!shell.addProject && !shell.addProject.busy
+                    onClicked: {
+                        const destination = shell.pendingLeave
+                        shell.closeAfterSave = false
+                        if (shell.addProject.prepareSave()) {
+                            unsavedDraftConfirmation.close()
+                            shell.pendingLeave = ""
+                            shell.closeAfterSave = destination === "close"
+                            addProjectScreen.requestSaveConfirmation()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }

@@ -373,7 +373,10 @@ std::expected<void,StoreError> ProjectStore::add(const Project& p) {
 }
 
 std::expected<void,StoreError> ProjectStore::addMetadata(const Project& p) {
-    if(!valid(p) || !p.instances.empty())
+    if(!valid(p) || std::any_of(p.instances.begin(),p.instances.end(),[](const Instance& instance) {
+        return !instance.environment.empty() ||
+            static_cast<int>(instance.stack)<0 || static_cast<int>(instance.stack)>3;
+    }))
         return std::unexpected(error(StoreErrorKind::InvalidProject));
     auto data=load(file_); if(!data) return std::unexpected(data.error());
     try {
@@ -383,7 +386,9 @@ std::expected<void,StoreError> ProjectStore::addMetadata(const Project& p) {
         if((*data)["projects"].size()>=10000) return std::unexpected(error(StoreErrorKind::InvalidProject));
         for(const auto& old:(*data)["projects"])
             if(old.at("metadata").at("id")==p.id) return std::unexpected(error(StoreErrorKind::AlreadyExists));
-        (*data)["projects"].push_back({{"metadata",projectJson(p)},{"environments",json::object()}});
+        auto metadata=projectJson(p);
+        (void)readProject(metadata);
+        (*data)["projects"].push_back({{"metadata",std::move(metadata)},{"environments",json::object()}});
         if(auto ec=save(file_,*data)) return std::unexpected(error(StoreErrorKind::Io,ec));
         return {};
     } catch(...) { return std::unexpected(error(StoreErrorKind::CorruptFile)); }

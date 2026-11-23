@@ -1,7 +1,7 @@
 # Proposal 004: Qt view-model contracts
 
-Status: approved at the Phase 10 interface gate. The Phase 11 locked-save
-choice below remains separate; approval does not change a frozen core contract.
+Status: approved at the Phase 10 interface gate. The separate Phase 11
+locked-save contract is approved in [Proposal 005](005-atomic-locked-project-add.md).
 
 Scope: C++/QML-facing contracts for Phases 10–13. These contracts adapt the
 approved core interfaces; they do not change them. Phase 13A is context only:
@@ -87,15 +87,10 @@ Validation errors are inline and keyed to the affected field/form. Draft has
 no environment editor. Failed detection or save preserves the draft and does
 not mutate stored projects.
 
-**Maintainer decision required before Phase 11 implementation:** the current
-store contract cannot atomically add a project with instances while locked:
-`add` requires unlock, `addMetadata` only accepts a project with no instances,
-and `addInstanceMetadata` writes one instance at a time. Do not combine these
-operations as a partial multi-write or implicitly change vault state. Choose
-either (A) separately approve a narrow core proposal for atomic, locked,
-metadata-only project-plus-instances add, or (B) require explicit setup/unlock
-during Phase 11, moving vault UX earlier. This decision does not block Phase
-10.
+Save only after explicit confirmation. Leaving an unsaved draft offers Save,
+Discard, or Keep editing. Persist the selected instances together through the
+atomic metadata-only add from [Proposal 005](005-atomic-locked-project-add.md).
+Do not prompt for vault setup or unlock in Add Project.
 
 ## Phase 12: Project detail and logs
 
@@ -166,7 +161,6 @@ handoff. Models expose core facts without inventing values, while core remains
 Qt-free and unchanged. They also preserve the locked-vault boundary and make
 destructive project removal distinct from filesystem deletion.
 
-Resolve the separate locked-add decision before implementing Phase 11 save.
 Phase 13 environment editing must use existing unlocked ProjectStore/session
 update semantics. Exact QML naming and user-facing error wording do not
 change ownership or behavior.

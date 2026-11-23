@@ -8,6 +8,7 @@
 /.vs/
 /.qtcreator/
 /CMakeLists.txt.user*
+/figma-images
 
 # Runtime logs; keep captured test fixtures
 *.log

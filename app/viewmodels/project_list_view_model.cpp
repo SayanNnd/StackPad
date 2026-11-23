@@ -80,7 +80,14 @@ public:
 };
 
 ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, QObject* parent)
-    : QObject(parent), store_(store), model_(std::make_unique<Model>()),
+    : ProjectListViewModel(store, nullptr, parent) {}
+
+ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex& storeMutex, QObject* parent)
+    : ProjectListViewModel(store, &storeMutex, parent) {}
+
+ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex* storeMutex, QObject* parent)
+    : QObject(parent), store_(store), storeMutex_(storeMutex ? storeMutex : &ownedStoreMutex_),
+      model_(std::make_unique<Model>()),
       worker_([this] {
           for (;;) {
               std::function<void()> task;
@@ -130,7 +137,8 @@ void ProjectListViewModel::refresh() {
     ++pendingOperations_;
     setBusy(true);
     enqueue([this] {
-        auto result = store_.list();
+        std::expected<std::vector<stackpad::ProjectSummary>, stackpad::StoreError> result;
+        { std::lock_guard lock(*storeMutex_); result = store_.list(); }
         std::vector<stackpad::Project> projects;
         QString error;
         if (result) {
@@ -161,7 +169,8 @@ void ProjectListViewModel::removeProject(const QString& id) {
     setBusy(true);
     const auto key = id.toUtf8().toStdString();
     enqueue([this, key] {
-        auto result = store_.remove(key);
+        std::expected<void, stackpad::StoreError> result;
+        { std::lock_guard lock(*storeMutex_); result = store_.remove(key); }
         QString error = result ? QString{} : QStringLiteral("Could not remove saved project.");
         QMetaObject::invokeMethod(this, [this, error, key] {
             if (errorText_ != error) { errorText_ = error; emit errorTextChanged(); }

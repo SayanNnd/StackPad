@@ -99,6 +99,7 @@ if(STACKPAD_BUILD_APP)
         QML_FILES
             app/qml/Main.qml
             app/qml/Projects.qml
+            app/qml/AddProject.qml
             app/qml/Theme.qml
             app/qml/components/Button.qml
             app/qml/components/StatusPill.qml
@@ -124,6 +125,11 @@ if(STACKPAD_BUILD_APP)
     target_link_libraries(stackpad_project_list_view_model PUBLIC stackpad_core Qt6::Core)
     stackpad_target_defaults(stackpad_project_list_view_model)
     target_link_libraries(stackpad PRIVATE stackpad_project_list_view_model)
+    add_library(stackpad_add_project_view_model STATIC app/viewmodels/add_project_view_model.cpp)
+    target_include_directories(stackpad_add_project_view_model PUBLIC app/viewmodels)
+    target_link_libraries(stackpad_add_project_view_model PUBLIC stackpad_core Qt6::Core)
+    stackpad_target_defaults(stackpad_add_project_view_model)
+    target_link_libraries(stackpad PRIVATE stackpad_add_project_view_model)
     if(WIN32)
         add_custom_command(TARGET stackpad POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:stackpad>")
@@ -139,6 +145,33 @@ if(STACKPAD_BUILD_APP)
         if(WIN32)
             add_custom_command(TARGET qt_project_list_view_model_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:qt_project_list_view_model_test>")
+        endif()
+        add_executable(qt_add_project_view_model_test app/tests/tst_add_project_view_model.cpp)
+        target_compile_definitions(qt_add_project_view_model_test PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+        target_link_libraries(qt_add_project_view_model_test PRIVATE stackpad_add_project_view_model Qt6::Test)
+        stackpad_target_defaults(qt_add_project_view_model_test)
+        add_test(NAME qt_add_project_view_model COMMAND qt_add_project_view_model_test)
+        set_tests_properties(qt_add_project_view_model PROPERTIES TIMEOUT 20
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:qt_add_project_view_model_test>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_executable(qt_add_project_edit_bridge_test app/tests/tst_add_project_edit_bridge.cpp)
+        target_compile_definitions(qt_add_project_edit_bridge_test PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            STACKPAD_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+            STACKPAD_QML_FILE="${CMAKE_CURRENT_BINARY_DIR}/StackPad/app/qml/AddProject.qml")
+        target_link_libraries(qt_add_project_edit_bridge_test PRIVATE
+            stackpad_add_project_view_model stackpad_ui
+            Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2 Qt6::Test)
+        stackpad_target_defaults(qt_add_project_edit_bridge_test)
+        add_dependencies(qt_add_project_edit_bridge_test stackpad_ui)
+        add_test(NAME qt_add_project_edit_bridge COMMAND qt_add_project_edit_bridge_test)
+        set_tests_properties(qt_add_project_edit_bridge PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:qt_add_project_edit_bridge_test>;PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        if(WIN32)
+            add_custom_command(TARGET qt_add_project_edit_bridge_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:qt_add_project_edit_bridge_test>")
         endif()
         add_test(NAME qt_main_shell
             COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_main_shell.qml"
@@ -161,6 +194,13 @@ if(STACKPAD_BUILD_APP)
             TIMEOUT 30
             ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_test(NAME qt_add_project_screen
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_add_project_screen.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(qt_add_project_screen PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
         add_executable(qt_window_smoke app/tests/qt_window_smoke.cpp)
         stackpad_target_defaults(qt_window_smoke)
         add_test(NAME qt_window_smoke
