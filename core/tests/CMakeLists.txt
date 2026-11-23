@@ -29,7 +29,9 @@ add_test(NAME HeaderStandaloneIncludes
     COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --target stackpad_header_checks)
 
 if(WIN32)
-    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp process_test.cpp store_test.cpp)
+    add_executable(stackpad_ctrlc_probe "${PROJECT_SOURCE_DIR}/tests/helpers/ctrlc_probe/main.cpp")
+    stackpad_target_defaults(stackpad_ctrlc_probe)
+    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp process_test.cpp store_test.cpp session_test.cpp)
     target_compile_definitions(stackpad_core_tests PRIVATE
         "STACKPAD_TESTHELPER_PATH=L\"$<TARGET_FILE:testhelper>\"")
     add_dependencies(stackpad_core_tests testhelper)
@@ -39,6 +41,19 @@ if(WIN32)
             "-DTESTHELPER=$<TARGET_FILE:testhelper>"
             "-DTEST_TMP=${PROJECT_BINARY_DIR}/cli-run-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_run_test.cmake")
+    add_test(NAME CliCtrlC
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCLI=$<TARGET_FILE:stackpad-cli>"
+            "-DTESTHELPER=$<TARGET_FILE:testhelper>"
+            "-DCTRLC_PROBE=$<TARGET_FILE:stackpad_ctrlc_probe>"
+            "-DTEST_TMP=${PROJECT_BINARY_DIR}/cli-ctrlc-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/ctrlc_test.cmake")
+    add_test(NAME CliUnicode
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCLI=$<TARGET_FILE:stackpad-cli>"
+            "-DTESTHELPER=$<TARGET_FILE:testhelper>"
+            "-DTEST_TMP=${PROJECT_BINARY_DIR}/cli-unicode-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_unicode_test.cmake")
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")

@@ -176,6 +176,44 @@ int ignore_term() {
     Sleep(INFINITE);
     return 1;
 }
+
+int spawn_memory_grandchild() {
+    constexpr DWORD path_capacity = 32768;
+    std::wstring executable(path_capacity, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), path_capacity);
+    if (length == 0 || length == path_capacity) return 1;
+    wchar_t command[] = L"testhelper --memory-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(executable.c_str(), command, nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) return 1;
+    CloseHandle(child.hThread);
+    std::printf("%lu\n", child.dwProcessId);
+    std::fflush(stdout);
+    const auto waited = WaitForSingleObject(child.hProcess, INFINITE);
+    CloseHandle(child.hProcess);
+    return waited == WAIT_OBJECT_0 ? 0 : 1;
+}
+
+int spawn_cpu_grandchild() {
+    constexpr DWORD path_capacity = 32768;
+    std::wstring executable(path_capacity, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), path_capacity);
+    if (length == 0 || length == path_capacity) return 1;
+    wchar_t command[] = L"testhelper --cpu-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(executable.c_str(), command, nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) return 1;
+    CloseHandle(child.hThread);
+    std::printf("%lu\n", child.dwProcessId);
+    std::fflush(stdout);
+    const auto waited = WaitForSingleObject(child.hProcess, INFINITE);
+    CloseHandle(child.hProcess);
+    return waited == WAIT_OBJECT_0 ? 0 : 1;
+}
 #endif
 
 } // namespace
@@ -210,6 +248,19 @@ int main(int argc, char* argv[]) {
         std::printf("draft=%s cwd=%s\n", cwd.c_str(), cwd.c_str());
         std::printf("%s package stdout\n", cwd.c_str());
         std::fprintf(stderr, "%s package stderr\n", cwd.c_str());
+#ifdef _WIN32
+        if (std::filesystem::exists("hold")) {
+            std::ofstream pid("worker.pid");
+            if (!pid) return 2;
+            pid << GetCurrentProcessId();
+            pid.close();
+            std::puts("held");
+            std::fflush(stdout);
+            while (std::filesystem::exists("hold"))
+                std::this_thread::sleep_for(1ms);
+            return 0;
+        }
+#endif
         std::ifstream marker("exit-code");
         int code = -1;
         if (!(marker >> code) || code < 0 || code > 255) {
@@ -396,6 +447,24 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(30s);
             return 0;
         }
+        if (command == "--memory-child") {
+            constexpr std::size_t bytes = 64 * 1024 * 1024;
+            auto* memory = static_cast<unsigned char*>(VirtualAlloc(
+                nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!memory) return 1;
+            for (std::size_t i = 0; i < bytes; i += 4096) memory[i] = 1;
+            std::this_thread::sleep_for(30s);
+            VirtualFree(memory, 0, MEM_RELEASE);
+            return 0;
+        }
+        if (command == "--cpu-child") {
+            volatile std::uint64_t work = 1;
+            while (true)
+                for (int i = 0; i < 100000; ++i) work = work * 1664525u + 1013904223u;
+            return work == 0 ? 1 : 0;
+        }
+        if (command == "spawn-cpu-child") return spawn_cpu_grandchild();
+        if (command == "spawn-memory-grandchild") return spawn_memory_grandchild();
         if (command == "ignore-term") {
             return ignore_term();
         }

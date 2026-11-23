@@ -1,10 +1,18 @@
 #include "stackpad/detect.hpp"
+#include "stackpad/logstore.hpp"
 #include "stackpad/process.hpp"
+#include "stackpad/session.hpp"
+#include "stackpad/store.hpp"
 
+#include <atomic>
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -56,79 +64,162 @@ int run(bool validCommand, const std::filesystem::path& path) {
 }
 
 #ifdef _WIN32
-struct RunningCommand {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool exited = false;
-    std::uint32_t exitCode = 1;
-    std::unique_ptr<stackpad::ProcessHandle> token;
-};
+std::atomic_bool interrupted = false;
+BOOL WINAPI handleConsoleSignal(DWORD signal) {
+    if (signal != CTRL_C_EVENT && signal != CTRL_BREAK_EVENT) return FALSE;
+    interrupted.store(true, std::memory_order_relaxed);
+    return TRUE;
+}
+
+std::string shortId() {
+    static std::mt19937_64 random(std::random_device{}());
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string id(12, '0');
+    for (auto& digit : id) digit = digits[random() & 15];
+    return id;
+}
 
 int runProject(int argc, wchar_t* argv[]) {
     if (argc != 3) {
         std::cerr << "Usage: stackpad-cli run-project <directory>\n";
         return 2;
     }
-    const std::filesystem::path root(argv[2]);
+    std::filesystem::path root(argv[2]);
     std::error_code error;
     if (!std::filesystem::is_directory(root, error) || error) {
         std::cerr << "Invalid or missing directory: " << pathText(root) << '\n';
         return 2;
     }
+    root = std::filesystem::weakly_canonical(root, error);
+    if (error) {
+        std::cerr << "Invalid or missing directory\n";
+        return 2;
+    }
 
-    stackpad::Detector detector;
-    auto drafts = detector.suggestInstances(root);
-    if (drafts.empty()) {
-        std::cerr << "No runnable project drafts found in: " << pathText(root) << '\n';
+    stackpad::ProjectStore store;
+    auto listed = store.list();
+    if (!listed) {
+        std::cerr << "Could not read saved projects\n";
+        return 1;
+    }
+    stackpad::Project project;
+    for (const auto& saved : *listed) {
+        std::error_code pathError;
+        auto savedRoot = std::filesystem::weakly_canonical(saved.project.root, pathError);
+        if (!pathError && savedRoot == root) {
+            project = saved.project;
+            break;
+        }
+    }
+    const bool freshProject = project.id.empty();
+    if (freshProject) {
+        stackpad::Detector detector;
+        project.root = root;
+        project.name = pathText(root.filename());
+        if (project.name.empty()) project.name = pathText(root);
+        do { project.id = "cli-" + shortId(); }
+        while (std::any_of(listed->begin(), listed->end(), [&](const auto& saved) {
+            return saved.project.id == project.id;
+        }));
+        project.instances = detector.suggestInstances(root);
+        if (project.instances.empty()) {
+            std::cerr << "No runnable project drafts found\n";
+            return 1;
+        }
+        for (std::size_t i = 0; i < project.instances.size(); ++i) {
+            auto& instance = project.instances[i];
+            instance.id = "cli-" + shortId();
+        }
+        if (!store.addMetadata(stackpad::Project{project.id, project.name, project.root, {}, project.lastRun})) {
+            std::cerr << "Could not save project metadata\n";
+            return 1;
+        }
+        for (const auto& instance : project.instances) {
+            if (!store.addInstanceMetadata(project.id, instance)) {
+                (void)store.remove(project.id);
+                std::cerr << "Could not save instance metadata\n";
+                return 1;
+            }
+        }
+    }
+    if (project.instances.empty()) {
+        std::cerr << "No runnable project drafts found\n";
         return 1;
     }
 
     std::unordered_map<std::string, std::size_t> names;
-    for (const auto& draft : drafts) ++names[draft.name];
+    for (const auto& instance : project.instances) ++names[instance.name];
     auto backend = stackpad::makeProcessBackend();
     std::mutex outputMutex;
-    std::vector<RunningCommand> runs(drafts.size());
-    bool failed = false;
-    for (std::size_t i = 0; i < drafts.size(); ++i) {
-        auto& instance = drafts[i];
-        instance.id = "cli-project-" + std::to_string(i);
-        const auto label = names[instance.name] == 1
-            ? instance.name
-            : instance.name + " (" + pathText(instance.workingDir.lexically_relative(root)) + ")";
-        auto& run = runs[i];
-        auto started = backend->start(instance, {
-            [label, &outputMutex](const stackpad::InstanceId&, const stackpad::LogLine& line) {
-                std::lock_guard lock(outputMutex);
-                auto& stream = line.stream == stackpad::OutputStream::Stdout ? std::cout : std::cerr;
-                stream << '[' << label << "] " << line.text << '\n' << std::flush;
-            },
-            [&run](const stackpad::InstanceId&, stackpad::ProcessExit result) {
-                {
-                    std::lock_guard lock(run.mutex);
-                    run.exitCode = result.code;
-                    run.exited = true;
-                }
-                run.changed.notify_one();
-            }});
-        if (!started) {
+    std::mutex waitMutex;
+    std::condition_variable changed;
+    std::atomic_bool failed = false;
+    std::vector<std::string> labels;
+    for (const auto& instance : project.instances)
+        labels.push_back(names[instance.name] == 1 ? instance.name :
+            instance.name + " (" + pathText(instance.workingDir.lexically_relative(root)) + ")");
+    wchar_t* appdata = nullptr;
+    std::size_t appdataSize = 0;
+    if (_wdupenv_s(&appdata, &appdataSize, L"APPDATA") != 0 || !appdata || !*appdata) {
+        std::free(appdata);
+        std::cerr << "APPDATA is required\n";
+        return 1;
+    }
+    stackpad::LogStore logs(std::filesystem::path(appdata) / L"stackpad" / L"logs");
+    std::free(appdata);
+    auto session = std::make_unique<stackpad::Session>(project, *backend, logs, store,
+        [&](const stackpad::SessionEvent& event) {
+            const auto found = std::find_if(project.instances.begin(), project.instances.end(),
+                [&](const auto& i) { return i.id == event.instanceId; });
+            if (found == project.instances.end()) return;
+            const auto index = static_cast<std::size_t>(found - project.instances.begin());
             std::lock_guard lock(outputMutex);
-            std::cerr << '[' << label << "] Could not start command: " << started.error().message() << '\n';
-            failed = true;
-            continue;
-        }
-        run.token = std::move(*started);
+            if (const auto* line = std::get_if<stackpad::SessionLogLine>(&event.data)) {
+                auto& stream = line->line.stream == stackpad::OutputStream::Stdout ? std::cout : std::cerr;
+                stream << '[' << labels[index] << "] " << line->line.text << '\n' << std::flush;
+                if (line->saveError) std::cerr << '[' << labels[index] << "] Warning: could not save log\n";
+            } else if (std::holds_alternative<stackpad::LogOpenWarning>(event.data)) {
+                std::cerr << '[' << labels[index] << "] Warning: could not open log\n";
+            } else if (const auto* instanceStatus = std::get_if<stackpad::InstanceStatus>(&event.data);
+                       instanceStatus && instanceStatus->state() == stackpad::InstanceState::Failed) {
+                failed = true;
+                if (!instanceStatus->exit())
+                    std::cerr << '[' << labels[index] << "] Could not start command: launch failed\n";
+            } else if (const auto* finalStatus = std::get_if<stackpad::InstanceStatus>(&event.data);
+                       finalStatus && finalStatus->state() == stackpad::InstanceState::Exited) {
+                if (auto exit = finalStatus->exit(); exit && exit->code != 0) failed = true;
+            }
+            changed.notify_all();
+        });
+    interrupted.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(handleConsoleSignal, TRUE);
+    const auto started = session->runAll();
+    if (!started) failed = true;
+    {
+        std::unique_lock lock(waitMutex);
+        changed.wait_for(lock, std::chrono::milliseconds(100), [&] { return interrupted.load(); });
     }
-
-    for (auto& run : runs) {
-        if (!run.token) continue;
-        {
-            std::unique_lock lock(run.mutex);
-            run.changed.wait(lock, [&] { return run.exited; });
+    bool wasInterrupted = interrupted.load();
+    while (!wasInterrupted) {
+        bool allDone = true;
+        for (const auto& instance : project.instances) {
+            auto status = session->status(instance.id);
+            if (status && (status->state() == stackpad::InstanceState::Running ||
+                           status->state() == stackpad::InstanceState::Starting)) {
+                allDone = false;
+                break;
+            }
         }
-        if (run.exitCode != 0) failed = true;
-        run.token.reset();
+        if (allDone) break;
+        std::unique_lock lock(waitMutex);
+        changed.wait_for(lock, std::chrono::milliseconds(100), [&] { return interrupted.load(); });
+        wasInterrupted = interrupted.load();
     }
-    return failed ? 1 : 0;
+    bool stopFailed = false;
+    if (wasInterrupted && !session->stopAll()) stopFailed = true;
+    session.reset();
+    SetConsoleCtrlHandler(handleConsoleSignal, FALSE);
+    return stopFailed ? 1 : (wasInterrupted ? 130 : (failed ? 1 : 0));
 }
 
 std::string utf8(const wchar_t* value) {

@@ -2,11 +2,13 @@
 
 #define NOMINMAX
 #include <Windows.h>
+#include <Psapi.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -277,6 +279,8 @@ struct Run {
     std::optional<ProcessExit> exit;
     std::error_code finishError;
     bool ended = false;
+    std::optional<ULONGLONG> previousCpu;
+    std::chrono::steady_clock::time_point previousSample;
 
     std::error_code finish() {
         std::unique_lock lock(stateMutex);
@@ -646,8 +650,77 @@ public:
         return {};
     }
     std::expected<ProcessMetrics, std::error_code>
-    sampleMetrics(const ProcessHandle&) override {
-        return std::unexpected(std::make_error_code(std::errc::not_supported));
+    sampleMetrics(const ProcessHandle& token) override {
+        auto handle = dynamic_cast<const WinHandle*>(&token);
+        if (!handle || handle->owner != this)
+            return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+        auto& run = *handle->run;
+        std::lock_guard lock(run.stateMutex);
+        if (run.ended || !run.job.get())
+            return std::unexpected(std::make_error_code(std::errc::no_such_process));
+
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        if (!QueryInformationJobObject(run.job.get(), JobObjectBasicAccountingInformation,
+                                       &accounting, sizeof(accounting), nullptr))
+            return std::unexpected(lastError());
+        const ULONGLONG cpu = accounting.TotalUserTime.QuadPart + accounting.TotalKernelTime.QuadPart;
+        const auto sampledAt = std::chrono::steady_clock::now();
+
+        std::vector<std::byte> buffer(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) +
+                                      sizeof(ULONG_PTR) * 32);
+        JOBOBJECT_BASIC_PROCESS_ID_LIST* processIds = nullptr;
+        for (;;) {
+            processIds = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+            const auto capacity = static_cast<DWORD>((buffer.size() -
+                offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)) / sizeof(ULONG_PTR));
+            processIds->NumberOfAssignedProcesses = capacity;
+            if (QueryInformationJobObject(run.job.get(), JobObjectBasicProcessIdList,
+                                          processIds, static_cast<DWORD>(buffer.size()), nullptr))
+                break;
+            const auto error = GetLastError();
+            if (error != ERROR_MORE_DATA)
+                return std::unexpected(std::error_code(static_cast<int>(error), std::system_category()));
+            buffer.resize(buffer.size() * 2);
+        }
+        std::uint64_t workingSet = 0;
+        for (DWORD i = 0; i < processIds->NumberOfProcessIdsInList; ++i) {
+            const auto pid = static_cast<DWORD>(processIds->ProcessIdList[i]);
+            Handle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                                       FALSE, pid));
+            if (!process.get()) {
+                const auto error = GetLastError();
+                if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND) continue;
+                return std::unexpected(std::error_code(static_cast<int>(error), std::system_category()));
+            }
+            BOOL inJob = FALSE;
+            if (!IsProcessInJob(process.get(), run.job.get(), &inJob)) {
+                const auto error = GetLastError();
+                return std::unexpected(std::error_code(static_cast<int>(error), std::system_category()));
+            }
+            if (!inJob || GetProcessId(process.get()) != pid) continue;
+            PROCESS_MEMORY_COUNTERS_EX memory{};
+            memory.cb = sizeof(memory);
+            if (!GetProcessMemoryInfo(process.get(),
+                    reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
+                const auto error = GetLastError();
+                if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND) continue;
+                return std::unexpected(std::error_code(static_cast<int>(error), std::system_category()));
+            }
+            workingSet += memory.WorkingSetSize;
+        }
+        std::optional<double> cpuPercent;
+        if (run.previousCpu && cpu >= *run.previousCpu) {
+            const auto elapsed = std::chrono::duration<double>(sampledAt - run.previousSample).count();
+            if (elapsed > 0) {
+                const auto delta = cpu - *run.previousCpu;
+                const DWORD processors = std::max<DWORD>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+                cpuPercent = std::clamp((static_cast<double>(delta) / 10'000'000.0) /
+                                        elapsed / processors * 100.0, 0.0, 100.0);
+            }
+        }
+        run.previousCpu = cpu;
+        run.previousSample = sampledAt;
+        return ProcessMetrics{cpuPercent, workingSet};
     }
 private:
     std::vector<std::weak_ptr<Run>> runs;

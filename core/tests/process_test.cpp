@@ -5,6 +5,7 @@
 
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <Psapi.h>
 
 #include <algorithm>
 #include <array>
@@ -349,6 +350,138 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("Windows backend samples owned process metrics and rejects ended runs",
+          "[process][windows][metrics]") {
+    TemporaryFixture fixture;
+    auto backend = stackpad::makeProcessBackend();
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"spawn-memory-grandchild"};
+    std::mutex mutex;
+    std::condition_variable changed;
+    DWORD child_id = 0;
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            DWORD parsed = 0;
+            const auto [end, error] = std::from_chars(line.text.data(),
+                                                       line.text.data() + line.text.size(), parsed);
+            if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                std::lock_guard lock(mutex);
+                child_id = parsed;
+                changed.notify_all();
+            }
+        }, {}});
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return child_id != 0; }));
+    }
+    const auto child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_id);
+    const ScopedHandle child_handle(child);
+    REQUIRE(child_handle != nullptr);
+    PROCESS_MEMORY_COUNTERS_EX child_memory{};
+    child_memory.cb = sizeof(child_memory);
+    const auto memory_deadline = std::chrono::steady_clock::now() + 10s;
+    bool child_committed = false;
+    while (std::chrono::steady_clock::now() < memory_deadline) {
+        if (GetProcessMemoryInfo(child_handle.get(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&child_memory),
+                                 sizeof(child_memory)) &&
+            child_memory.WorkingSetSize >= 48ULL * 1024 * 1024) {
+            child_committed = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    REQUIRE(child_committed);
+    const auto first = backend->sampleMetrics(*run);
+    REQUIRE(first.has_value());
+    CHECK_FALSE(first->cpuPercent);
+    CHECK(first->workingSetBytes >= 48ULL * 1024 * 1024);
+
+    std::optional<stackpad::ProcessMetrics> sample;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (std::chrono::steady_clock::now() < deadline && (!sample || !sample->cpuPercent)) {
+        auto result = backend->sampleMetrics(*run);
+        if (result && result->cpuPercent) sample = *result;
+        else std::this_thread::yield();
+    }
+    REQUIRE(sample);
+    REQUIRE(sample->cpuPercent);
+    CHECK(*sample->cpuPercent >= 0.0);
+    CHECK(*sample->cpuPercent <= 100.0);
+    CHECK(sample->workingSetBytes > 0);
+
+    REQUIRE(backend->stop(*run));
+    CHECK_FALSE(backend->sampleMetrics(*run));
+}
+
+TEST_CASE("Windows backend CPU percentage matches owned child CPU utilization",
+          "[process][windows][metrics]") {
+    TemporaryFixture fixture;
+    auto backend = stackpad::makeProcessBackend();
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"spawn-cpu-child"};
+    std::mutex mutex;
+    std::condition_variable changed;
+    DWORD child_id = 0;
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            DWORD parsed = 0;
+            const auto [end, error] = std::from_chars(line.text.data(),
+                                                       line.text.data() + line.text.size(), parsed);
+            if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                std::lock_guard lock(mutex);
+                child_id = parsed;
+                changed.notify_all();
+            }
+        }, {}});
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return child_id != 0; }));
+    }
+    const auto child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_id);
+    const ScopedHandle child_handle(child);
+    REQUIRE(child_handle != nullptr);
+    const auto baseline = backend->sampleMetrics(*run);
+    REQUIRE(baseline);
+    REQUIRE_FALSE(baseline->cpuPercent);
+    const auto ticks = [](FILETIME value) {
+        return (static_cast<std::uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    FILETIME creation{}, exit{}, kernel_before{}, user_before{};
+    REQUIRE(GetProcessTimes(child_handle.get(), &creation, &exit, &kernel_before, &user_before));
+    const auto wall_start = std::chrono::steady_clock::now();
+    const auto cpu_deadline = wall_start + 10s;
+    std::uint64_t cpu_ticks = 0;
+    FILETIME kernel_after{}, user_after{};
+    while (std::chrono::steady_clock::now() < cpu_deadline) {
+        REQUIRE(GetProcessTimes(child_handle.get(), &creation, &exit, &kernel_after, &user_after));
+        cpu_ticks = ticks(kernel_after) - ticks(kernel_before) +
+                    ticks(user_after) - ticks(user_before);
+        if (cpu_ticks >= 2'000'000) break;
+        std::this_thread::sleep_for(20ms);
+    }
+    REQUIRE(cpu_ticks >= 2'000'000);
+    const auto second = backend->sampleMetrics(*run);
+    const auto wall_end = std::chrono::steady_clock::now();
+    REQUIRE(second);
+    REQUIRE(second->cpuPercent);
+    REQUIRE(GetProcessTimes(child_handle.get(), &creation, &exit, &kernel_after, &user_after));
+    const auto wall = std::chrono::duration<double>(wall_end - wall_start).count();
+    const auto cpu_seconds =
+        static_cast<double>(ticks(kernel_after) - ticks(kernel_before) +
+                            ticks(user_after) - ticks(user_before)) / 1e7;
+    const auto expected = 100.0 * cpu_seconds /
+        (wall * static_cast<double>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+    CHECK(*second->cpuPercent > 0.0);
+    CHECK(*second->cpuPercent >= expected * 0.5);
+    CHECK(*second->cpuPercent <= expected * 1.5 + 0.5);
+    REQUIRE(backend->stop(*run));
+}
 
 TEST_CASE("Windows backend launches with redirected pipes, cwd, and environment overrides",
           "[process][windows]") {

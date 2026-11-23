@@ -160,11 +160,11 @@ Goal: a working build and test loop, and approved module contracts.
 
 Goal: one object the GUI can drive, so the GUI stays thin.
 
-- [ ] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line). If a log file cannot open, emit a warning and continue with live output.
-- [ ] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`. If the vault is locked, block launches that need saved overrides rather than launching without them. Launches that do not need saved secrets still work.
-- [ ] **9.3 [A] Process metrics:** CPU and memory per instance (Win32), sampled on an interval, exposed through `Session`.
-- [ ] **9.4 [A] `stackpad-cli` end-to-end:** detect, save, run all, show labeled logs, stop all, with real processes. This is the core's acceptance test.
-- [ ] **9.5 [M] Run `stackpad-cli` on 3-5 real projects** and report misses; new fixtures come from that.
+- [x] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line). If a log file cannot open, emit a warning and continue with live output.
+- [x] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`. If the vault is locked, block launches that need saved overrides rather than launching without them. Launches that do not need saved secrets still work.
+- [x] **9.3 [A] Process metrics:** CPU and memory per instance (Win32), sampled on an interval, exposed through `Session`.
+- [x] **9.4 [A] `stackpad-cli` end-to-end:** detect, save, run all, show labeled logs, stop all, with real processes. This is the core's acceptance test.
+- [x] **9.5 [M] Run `stackpad-cli` on 3-5 real projects** and report misses; new fixtures come from that.
 
 ---
 
