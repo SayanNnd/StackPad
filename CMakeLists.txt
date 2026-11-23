@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 project(StackPad LANGUAGES CXX)
 
+option(STACKPAD_BUILD_APP "Build the Qt Quick application" OFF)
+
 include(FetchContent)
 if(WIN32)
     FetchContent_Declare(
@@ -68,5 +70,104 @@ if(BUILD_TESTING)
         add_custom_target(stackpad_test_runtime
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:libsodium>" "${CMAKE_CURRENT_BINARY_DIR}/core/tests")
         add_dependencies(stackpad_core_tests stackpad_test_runtime)
+    endif()
+endif()
+
+if(STACKPAD_BUILD_APP)
+    find_package(Qt6 6.11 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Test)
+    qt_standard_project_setup()
+    qt_policy(SET QTP0001 NEW)
+    qt_policy(SET QTP0004 NEW)
+
+    qt_add_executable(stackpad WIN32 app/main.cpp)
+    set_source_files_properties(app/qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+    set_source_files_properties(app/qml/Theme.qml PROPERTIES QT_RESOURCE_ALIAS Theme.qml)
+    foreach(component Button StatusPill Badge Card TableRow TabBar IconButton)
+        set_source_files_properties(app/qml/components/${component}.qml
+            PROPERTIES QT_RESOURCE_ALIAS components/${component}.qml)
+    endforeach()
+    set_source_files_properties(app/qml/Projects.qml PROPERTIES QT_RESOURCE_ALIAS Projects.qml)
+    set_source_files_properties(app/qml/assets/projects.svg PROPERTIES QT_RESOURCE_ALIAS assets/projects.svg)
+    set_source_files_properties(app/qml/assets/search.svg PROPERTIES QT_RESOURCE_ALIAS assets/search.svg)
+    foreach(icon folder run stop)
+        set_source_files_properties(app/qml/assets/${icon}.svg PROPERTIES QT_RESOURCE_ALIAS assets/${icon}.svg)
+    endforeach()
+    set_source_files_properties(app/qml/assets/trash.svg PROPERTIES QT_RESOURCE_ALIAS assets/trash.svg)
+    qt_add_qml_module(stackpad_ui SHARED
+        URI StackPad
+        VERSION 1.0
+        QML_FILES
+            app/qml/Main.qml
+            app/qml/Projects.qml
+            app/qml/Theme.qml
+            app/qml/components/Button.qml
+            app/qml/components/StatusPill.qml
+            app/qml/components/Badge.qml
+            app/qml/components/Card.qml
+            app/qml/components/TableRow.qml
+            app/qml/components/TabBar.qml
+            app/qml/components/IconButton.qml
+        RESOURCES
+            app/qml/assets/projects.svg
+            app/qml/assets/search.svg
+            app/qml/assets/folder.svg
+            app/qml/assets/run.svg
+            app/qml/assets/stop.svg
+            app/qml/assets/trash.svg
+        RESOURCE_PREFIX /qt/qml
+        OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/StackPad"
+    )
+    target_link_libraries(stackpad PRIVATE stackpad_core stackpad_ui Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2)
+    stackpad_target_defaults(stackpad)
+    add_library(stackpad_project_list_view_model STATIC app/viewmodels/project_list_view_model.cpp)
+    target_include_directories(stackpad_project_list_view_model PUBLIC app/viewmodels)
+    target_link_libraries(stackpad_project_list_view_model PUBLIC stackpad_core Qt6::Core)
+    stackpad_target_defaults(stackpad_project_list_view_model)
+    target_link_libraries(stackpad PRIVATE stackpad_project_list_view_model)
+    if(WIN32)
+        add_custom_command(TARGET stackpad POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:stackpad>")
+    endif()
+
+    if(BUILD_TESTING)
+        add_executable(qt_project_list_view_model_test app/tests/tst_project_list_view_model.cpp)
+        target_link_libraries(qt_project_list_view_model_test PRIVATE stackpad_project_list_view_model Qt6::Test)
+        stackpad_target_defaults(qt_project_list_view_model_test)
+        add_test(NAME qt_project_list_view_model COMMAND qt_project_list_view_model_test)
+        set_tests_properties(qt_project_list_view_model PROPERTIES TIMEOUT 30
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:qt_project_list_view_model_test>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        if(WIN32)
+            add_custom_command(TARGET qt_project_list_view_model_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:qt_project_list_view_model_test>")
+        endif()
+        add_test(NAME qt_main_shell
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_main_shell.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(qt_main_shell PROPERTIES
+            TIMEOUT 20
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_test(NAME qt_shared_components
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_shared_components.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(qt_shared_components PROPERTIES
+            TIMEOUT 20
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_test(NAME qt_projects_screen
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_projects_screen.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(qt_projects_screen PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_executable(qt_window_smoke app/tests/qt_window_smoke.cpp)
+        stackpad_target_defaults(qt_window_smoke)
+        add_test(NAME qt_window_smoke
+            COMMAND qt_window_smoke $<TARGET_FILE:stackpad>)
+        set_tests_properties(qt_window_smoke PROPERTIES
+            TIMEOUT 20
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;APPDATA=set:${CMAKE_CURRENT_BINARY_DIR}/qt-window-smoke-appdata")
     endif()
 endif()

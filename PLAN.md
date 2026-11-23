@@ -18,7 +18,7 @@ Workflow: see `AGENTS.md` (TDD + subagents). Product details: `PROJECT_BRIEF.md`
 | ADR-003 | Nonzero exit means `Failed` unless the run was intentionally stopped. Keyword matching (`error`, `ERR!`, `Traceback`) only marks log lines as error-looking for display |
 | ADR-004 | Closing the app always stops all instances (confirmation if any are running). Detaching can be a later option |
 | ADR-005 | First stacks: plain Node (`package.json` scripts), Vite, Expo. Others after the MVP |
-| ADR-006 | MVP = Phases 1-13 (core + Qt GUI). Public sharing, named environment profiles, and `.env` onboarding are post-MVP |
+| ADR-006 | MVP = Phases 1-13 plus Phase 13A (core + Qt GUI + pre-MVP cleanup). Public sharing, named environment profiles, and `.env` onboarding are post-MVP |
 | ADR-007 | Windows first; Linux backend after the MVP behind the same `ProcessBackend` interface |
 | [ADR-008](docs/adr/008-mit-license.md) | MIT license for StackPad's own code |
 | [ADR-009](docs/adr/009-windows-toolchain.md) | MSVC 2022 x64 with the matching Qt kit from the Qt Online Installer; Qt 6.11 minimum, 6.11.3 verified locally |
@@ -59,7 +59,7 @@ StackPad/
 
 Core `Session` coordinates one project. App-level code owns active sessions independently of screens, so destroying a view cannot stop its processes. C++ view-models marshal core events to the UI thread; QML handles layout, bindings, and styling.
 
-The [Figma reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) maps to three screens plus states and a dialog. Projects and its empty state share a screen. Project Detail shares one instance inspector across Logs, Settings, and Environment; Expo and stopped are detail states. Split view reuses the log panel twice. Use 1440×900 as a visual reference, not a fixed window size. Confirm standalone Logs and Settings destinations and folder drag-and-drop at the UI gate; the mockup alone does not add scope. Use **StackPad** as the product name.
+The [Figma reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) maps to three screens plus states and a dialog. Projects and its empty state share a screen. Project Detail shares one instance inspector across Logs, Settings, and Environment; Expo and stopped are detail states. Split view reuses the log panel twice. Use 1440×900 as a visual reference, not a fixed window size. The sidebar starts with Projects only; App Settings joins it in Phase 13A. No standalone destinations for instance logs or settings. Use **StackPad** as the product name.
 
 ---
 
@@ -172,11 +172,11 @@ Goal: one object the GUI can drive, so the GUI stays thin.
 
 Interface gate first: the Architect proposes the view-model contracts for Phases 10-13.
 
-- [ ] **10.1 [A] CMake integration for Qt 6** (Core, Gui, Quick, Test); an empty Qt Quick window opens; core is linked without Qt leaking into it.
-- [ ] **10.2 [A] `Theme.qml` singleton** (colors, radii, spacing, fonts) and reusable components: `Button`, `StatusPill`, `Badge`, `Card`, `TableRow`, `TabBar`, `IconButton`. Dark theme per `PROJECT_BRIEF.md` section 4.
-- [ ] **10.3 [A] App shell:** left sidebar with icon nav (Projects, Logs, Settings), top bar with search, bottom status bar (running count, total CPU, memory).
-- [ ] **10.4 [A] `ProjectListViewModel`** backed by `ProjectStore` (tested without a window).
-- [ ] **10.5 [A] Projects screen:** table with status, name and path, stack badges, instance counts, last run, row actions; empty state.
+- [x] **10.1 [A] CMake integration for Qt 6** (Core, Gui, Quick, Test); an empty Qt Quick window opens; core is linked without Qt leaking into it.
+- [x] **10.2 [A] `Theme.qml` singleton** (colors, radii, spacing, fonts) and reusable components: `Button`, `StatusPill`, `Badge`, `Card`, `TableRow`, `TabBar`, `IconButton`. Dark theme per `PROJECT_BRIEF.md` section 4.
+- [x] **10.3 [A] App shell:** native Windows window controls, left sidebar with Projects, one top-bar search for project names, paths, and instance names (`Ctrl+K` to focus), bottom status bar (running count, total CPU, memory).
+- [x] **10.4 [A] `ProjectListViewModel`** backed by `ProjectStore` (tested without a window).
+- [x] **10.5 [A] Projects screen:** table with status, name and path, stack badges, instance counts, last run, row actions; empty state.
 - [ ] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks.
 
 ---
@@ -208,7 +208,15 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 - [ ] **13.4 [A] Expo card:** QR code (vendored QR library) and the `exp://` address instead of the browser button.
 - [ ] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
 - [ ] **13.6 [A] Quit confirmation:** dialog when instances are running; "Stop all and quit" ends every job, verified with `testhelper` processes.
-- [ ] **13.7 [M] MVP check:** use it on real projects and record issues in `docs/dogfood.md`.
+
+---
+
+## Phase 13A: Pre-MVP cleanup
+
+- [ ] **13A.1 [A] Folder drag-and-drop:** accept a local folder on Add Project and reuse the folder picker's detection and validation. Keep Browse Folder available.
+- [ ] **13A.2 [A] Custom window controls:** match the minimize, maximize/restore, and close buttons in Figma. Keep keyboard access, resize, and Windows snap working.
+- [ ] **13A.3 [A] App Settings:** add a sidebar destination for a saved default Add Project browse folder (does not scan automatically) and an action that opens StackPad's logs folder in Windows Explorer. Design in the app using the existing Figma shell, spacing, and theme; no new Figma mockup required.
+- [ ] **13A.4 [M] MVP check:** review the polished screens against the visual reference, use the app with real projects, and record issues in `docs/dogfood.md`.
 
 ---
 
@@ -236,6 +244,8 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ## Post-MVP (each needs its own ADR before starting)
 
+- **Active Runs:** sidebar view of running instances across projects, with status, CPU, memory, and shortcuts to instance logs. No pre-MVP mockup.
+- **App Settings extensions:** saved-log retention, language, theme, and build notifications. GitHub integrations are a separate, longer-term item.
 - **Linux backend** (POSIX: `setsid`, `killpg`, `SIGTERM` then `SIGKILL`) behind `ProcessBackend`; the same core tests pass unchanged.
 - **More stacks:** Next.js, Python (`requirements.txt`), Go, Rust, workspaces.
 - **Public sharing** through a tunnel tool: clear warning, one-click stop, off by default. Needs a security review task before any code.
