@@ -177,7 +177,7 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 - [x] **10.3 [A] App shell:** native Windows window controls, left sidebar with Projects, one top-bar search for project names, paths, and instance names (`Ctrl+K` to focus), bottom status bar (running count, total CPU, memory).
 - [x] **10.4 [A] `ProjectListViewModel`** backed by `ProjectStore` (tested without a window).
 - [x] **10.5 [A] Projects screen:** table with status, name and path, stack badges, instance counts, last run, row actions; empty state.
-- [x] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks.
+- [x] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks. App-wide UI scaling deferred to Phase 13A.
 
 ---
 
@@ -216,7 +216,8 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 - [ ] **13A.1 [A] Folder drag-and-drop:** accept a local folder on Add Project and reuse the folder picker's detection and validation. Keep Browse Folder available.
 - [ ] **13A.2 [A] Custom window controls:** match the minimize, maximize/restore, and close buttons in Figma. Keep keyboard access, resize, and Windows snap working.
 - [ ] **13A.3 [A] App Settings:** add a sidebar destination for a saved default Add Project browse folder (does not scan automatically) and an action that opens StackPad's logs folder in Windows Explorer. Design in the app using the existing Figma shell, spacing, and theme; no new Figma mockup required.
-- [ ] **13A.4 [M] MVP check:** review the polished screens against the visual reference, use the app with real projects, and record issues in `docs/dogfood.md`.
+- [ ] **13A.4 [A] Scale the UI with the window:** across MVP screens, adapt text, spacing, and control sizes as the window grows or shrinks—not just column widths. Keep layouts readable and controls usable without clipping or overlap at the minimum, normal, and maximized sizes. Use shared theme sizing and verify at all three sizes. Animation polish is not required for MVP.
+- [ ] **13A.5 [M] MVP check:** review the polished screens against the visual reference, use the app with real projects, and record issues in `docs/dogfood.md`.
 
 ---
 
