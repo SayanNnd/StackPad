@@ -9,7 +9,7 @@ Load the `chisle` skill and use the Chisle plugin when available. Apply both to 
 
 **AI agents write nearly all of the code**: production code, tests, fixtures, build files, and documentation drafts. **The maintainer** sets direction, approves interfaces, and reviews. The maintainer's time is the scarce resource, so:
 
-- Work one **phase** at a time. Keep its numbered tasks small and independently reviewable: one module or screen per task.
+- Work one **phase** per approved request. Complete its numbered tasks one at a time, in `PLAN.md` order. Keep each task small and independently reviewable.
 - If a task needs more than ~400 changed lines of non-test code, split it into smaller reviewable changes within the phase.
 - Prefer boring, readable code over clever code. Modern C++ idioms are welcome where they make code shorter and safer; no macro tricks, no template metaprogramming for its own sake.
 - Every finished phase ends with one **review note** (section 7) covering all its tasks.
@@ -77,7 +77,7 @@ The UI is a dark, dashboard-style desktop app: left sidebar navigation, rounded 
 
 ## 6. TDD rules (non-negotiable)
 
-Every task follows **Red, Green, Refactor**, performed by different roles (section 7). Run the roles across the phase and record evidence against each numbered task.
+Every task follows **Red, Green, Refactor**, performed by different roles (section 7). Finish and verify each task before starting the next. Record evidence by task in the phase review note.
 
 1. **Red:** write failing tests first from the task's acceptance criteria. Run them. They must fail *for the right reason* (missing behavior, not a typo or missing file). Record the failing output in the review note.
 2. **Green:** write the *minimum* code that passes. No extra features, no speculative options.
@@ -88,11 +88,11 @@ Every task follows **Red, Green, Refactor**, performed by different roles (secti
 7. **Process tests use the compiled `testhelper` program** (built by CMake) with subcommands that print lines, exit with a code, ignore termination, or spawn a grandchild that sleeps. No `.sh` or `.bat` scripts, so tests are portable. Tests never depend on `npm`, the internet, or a specific port being free; use ephemeral ports.
 8. **Flaky tests are bugs.** No `sleep(N)` guessing: poll with a timeout and a clear failure message.
 9. **UI work is TDD too:** view-models are tested first. QML screens are covered by Qt Quick Test where practical, plus a short manual checklist in the review note for what cannot be automated.
-10. Before declaring done: full suite green, no warnings at the strict level set in task 1.1, nothing skipped.
+10. After each task and before ticking its checkbox: full suite green, no warnings at the strict level set in task 1.1, nothing skipped.
 
 ## 7. Subagent workflow
 
-The main agent is the **orchestrator**. It does not write production code itself. For each approved phase in `PLAN.md` it runs subagents **in sequence** (each depends on the previous one) using the `Agent` tool, and gives each one only the context listed below. Each role covers the whole phase, with results mapped to the numbered tasks.
+The main agent is the **orchestrator**. It does not write production code itself. For each numbered task in the approved phase, it runs the task roles **in sequence** using the `Agent` tool. Give each role only the context listed below. Run the Architect at scheduled interface gates and the Explainer once at phase end.
 
 For every provider, explicitly select a smaller chat model for subagents and use low reasoning effort when the launcher supports it. For OpenAI, prefer `openai/gpt-6-luna`, with `openai/gpt-6.1-terra` as fallback. For other providers, verify the exact smaller model ID before launching. Do not fall back to a flagship model without maintainer approval.
 
@@ -130,16 +130,18 @@ For every provider, explicitly select a smaller chat model for subagents and use
 
 ```
 for the approved phase in PLAN.md:
-  1. Test Author  -> failing tests        (orchestrator runs them and verifies they fail correctly)
-  2. Implementer  -> passing code         (orchestrator re-runs the full suite itself)
-  3. Reviewer     -> findings
-       "changes requested": findings go back to the Implementer (max 2 rounds), then re-review
-       tests need changing: back to the Test Author, then restart from step 2
-  4. Explainer    -> review note
-  5. Orchestrator ticks completed PLAN.md tasks and stops at the phase checkpoint.
+  for each unfinished numbered task, in order:
+    1. Test Author writes tests. Orchestrator runs them and verifies the expected Red failure.
+    2. Implementer makes them pass and refactors. Orchestrator runs the full suite itself.
+    3. Reviewer reviews the task diff.
+         "changes requested": back to the Implementer (max 2 rounds), then verify and re-review
+         tests need changing: back to step 1
+    4. Once approved and green, record evidence and immediately tick this task in PLAN.md.
+    5. Start the next task without waiting for another prompt.
+  Explainer writes one phase review note. Stop at the phase checkpoint.
 ```
 
-The orchestrator re-runs the test suite itself at steps 1 and 2. Never trust a subagent's claim that tests passed.
+Never substitute a subagent's test report for the orchestrator's own run. If a numbered task is split into smaller changes, verify each change before moving on and tick the task only when all its changes pass review and tests. Required maintainer approval gates still apply.
 
 ### Parallelism
 
@@ -194,4 +196,4 @@ Stop and ask the maintainer (do not guess) if:
 - [ ] Reviewer approved
 - [ ] Phase review note written
 - [ ] No public headers, existing fixtures, or plan text changed without approval
-- [ ] Completed task checkboxes in `PLAN.md` ticked, phase checkpoint applied
+- [ ] Each task's checkbox ticked in `PLAN.md` as soon as it passed tests and review; phase checkpoint applied
