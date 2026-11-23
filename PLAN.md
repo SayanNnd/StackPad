@@ -18,7 +18,7 @@ Workflow: see `AGENTS.md` (TDD + subagents). Product details: `PROJECT_BRIEF.md`
 | ADR-003 | Nonzero exit means `Failed` unless the run was intentionally stopped. Keyword matching (`error`, `ERR!`, `Traceback`) only marks log lines as error-looking for display |
 | ADR-004 | Closing the app always stops all instances (confirmation if any are running). Detaching can be a later option |
 | ADR-005 | First stacks: plain Node (`package.json` scripts), Vite, Expo. Others after the MVP |
-| ADR-006 | MVP = Phases 1-13 (core + Qt GUI). Sharing outside the network and the `.env` editor are post-MVP |
+| ADR-006 | MVP = Phases 1-13 (core + Qt GUI). Public sharing, named environment profiles, and `.env` onboarding are post-MVP |
 | ADR-007 | Windows first; Linux backend after the MVP behind the same `ProcessBackend` interface |
 | [ADR-008](docs/adr/008-mit-license.md) | MIT license for StackPad's own code |
 | [ADR-009](docs/adr/009-windows-toolchain.md) | MSVC 2022 x64 with the matching Qt kit from the Qt Online Installer; Qt 6.11 minimum, 6.11.3 verified locally |
@@ -135,11 +135,13 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 7: Saving projects
 
-- [ ] **7.1 [A] JSON serialization** of `Project` and `Instance` with a `schemaVersion`; round-trip test.
-- [ ] **7.2 [A] `ProjectStore`:** add, list, update, remove in the central file; creates the file and folder if missing.
-- [ ] **7.3 [A] Corrupt or unknown-version file:** a backup is kept and a clear error is returned; never silently overwritten.
-- [ ] **7.4 [A] Atomic writes:** write to a temp file then rename.
-- [ ] **7.5 [A] Custom instances** (including two instances of the same folder) survive save and load.
+**Interface gate:** The Architect proposes changes to the frozen `ProjectStore` contract for vault access. Stop for maintainer approval of the contract and any new cryptography dependency before implementation.
+
+- [x] **7.1 [A] Versioned JSON serialization** of `Project` and `Instance`. One user-supplied vault passphrase encrypts all saved environment override values, not just passwords. Do not store the passphrase or fall back to plaintext. Keep project metadata readable. Round-trip with the same passphrase on another machine without relying on the original OS account or device.
+- [x] **7.2 [A] `ProjectStore`:** add, list, update, remove in the central file; creates the file and folder if missing.
+- [x] **7.3 [A] Corrupt or unknown-version file:** keep a backup and return a clear error without overwriting the original. Backups of StackPad data retain encrypted values. A wrong passphrase must not trigger a rewrite or destructive recovery.
+- [x] **7.4 [A] Atomic writes:** write to a temp file then rename; never write environment values in plaintext to the temp file.
+- [x] **7.5 [A] Custom instances** (including two instances of the same folder) survive save and load with distinct settings and environment overrides.
 
 ---
 
@@ -159,7 +161,7 @@ Goal: a working build and test loop, and approved module contracts.
 Goal: one object the GUI can drive, so the GUI stays thin.
 
 - [ ] **9.1 [A] `Session`:** holds a project's instances; `runAll`, `stopAll`, `start/stop/restart(instance)`; emits events (state change, log line, URL detected, error-looking line). If a log file cannot open, emit a warning and continue with live output.
-- [ ] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`.
+- [ ] **9.2 [A] Per-instance flags and env edits** applied on next start; saved through `ProjectStore`. If the vault is locked, block launches that need saved overrides rather than launching without them. Launches that do not need saved secrets still work.
 - [ ] **9.3 [A] Process metrics:** CPU and memory per instance (Win32), sampled on an interval, exposed through `Session`.
 - [ ] **9.4 [A] `stackpad-cli` end-to-end:** detect, save, run all, show labeled logs, stop all, with real processes. This is the core's acceptance test.
 - [ ] **9.5 [M] Run `stackpad-cli` on 3-5 real projects** and report misses; new fixtures come from that.
@@ -201,7 +203,7 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 ## Phase 13: Instance settings, browser button, Expo QR
 
 - [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store.
-- [ ] **13.2 [A] Environment tab:** key-value table, values masked with an eye toggle; never logged.
+- [ ] **13.2 [A] Environment tab and vault controls:** key-value table with values masked by default and an eye toggle; never log values. Unlock on demand to view or change secrets or launch an instance that needs them. Lock manually or on app exit. Locking leaves project metadata accessible and does not affect running instances.
 - [ ] **13.3 [A] Open-in-browser button** using the detected or manual URL.
 - [ ] **13.4 [A] Expo card:** QR code (vendored QR library) and the `exp://` address instead of the browser button.
 - [ ] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
@@ -219,15 +221,25 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ---
 
+### Phase 15: Named environment profiles
+
+- [ ] **15.1 [A] Named profiles:** save multiple named environment configurations in the encrypted vault, including a default profile. Mask saved values by default and never log them.
+- [ ] **15.2 [A] Per-instance selection:** inject the selected profile at launch without rewriting `.env`. Instances in the same folder can use different profiles concurrently. Changes apply on next launch; users can explicitly restart to apply them now.
+
+### Phase 16: `.env` onboarding
+
+- [ ] **16.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
+- [ ] **16.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
+- [ ] **16.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
+
+---
+
 ## Post-MVP (each needs its own ADR before starting)
 
 - **Linux backend** (POSIX: `setsid`, `killpg`, `SIGTERM` then `SIGKILL`) behind `ProcessBackend`; the same core tests pass unchanged.
 - **More stacks:** Next.js, Python (`requirements.txt`), Go, Rust, workspaces.
 - **Public sharing** through a tunnel tool: clear warning, one-click stop, off by default. Needs a security review task before any code.
-- **`.env` editor:** values masked, never written to logs.
 - **Light theme, keyboard shortcuts, system tray.**
-
----
 
 ## Working agreement
 

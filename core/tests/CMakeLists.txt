@@ -8,7 +8,8 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(Catch2)
 
 add_executable(stackpad_core_tests foundation_test.cpp detect_test.cpp)
-target_link_libraries(stackpad_core_tests PRIVATE stackpad_core Catch2::Catch2WithMain)
+target_link_libraries(stackpad_core_tests PRIVATE
+    stackpad_core Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
 target_compile_definitions(stackpad_core_tests PRIVATE
     "STACKPAD_FIXTURE_DIR=\"${PROJECT_SOURCE_DIR}/tests/fixtures\"")
 stackpad_target_defaults(stackpad_core_tests)
@@ -28,7 +29,7 @@ add_test(NAME HeaderStandaloneIncludes
     COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --target stackpad_header_checks)
 
 if(WIN32)
-    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp process_test.cpp)
+    target_sources(stackpad_core_tests PRIVATE testhelper_test.cpp process_test.cpp store_test.cpp)
     target_compile_definitions(stackpad_core_tests PRIVATE
         "STACKPAD_TESTHELPER_PATH=L\"$<TARGET_FILE:testhelper>\"")
     add_dependencies(stackpad_core_tests testhelper)

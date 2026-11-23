@@ -46,7 +46,8 @@ A desktop GUI that manages all of a project's running parts in one place:
 - Quit confirmation when instances are still running.
 
 **Possible later features**
-- **Public sharing** button (see section 6), and an **`.env` editor** inside the app.
+- **Public sharing** button (see section 6).
+- **Environment profiles and `.env` onboarding** (see section 7).
 
 ## 4. Visual direction
 
@@ -68,7 +69,7 @@ A dark, calm, dashboard-style desktop app.
 | Platform | **Windows 10/11 x64 first**; Linux later behind the same process-backend interface |
 | Build | CMake 3.28+, Ninja, MSVC 2022 x64 on Windows; matching Qt kit via Qt Online Installer |
 | Tests | Catch2 (core), Qt Test and Qt Quick Test (view-models and QML) |
-| Saved data | One central JSON file in the user's app-data folder |
+| Saved data | One versioned JSON file in the user's app-data folder, with environment override values encrypted under a vault passphrase |
 | Saved logs | 20 MB cap per log file, with a truncation marker if capped |
 | License | MIT for StackPad code; bundled dependencies keep their own licenses |
 
@@ -82,7 +83,7 @@ The Windows installer will include the app's runtime dependencies; users won't n
 - **URL detection** scans each instance's output for local addresses such as `http://localhost:<port>`, with a manual URL field as fallback. Expo's `exp://` address is parsed and a QR code is drawn by the app.
 - **Error recognition:** a nonzero exit marks an instance as failed unless it was intentionally stopped. Keyword matching (for example `error`, `ERR!`) only highlights suspicious log lines.
 - **Log availability:** if the app cannot open a log file, it warns and keeps the instance and its live output available.
-- **Saved project fields** per instance: name, working folder, command, flags, environment variables, optional URL. The file carries a schema version.
+- **Saved project fields** per instance: name, working folder, command, flags, environment overrides, optional URL. Instances sharing a folder keep independent settings.
 - **App close:** all instances are stopped when the app closes, with a confirmation if any are running.
 
 ## 6. Public sharing (later, off by default)
@@ -96,6 +97,14 @@ A button to let people outside the developer's network open the running sites.
 ## 7. Secrets
 
 `.env` files and environment values contain secrets. They are never written to saved logs, masked by default in the UI, and never included in test output or documentation.
+
+**Vault (MVP).** One user-chosen passphrase encrypts every saved environment override value. StackPad does not store the passphrase. Project metadata stays readable; commands, flags, and URLs are not protected by the vault. Encrypted backups can be restored on another machine with the same passphrase. No cloud sync or passphrase recovery; if the passphrase is lost, values must be re-entered.
+
+Unlock on demand and lock manually or at app exit. Locking blocks access to saved values and launches that need them, but not project browsing or launches that don't use saved secrets. Running processes keep their launch environment.
+
+**Post-MVP.** When opening a project, StackPad can read `.env.example` and show example values only as placeholders, never as prefilled or active values. Store multiple named profiles in the vault and select one per instance; two instances sharing a folder can launch with different profiles. Profile changes apply on the next launch or an explicit restart, without rewriting `.env`.
+
+If `.env` exists, leave it untouched, warn if Git tracks it, and offer to import its values into the default profile with consent. If no file exists, users can explicitly create one for tools that need it or for running outside StackPad. Warn that the file is plaintext and outside vault protection; never overwrite an existing `.env`.
 
 ## 8. Existing tools (for comparison)
 
