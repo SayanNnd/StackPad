@@ -177,7 +177,7 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 - [x] **10.3 [A] App shell:** native Windows window controls, left sidebar with Projects, one top-bar search for project names, paths, and instance names (`Ctrl+K` to focus), bottom status bar (running count, total CPU, memory).
 - [x] **10.4 [A] `ProjectListViewModel`** backed by `ProjectStore` (tested without a window).
 - [x] **10.5 [A] Projects screen:** table with status, name and path, stack badges, instance counts, last run, row actions; empty state.
-- [ ] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks.
+- [x] **10.6 [M] Visual check against the design frames** (from the Figma outline); list requested tweaks.
 
 ---
 

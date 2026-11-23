@@ -8,13 +8,24 @@ Item {
     property var projectList: null
     property string pendingRemovalId: ""
     readonly property real tableContentWidth: Math.max(0, projectsCard.width - Theme.spacing * 8)
-    readonly property bool compactTable: tableContentWidth < 680
-    readonly property int tableGap: Theme.spacing
-    readonly property int statusColumnWidth: compactTable ? 72 : 88
-    readonly property int stacksColumnWidth: compactTable ? 92 : 130
-    readonly property int instancesColumnWidth: compactTable ? 60 : 70
-    readonly property int lastRunColumnWidth: compactTable ? 84 : 110
-    readonly property int actionsColumnWidth: compactTable ? 120 : 120
+    readonly property bool compactTable: projectsCard.width < 900
+    readonly property int tableGap: 6
+    readonly property int statusColumnWidth: compactTable ? 76 : 88
+    readonly property int stacksColumnWidth: compactTable ? badgeWidth * 2 + tableGap
+        : badgeWidth * 4 + tableGap * 3
+    readonly property int instancesColumnWidth: compactTable ? 48 : 70
+    readonly property int lastRunColumnWidth: compactTable ? 76 : 110
+    readonly property int actionsColumnWidth: compactTable ? 108 : 120
+    readonly property int projectColumnWidth: Math.max(96, Math.min(
+        tableContentWidth > 1000 ? 300 : 240,
+        tableContentWidth - statusColumnWidth - stacksColumnWidth -
+        instancesColumnWidth - lastRunColumnWidth - actionsColumnWidth - tableGap * 5))
+    readonly property int badgeWidth: compactTable ? 40 : (tableContentWidth > 1000 ? 64 : 48)
+    readonly property int projectColumnX: statusColumnWidth + tableGap
+    readonly property int stacksColumnX: projectColumnX + projectColumnWidth + tableGap
+    readonly property int instancesColumnX: stacksColumnX + stacksColumnWidth + tableGap
+    readonly property int lastRunColumnX: instancesColumnX + instancesColumnWidth + tableGap
+    readonly property int actionsColumnX: lastRunColumnX + lastRunColumnWidth + tableGap
 
     ColumnLayout {
         anchors.fill: parent
@@ -143,7 +154,7 @@ Item {
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 0
-                        RowLayout {
+                        Item {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 38
                             Layout.minimumHeight: 38
@@ -151,13 +162,12 @@ Item {
                             Layout.fillHeight: false
                             Layout.leftMargin: Theme.spacing * 2
                             Layout.rightMargin: Theme.spacing * 2
-                            spacing: screen.tableGap
-                            Label { Layout.preferredWidth: screen.statusColumnWidth; text: "Status"; color: Theme.mutedText; font.family: Theme.fontFamily }
-                            Label { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "Project"; color: Theme.mutedText; font.family: Theme.fontFamily }
-                            Label { Layout.preferredWidth: screen.stacksColumnWidth; text: "Stacks"; color: Theme.mutedText; font.family: Theme.fontFamily }
-                            Label { Layout.preferredWidth: screen.instancesColumnWidth; text: screen.compactTable ? "Inst." : "Instances"; color: Theme.mutedText; font.family: Theme.fontFamily }
-                            Label { Layout.preferredWidth: screen.lastRunColumnWidth; text: "Last run"; color: Theme.mutedText; font.family: Theme.fontFamily }
-                            Label { Layout.preferredWidth: screen.actionsColumnWidth; text: "Actions"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: 0; width: screen.statusColumnWidth; text: "Status"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: screen.projectColumnX; width: screen.projectColumnWidth; text: "Project"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: screen.stacksColumnX; width: screen.stacksColumnWidth; text: "Stacks"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: screen.instancesColumnX; width: screen.instancesColumnWidth; text: screen.compactTable ? "Inst." : "Instances"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: screen.lastRunColumnX; width: screen.lastRunColumnWidth; text: "Last run"; color: Theme.mutedText; font.family: Theme.fontFamily }
+                            Label { x: screen.actionsColumnX; width: screen.actionsColumnWidth; text: "Actions"; color: Theme.mutedText; font.family: Theme.fontFamily }
                         }
                         Rectangle {
                             Layout.fillWidth: true
@@ -193,80 +203,103 @@ Item {
                                         required property var lastRun
                                         objectName: "projectRow_" + projectId
                                         width: rowItems.width
-                                        height: 64
+                                        height: 54
                                         Accessible.name: name + ", " + status + ", " + path
-                                        RowLayout {
+                                        Item {
                                             anchors.fill: parent
-                                            spacing: screen.tableGap
                                             StatusPill {
                                                 objectName: "projectStatus_" + projectRow.projectId
-                                                Layout.preferredWidth: screen.statusColumnWidth
+                                                x: 0
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: screen.statusColumnWidth
                                                 status: projectRow.status
                                             }
-                                            ColumnLayout {
-                                                Layout.fillWidth: true
-                                                Layout.minimumWidth: 0
+                                            Column {
+                                                x: screen.projectColumnX
+                                                width: screen.projectColumnWidth
+                                                anchors.verticalCenter: parent.verticalCenter
                                                 spacing: 2
                                                 Label {
                                                     objectName: "projectName_" + projectRow.projectId
-                                                    Layout.fillWidth: true
+                                                    width: parent.width
                                                     text: projectRow.name
                                                     color: Theme.text
                                                     font.family: Theme.fontFamily
                                                     font.weight: Font.DemiBold
+                                                    font.pixelSize: screen.tableContentWidth > 1000 ? 16 : 14
                                                     elide: Text.ElideRight
                                                     Accessible.name: "Project name: " + projectRow.name
                                                 }
                                                 Label {
                                                     objectName: "projectPath_" + projectRow.projectId
-                                                    Layout.fillWidth: true
+                                                    width: parent.width
                                                     text: projectRow.path
                                                     color: Theme.mutedText
                                                     font.family: Theme.fontFamily
-                                                    font.pixelSize: 11
+                                                    font.pixelSize: screen.tableContentWidth > 1000 ? 13 : 12
                                                     elide: Text.ElideMiddle
                                                     Accessible.name: "Project path: " + projectRow.path
                                                 }
                                             }
-                                            RowLayout {
-                                                Layout.preferredWidth: screen.stacksColumnWidth
-                                                spacing: 4
-                                                Repeater {
-                                                    model: screen.compactTable && projectRow.stackBadges.length > 2
-                                                           ? [projectRow.stackBadges[0], "+" + (projectRow.stackBadges.length - 1)]
-                                                           : projectRow.stackBadges
-                                                    delegate: Badge {
-                                                        required property string modelData
-                                                        text: modelData
+                                            Item {
+                                                x: screen.stacksColumnX
+                                                width: screen.stacksColumnWidth
+                                                height: parent.height
+                                                Item {
+                                                    objectName: "stackBadges_" + projectRow.projectId
+                                                    anchors.fill: parent
+                                                    Repeater {
+                                                        model: screen.compactTable && projectRow.stackBadges.length > 2
+                                                               ? [projectRow.stackBadges[0], "+" + (projectRow.stackBadges.length - 1)]
+                                                               : projectRow.stackBadges
+                                                        delegate: Badge {
+                                                            required property string modelData
+                                                            required property int index
+                                                            text: modelData
+                                                            width: screen.badgeWidth
+                                                            x: index * (screen.badgeWidth + screen.tableGap)
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            Accessible.name: modelData.startsWith("+")
+                                                                ? projectRow.stackBadges.join(", ")
+                                                                : modelData
+                                                            ToolTip.visible: false
+                                                            ToolTip.text: projectRow.stackBadges.join(", ")
+                                                        }
                                                     }
                                                 }
                                             }
                                             Label {
                                                 objectName: "projectInstanceCount_" + projectRow.projectId
-                                                Layout.preferredWidth: screen.instancesColumnWidth
+                                                x: screen.instancesColumnX
+                                                width: screen.instancesColumnWidth
                                                 text: String(projectRow.instanceCount)
                                                 color: Theme.text
                                                 font.family: Theme.fontFamily
+                                                anchors.verticalCenter: parent.verticalCenter
                                             }
                                             Label {
                                                 objectName: "projectLastRun_" + projectRow.projectId
-                                                Layout.preferredWidth: screen.lastRunColumnWidth
+                                                x: screen.lastRunColumnX
+                                                width: screen.lastRunColumnWidth
                                                 text: projectRow.lastRun && projectRow.lastRun.toString().length
                                                       ? Qt.formatDateTime(projectRow.lastRun, "MMM d, yyyy") : "—"
                                                 color: Theme.mutedText
                                                 font.family: Theme.fontFamily
                                                 font.pixelSize: 12
                                                 Accessible.name: projectRow.lastRun ? "Last run" : "Last run: Never"
+                                                anchors.verticalCenter: parent.verticalCenter
                                             }
-                                            RowLayout {
-                                                Layout.preferredWidth: screen.actionsColumnWidth
+                                            Row {
+                                                x: screen.actionsColumnX
+                                                width: screen.actionsColumnWidth
+                                                y: (parent.height - height) / 2
                                                 spacing: 2
                                                 ToolButton {
                                                     objectName: "runProjectButton"
                                                     enabled: false
-                                                    Layout.preferredWidth: 36
-                                                    Layout.minimumWidth: 32
-                                                    Layout.preferredHeight: 36
+                                                    width: 34
+                                                    height: 36
+                                                    y: (parent.height - height) / 2
                                                     icon.source: "qrc:/qt/qml/StackPad/assets/run.svg"
                                                     icon.width: 20
                                                     icon.height: 20
@@ -277,9 +310,9 @@ Item {
                                                 ToolButton {
                                                     objectName: "stopProjectButton"
                                                     enabled: false
-                                                    Layout.preferredWidth: 36
-                                                    Layout.minimumWidth: 32
-                                                    Layout.preferredHeight: 36
+                                                    width: 34
+                                                    height: 36
+                                                    y: (parent.height - height) / 2
                                                     icon.source: "qrc:/qt/qml/StackPad/assets/stop.svg"
                                                     icon.width: 20
                                                     icon.height: 20
@@ -289,9 +322,9 @@ Item {
                                                 }
                                                 ToolButton {
                                                     objectName: "removeProjectButton"
-                                                    Layout.preferredWidth: 36
-                                                    Layout.minimumWidth: 32
-                                                    Layout.preferredHeight: 36
+                                                    width: 34
+                                                    height: 36
+                                                    y: (parent.height - height) / 2
                                                     icon.width: 20
                                                     icon.height: 20
                                                     Accessible.name: "Remove " + projectRow.name + " from StackPad"

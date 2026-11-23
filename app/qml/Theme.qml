@@ -14,10 +14,30 @@ QtObject {
     readonly property color starting: "#3b3224"
     readonly property color failed: "#3a2330"
     readonly property color badge: "#233143"
+    readonly property color viteBadge: "#39334d"
+    readonly property color nodeBadge: "#294136"
+    readonly property color expoBadge: "#263e4b"
+    readonly property color neutralBadge: "#303b49"
     readonly property color selected: "#1c3048"
     readonly property color runningText: "#8de0bd"
     readonly property color failedText: "#ff9cab"
     readonly property color startingText: "#f4ca78"
+    readonly property color stoppedDot: "#ef6b75"
+    readonly property color runningDot: "#65d6a4"
+    function stackBadgeColor(name) {
+        const key = String(name).toLowerCase()
+        if (key === "vite") return viteBadge
+        if (key === "node") return nodeBadge
+        if (key === "expo") return expoBadge
+        return neutralBadge
+    }
+    function stackBadgeTextColor(name) {
+        const key = String(name).toLowerCase()
+        if (key === "vite") return "#d5c9f0"
+        if (key === "node") return "#bce4c9"
+        if (key === "expo") return "#b9e4f0"
+        return text
+    }
     readonly property int spacing: 8
     readonly property int radius: 8
     readonly property int sidebarWidth: 88

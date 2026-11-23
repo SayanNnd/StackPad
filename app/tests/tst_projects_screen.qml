@@ -241,5 +241,232 @@ Item {
                 cleanupSetup(setup)
             }
         }
+
+        function test_wideTableKeepsProjectColumnAndRowsReadable() {
+            let setup
+            try {
+                setup = createShell([
+                    makeRow("wide-id", "Readable project", "C:/work/readable", "", ["Vite"])
+                ])
+                setup.shell.width = 1600
+                tryCompare(setup.shell, "width", 1600, 1000,
+                           "Window did not reach wide viewport width")
+                wait(0)
+                tryVerify(function() {
+                    const row = findVisual(setup.shell, "projectRow_wide-id")
+                    return row !== null && row.width > 1000
+                }, 1000, "Wide project row did not appear")
+                const row = findVisual(setup.shell, "projectRow_wide-id")
+                const name = findChild(row, "projectName_wide-id")
+                const path = findChild(row, "projectPath_wide-id")
+                verify(name.font.pixelSize >= 14,
+                       "Project name is not readable at wide viewport width")
+                verify(path.font.pixelSize >= 12,
+                       "Project path is not readable at wide viewport width")
+                verify(name.width < row.width * 0.5,
+                       "Project column consumes excessive width instead of leaving room for Stacks")
+                verify(row.height <= 56,
+                       "Project row is unnecessarily tall")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_normalWidthStackBadgesAreEqualAndAdjacent() {
+            let setup
+            try {
+                setup = createShell([
+                    makeRow("badge-id", "Alpha", "C:/work/alpha", "", ["Vite", "Node"])
+                ])
+                const row = findVisual(setup.shell, "projectRow_badge-id")
+                tryVerify(function() { return row !== null && row.width > 0 },
+                          1000, "Project row did not lay out")
+                const badges = []
+                const descendants = [row]
+                while (descendants.length) {
+                    const item = descendants.pop()
+                    if ((item.text === "Vite" || item.text === "Node") &&
+                            item.background !== undefined)
+                        badges.push(item)
+                    const children = item.children || []
+                    for (let i = 0; i < children.length; ++i)
+                        descendants.push(children[i])
+                }
+                compare(badges.length, 2, "Expected both stack badges")
+                compare(badges[0].width, badges[1].width,
+                        "Stack badges must have equal widths")
+                const first = badges[0].mapToItem(row, 0, 0)
+                const second = badges[1].mapToItem(row, 0, 0)
+                verify(Math.abs(first.x - second.x) <= badges[0].width + 8,
+                       "Stack badges must be adjacent")
+                verify(badges[0].background.color.toString() !==
+                       badges[1].background.color.toString(),
+                       "Different stack labels need different badge fills")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_statusPillHugsStoppedLabelAndUsesLiveDots() {
+            let setup
+            try {
+                setup = createShell([
+                    makeRow("status-id", "Alpha", "C:/work/alpha", "", ["Vite"])
+                ])
+                const row = findVisual(setup.shell, "projectRow_status-id")
+                tryVerify(function() { return row !== null && row.width > 0 },
+                          1000, "Project row did not lay out")
+                const pill = findChild(row, "projectStatus_status-id")
+                const reservedWidth = pill.width
+                const dot = findChild(pill, "statusDot")
+                verify(pill.background.width <= pill.contentWidth +
+                       pill.leftPadding + pill.rightPadding + 24 &&
+                       pill.background.width < reservedWidth,
+                       "Stopped pill background must hug its label, not fill reserved status column")
+                verify(dot !== null && dot.color.r > dot.color.g * 1.5 &&
+                       dot.color.r > dot.color.b * 1.5,
+                       "Stopped status dot must be red")
+                setup.model.projects = [{
+                    projectId: "status-id", name: "Alpha", path: "C:/work/alpha",
+                    stackBadges: ["Vite"], instanceCount: 2, status: "running",
+                    lastRun: null, instanceName: "web api"
+                }]
+                let previousOpacity = dot.opacity
+                tryVerify(function() {
+                    const runningPill = findChild(
+                        findVisual(setup.shell, "projectRow_status-id"),
+                        "projectStatus_status-id")
+                    const runningDot = runningPill && findChild(runningPill, "statusDot")
+                    return runningDot !== null && runningDot !== undefined &&
+                           runningDot.color.g > runningDot.color.r * 1.3 &&
+                           runningDot.color.g > runningDot.color.b &&
+                           Math.abs(runningDot.opacity - previousOpacity) > 0.05
+                }, 1500, "Running status dot must be green and change opacity while pulsing")
+                const runningPill = findChild(
+                    findVisual(setup.shell, "projectRow_status-id"),
+                    "projectStatus_status-id")
+                compare(runningPill.text.toLowerCase(), "running",
+                        "Running status label must preserve its meaning")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_stackBadgesStayWithinStacksColumnAcrossWidths() {
+            let setup
+            try {
+                setup = createShell([
+                    makeRow("stack-bounds-id", "Alpha", "C:/work/alpha", "",
+                            ["Vite", "Node", "Expo", "Unknown"])
+                ])
+                const widths = [760, 1100, 1600]
+                const row = findVisual(setup.shell, "projectRow_stack-bounds-id")
+                tryVerify(function() { return row !== null && row.width > 0 },
+                          1000, "Project row did not initially lay out")
+                for (let widthIndex = 0; widthIndex < widths.length; ++widthIndex) {
+                    const width = widths[widthIndex]
+                    const previousRowWidth = row.width
+                    const growing = width > setup.shell.width
+                    setup.shell.width = width
+                    tryCompare(setup.shell, "width", width, 1000,
+                               "Window did not reach " + width + "px")
+                    tryVerify(function() {
+                        return growing ? row.width > previousRowWidth
+                                        : row.width < previousRowWidth
+                    }, 1000, "Project row width did not follow window resize to " + width + "px")
+                    const instances = findChild(row, "projectInstanceCount_stack-bounds-id")
+                    const stackBadges = []
+                    const pending = [row]
+                    while (pending.length) {
+                        const item = pending.pop()
+                        if (["Vite", "Node", "Expo", "Unknown", "+3"].includes(item.text) &&
+                                item.background !== undefined)
+                            stackBadges.push(item)
+                        const children = item.children || []
+                        for (let i = 0; i < children.length; ++i)
+                            pending.push(children[i])
+                    }
+                    verify(stackBadges.length > 0,
+                           "No stack badges shown at " + width + "px")
+                    let rightmostBadge = 0
+                    for (let i = 0; i < stackBadges.length; ++i) {
+                        const point = stackBadges[i].mapToItem(row, 0, 0)
+                        rightmostBadge = Math.max(rightmostBadge,
+                                                  point.x + stackBadges[i].width)
+                    }
+                    const instancesPoint = instances.mapToItem(row, 0, 0)
+                    verify(rightmostBadge <= instancesPoint.x - 6,
+                           "Stack badge overlaps Instances column at " + width +
+                           "px: badge right=" + rightmostBadge +
+                           ", Instances x=" + instancesPoint.x)
+                    if (width === 760) {
+                        verify(stackBadges.some(function(badge) { return badge.text === "+3" }),
+                               "Compact overflow badge must identify the three hidden stacks")
+                    } else {
+                        const shown = stackBadges.map(function(badge) { return badge.text })
+                        for (const label of ["Vite", "Node", "Expo", "Unknown"])
+                            verify(shown.includes(label),
+                                   "Wide table omitted stack badge " + label)
+                    }
+                }
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_wideHeadersAlignWithTheirRowColumns() {
+            let setup
+            try {
+                setup = createShell([
+                    makeRow("header-align-id", "Alpha", "C:/work/alpha", "",
+                            ["Vite", "Node"])
+                ])
+                const row = findVisual(setup.shell, "projectRow_header-align-id")
+                tryVerify(function() { return row !== null && row.width > 0 },
+                          1000, "Wide project row did not initially lay out")
+                const previousRowWidth = row.width
+                setup.shell.width = 1600
+                tryCompare(setup.shell, "width", 1600, 1000,
+                           "Window did not reach wide viewport width")
+                tryVerify(function() { return row.width > previousRowWidth },
+                          1000, "Wide project row width did not follow window resize")
+
+                function findTextItem(root, text, hasBackground) {
+                    const pending = [root]
+                    while (pending.length) {
+                        const item = pending.pop()
+                        if (item.text === text &&
+                                (!hasBackground || item.background !== undefined))
+                            return item
+                        const children = item.children || []
+                        for (let i = 0; i < children.length; ++i)
+                            pending.push(children[i])
+                    }
+                    return null
+                }
+
+                const headers = {}
+                for (const label of ["Stacks", "Instances", "Last run", "Actions"]) {
+                    headers[label] = findTextItem(setup.shell.contentItem, label)
+                    verify(headers[label] !== null, "Missing " + label + " table header")
+                }
+                const firstBadge = findTextItem(row, "Vite", true)
+                const rowColumns = {
+                    "Stacks": firstBadge,
+                    "Instances": findChild(row, "projectInstanceCount_header-align-id"),
+                    "Last run": findChild(row, "projectLastRun_header-align-id"),
+                    "Actions": findChild(row, "runProjectButton")
+                }
+                for (const label of Object.keys(rowColumns)) {
+                    const headerX = headers[label].mapToItem(setup.shell.contentItem, 0, 0).x
+                    const rowX = rowColumns[label].mapToItem(setup.shell.contentItem, 0, 0).x
+                    verify(Math.abs(headerX - rowX) <= 6,
+                           label + " header and row column starts differ by more than 6px: " +
+                           headerX + " vs " + rowX)
+                }
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
     }
 }
