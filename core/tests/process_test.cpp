@@ -3,13 +3,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Windows.h>
+#include <TlHelp32.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,6 +25,13 @@
 using namespace std::chrono_literals;
 
 namespace {
+
+struct CloseHandleOnExit {
+    void operator()(void* handle) const {
+        if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+};
+using ScopedHandle = std::unique_ptr<void, CloseHandleOnExit>;
 
 class TemporaryFixture {
 public:
@@ -165,6 +175,115 @@ bool wait_for_marker(const std::filesystem::path& path, LaunchMarker& result) {
     return false;
 }
 
+DWORD parent_process_id(DWORD process_id) {
+    ScopedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snapshot || snapshot.get() == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if (!Process32FirstW(snapshot.get(), &entry)) return 0;
+    do {
+        if (entry.th32ProcessID == process_id) return entry.th32ParentProcessID;
+    } while (Process32NextW(snapshot.get(), &entry));
+    return 0;
+}
+
+DWORD direct_child_process_id(DWORD process_id) {
+    ScopedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snapshot || snapshot.get() == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if (!Process32FirstW(snapshot.get(), &entry)) return 0;
+    do {
+        if (entry.th32ParentProcessID == process_id &&
+            _wcsicmp(entry.szExeFile, L"testhelper.exe") == 0) {
+            return entry.th32ProcessID;
+        }
+    } while (Process32NextW(snapshot.get(), &entry));
+    return 0;
+}
+
+class ScopedConsoleDetach {
+public:
+    ScopedConsoleDetach() : handles_{GetStdHandle(STD_INPUT_HANDLE),
+                                    GetStdHandle(STD_OUTPUT_HANDLE),
+                                    GetStdHandle(STD_ERROR_HANDLE)} {
+        std::vector<DWORD> processes(32);
+        auto count = GetConsoleProcessList(processes.data(),
+                                           static_cast<DWORD>(processes.size()));
+        if (count == 0) {
+            const auto error = GetLastError();
+            REQUIRE((error == ERROR_INVALID_HANDLE || error == ERROR_INVALID_PARAMETER));
+            was_detached_ = true;
+            return;
+        }
+        if (count > static_cast<DWORD>(processes.size())) {
+            processes.resize(count);
+            count = GetConsoleProcessList(processes.data(),
+                                          static_cast<DWORD>(processes.size()));
+        }
+        REQUIRE(count != 0);
+        processes.resize(count);
+        const auto parent_id = parent_process_id(GetCurrentProcessId());
+        if (std::find(processes.begin(), processes.end(), parent_id) != processes.end()) {
+            console_process_ = parent_id;
+        } else {
+            const auto peer = std::find_if(processes.begin(), processes.end(),
+                                           [](DWORD process_id) {
+                                               return process_id != GetCurrentProcessId();
+                                           });
+            REQUIRE(peer != processes.end());
+            console_process_ = *peer;
+        }
+        console_process_handle_.reset(OpenProcess(SYNCHRONIZE, FALSE, console_process_));
+        REQUIRE(console_process_handle_ != nullptr);
+        REQUIRE(FreeConsole());
+        detached_ = true;
+    }
+
+    ~ScopedConsoleDetach() {
+        if (detached_ && console_process_ != 0 && AttachConsole(console_process_)) {
+            restore_standard_handles();
+        }
+    }
+
+    bool restore() {
+        if (was_detached_) {
+            return consoleless() && standard_handles_unchanged();
+        }
+        if (detached_) {
+            if (!AttachConsole(console_process_)) return false;
+            detached_ = false;
+        }
+        return restore_standard_handles() && !consoleless();
+    }
+
+    bool consoleless() const {
+        std::array<DWORD, 1> process{};
+        SetLastError(ERROR_SUCCESS);
+        if (GetConsoleProcessList(process.data(), 1) != 0) return false;
+        const auto error = GetLastError();
+        return error == ERROR_INVALID_HANDLE || error == ERROR_INVALID_PARAMETER;
+    }
+
+    bool standard_handles_unchanged() const {
+        return handles_[0] == GetStdHandle(STD_INPUT_HANDLE) &&
+               handles_[1] == GetStdHandle(STD_OUTPUT_HANDLE) &&
+               handles_[2] == GetStdHandle(STD_ERROR_HANDLE);
+    }
+
+private:
+    bool restore_standard_handles() const {
+        return SetStdHandle(STD_INPUT_HANDLE, handles_[0]) &&
+               SetStdHandle(STD_OUTPUT_HANDLE, handles_[1]) &&
+               SetStdHandle(STD_ERROR_HANDLE, handles_[2]) &&
+               standard_handles_unchanged();
+    }
+
+    std::array<HANDLE, 3> handles_;
+    DWORD console_process_ = 0;
+    ScopedHandle console_process_handle_;
+    bool detached_ = false;
+    bool was_detached_ = false;
+};
+
 } // namespace
 
 TEST_CASE("Windows backend launches with redirected pipes, cwd, and environment overrides",
@@ -206,6 +325,341 @@ TEST_CASE("Windows backend rejects a foreign process token without stopping its 
     CHECK(WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
     CloseHandle(process);
     CHECK(owner->stop(*run).has_value());
+}
+
+TEST_CASE("Windows backend stops one instance without affecting another",
+          "[process][windows][job]") {
+    TemporaryFixture first_fixture;
+    TemporaryFixture second_fixture;
+    auto backend = stackpad::makeProcessBackend();
+    auto first = backend->start(launch_check_instance(first_fixture.working_directory(), true), {});
+    auto second = backend->start(launch_check_instance(second_fixture.working_directory(), true), {});
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    auto first_run = std::move(*first);
+    auto second_run = std::move(*second);
+
+    LaunchMarker first_marker;
+    LaunchMarker second_marker;
+    REQUIRE(wait_for_marker(first_fixture.marker(), first_marker));
+    REQUIRE(wait_for_marker(second_fixture.marker(), second_marker));
+    const ScopedHandle first_process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                                 FALSE, first_marker.process_id));
+    const ScopedHandle second_process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                                  FALSE, second_marker.process_id));
+    REQUIRE(first_process != nullptr);
+    REQUIRE(second_process != nullptr);
+    BOOL first_in_job = FALSE;
+    BOOL second_in_job = FALSE;
+    REQUIRE(IsProcessInJob(first_process.get(), nullptr, &first_in_job));
+    REQUIRE(IsProcessInJob(second_process.get(), nullptr, &second_in_job));
+    CHECK(first_in_job);
+    CHECK(second_in_job);
+
+    REQUIRE(backend->stop(*first_run).has_value());
+    CHECK(WaitForSingleObject(first_process.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(second_process.get(), 0) == WAIT_TIMEOUT);
+    CHECK(backend->stop(*second_run).has_value());
+    CHECK(WaitForSingleObject(second_process.get(), 5'000) == WAIT_OBJECT_0);
+}
+
+TEST_CASE("Windows backend sends Ctrl+Break only to the requested detached run",
+          "[process][windows][callbacks]") {
+    ScopedConsoleDetach detached_host;
+    TemporaryFixture first_fixture;
+    TemporaryFixture second_fixture;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<bool, 2> ready{};
+    std::array<bool, 2> acknowledged{};
+    std::array<std::optional<stackpad::ProcessExit>, 2> exits;
+    auto backend = stackpad::makeProcessBackend();
+    const auto callbacks = [&](std::size_t index) {
+        return stackpad::ProcessCallbacks{
+            [&, index](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (line.text == "ready") ready[index] = true;
+                    if (line.text == "ack") acknowledged[index] = true;
+                }
+                changed.notify_all();
+            },
+            [&, index](const stackpad::InstanceId&, stackpad::ProcessExit exit) {
+                {
+                    std::lock_guard lock(mutex);
+                    exits[index] = exit;
+                }
+                changed.notify_all();
+            }
+        };
+    };
+    auto first_instance = launch_check_instance(first_fixture.working_directory());
+    auto second_instance = launch_check_instance(second_fixture.working_directory());
+    first_instance.id = "cooperative-a";
+    second_instance.id = "cooperative-b";
+    first_instance.command.args = {"cooperative-stop"};
+    second_instance.command.args = {"cooperative-stop"};
+    auto first = backend->start(first_instance, callbacks(0));
+    REQUIRE(first.has_value());
+    auto first_run = std::move(*first);
+    auto second = backend->start(second_instance, callbacks(1));
+    REQUIRE(second.has_value());
+    auto second_run = std::move(*second);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return ready[0] && ready[1]; }));
+    }
+
+    REQUIRE(backend->stop(*first_run).has_value());
+    CHECK(detached_host.consoleless());
+    CHECK(detached_host.standard_handles_unchanged());
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return exits[0].has_value(); }));
+        REQUIRE(acknowledged[0]);
+        REQUIRE(exits[0].has_value());
+        CHECK(exits[0]->code == 37);
+        CHECK_FALSE(exits[0]->forced);
+        CHECK(exits[0]->cause == stackpad::ProcessExitCause::RequestedStop);
+        CHECK_FALSE(changed.wait_for(lock, 500ms,
+                                     [&] { return acknowledged[1] || exits[1].has_value(); }));
+        CHECK_FALSE(acknowledged[1]);
+        CHECK_FALSE(exits[1].has_value());
+    }
+    REQUIRE(backend->stop(*second_run).has_value());
+    CHECK(detached_host.consoleless());
+    CHECK(detached_host.standard_handles_unchanged());
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return exits[1].has_value(); }));
+        REQUIRE(acknowledged[1]);
+        CHECK(exits[1]->code == 37);
+        CHECK_FALSE(exits[1]->forced);
+        CHECK(exits[1]->cause == stackpad::ProcessExitCause::RequestedStop);
+    }
+    REQUIRE(detached_host.restore());
+}
+
+TEST_CASE("Windows backend gives a signaled grandchild time to exit after its launcher exits",
+          "[process][windows][job]") {
+    ScopedConsoleDetach detached_host;
+    TemporaryFixture fixture;
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"quick-stop-grandchild"};
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    DWORD child_id = 0;
+    std::optional<stackpad::ProcessExit> exit;
+    auto backend = stackpad::makeProcessBackend();
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            DWORD parsed = 0;
+            const auto [end, error] = std::from_chars(line.text.data(),
+                                                       line.text.data() + line.text.size(), parsed);
+            if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                {
+                    std::lock_guard lock(mutex);
+                    child_id = parsed;
+                }
+                changed.notify_all();
+            }
+        },
+        [&](const stackpad::InstanceId&, stackpad::ProcessExit value) {
+            {
+                std::lock_guard lock(mutex);
+                exit = value;
+            }
+            changed.notify_all();
+        }
+    });
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return child_id != 0; }));
+    }
+    const DWORD launcher_id = parent_process_id(child_id);
+    REQUIRE(launcher_id != 0);
+    const auto ack_name = L"Local\\StackPad-6-3-ack-" + std::to_wstring(launcher_id);
+    const ScopedHandle acknowledged(OpenEventW(SYNCHRONIZE, FALSE, ack_name.c_str()));
+    const ScopedHandle child(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                         FALSE, child_id));
+    const ScopedHandle launcher(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                            FALSE, launcher_id));
+    REQUIRE(acknowledged != nullptr);
+    REQUIRE(child != nullptr);
+    REQUIRE(launcher != nullptr);
+    REQUIRE(WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT);
+    REQUIRE(WaitForSingleObject(launcher.get(), 0) == WAIT_TIMEOUT);
+
+    REQUIRE(backend->stop(*run).has_value());
+    CHECK(detached_host.consoleless());
+    CHECK(WaitForSingleObject(acknowledged.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(launcher.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(child.get(), 5'000) == WAIT_OBJECT_0);
+    DWORD child_exit = STILL_ACTIVE;
+    REQUIRE(GetExitCodeProcess(child.get(), &child_exit));
+    CHECK(child_exit == 49);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return exit.has_value(); }));
+        REQUIRE(exit.has_value());
+        CHECK(exit->code == 37);
+        CHECK_FALSE(exit->forced);
+        CHECK(exit->cause == stackpad::ProcessExitCause::RequestedStop);
+    }
+    CHECK(detached_host.standard_handles_unchanged());
+    REQUIRE(detached_host.restore());
+}
+
+TEST_CASE("Windows backend stops a launcher and its spawned grandchild together",
+          "[process][windows][job]") {
+    TemporaryFixture fixture;
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"spawn-grandchild"};
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    DWORD child_id = 0;
+    auto backend = stackpad::makeProcessBackend();
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            DWORD parsed = 0;
+            const auto [end, error] = std::from_chars(line.text.data(),
+                                                       line.text.data() + line.text.size(), parsed);
+            if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                {
+                    std::lock_guard lock(mutex);
+                    child_id = parsed;
+                }
+                changed.notify_all();
+            }
+        },
+        {}
+    });
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return child_id != 0; }));
+    }
+    const DWORD launcher_id = parent_process_id(child_id);
+    REQUIRE(launcher_id != 0);
+    const ScopedHandle launcher(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                            FALSE, launcher_id));
+    const ScopedHandle child(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                         FALSE, child_id));
+    REQUIRE(launcher != nullptr);
+    REQUIRE(child != nullptr);
+    BOOL launcher_in_job = FALSE;
+    BOOL child_in_job = FALSE;
+    REQUIRE(IsProcessInJob(launcher.get(), nullptr, &launcher_in_job));
+    REQUIRE(IsProcessInJob(child.get(), nullptr, &child_in_job));
+    CHECK(launcher_in_job);
+    CHECK(child_in_job);
+    REQUIRE(WaitForSingleObject(launcher.get(), 0) == WAIT_TIMEOUT);
+    REQUIRE(WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT);
+
+    REQUIRE(backend->stop(*run).has_value());
+    CHECK(WaitForSingleObject(launcher.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(child.get(), 5'000) == WAIT_OBJECT_0);
+}
+
+TEST_CASE("Windows backend stopAll drains multiple owned trees and exits once",
+          "[process][windows][job]") {
+    TemporaryFixture fixture;
+    auto backend = stackpad::makeProcessBackend();
+    std::vector<ScopedHandle> processes;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<DWORD> child_ids;
+    std::vector<stackpad::InstanceId> exits;
+    std::vector<std::unique_ptr<stackpad::ProcessHandle>> runs;
+    for (int i = 0; i < 2; ++i) {
+        auto instance = launch_check_instance(fixture.working_directory());
+        instance.id += std::to_string(i);
+        instance.command.args = {"spawn-grandchild"};
+        auto started = backend->start(instance, {
+            [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+                DWORD id = 0;
+                const auto [end, error] = std::from_chars(line.text.data(),
+                    line.text.data() + line.text.size(), id);
+                if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                    { std::lock_guard lock(mutex); child_ids.push_back(id); }
+                    changed.notify_all();
+                }
+            },
+            [&](const stackpad::InstanceId& id, stackpad::ProcessExit) {
+                std::lock_guard lock(mutex);
+                exits.push_back(id);
+            }});
+        REQUIRE(started.has_value());
+        runs.push_back(std::move(*started));
+    }
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(changed.wait_for(lock, 5s, [&] { return child_ids.size() == 2; }));
+        for (auto id : child_ids) {
+            const auto launcher_id = parent_process_id(id);
+            REQUIRE(launcher_id != 0);
+            processes.emplace_back(OpenProcess(SYNCHRONIZE, FALSE, launcher_id));
+            processes.emplace_back(OpenProcess(SYNCHRONIZE, FALSE, id));
+            REQUIRE(processes[processes.size() - 2] != nullptr);
+            REQUIRE(processes.back() != nullptr);
+        }
+    }
+    REQUIRE(backend->stopAll().has_value());
+    for (const auto& process : processes)
+        CHECK(WaitForSingleObject(process.get(), 5'000) == WAIT_OBJECT_0);
+    {
+        std::lock_guard lock(mutex);
+        CHECK(exits.size() == 2);
+        CHECK(exits[0] != exits[1]);
+    }
+    CHECK(backend->stopAll().has_value());
+    { std::lock_guard lock(mutex); CHECK(exits.size() == 2); }
+}
+
+TEST_CASE("Windows backend token release stops its active tree and drains callbacks",
+          "[process][windows][job]") {
+    TemporaryFixture fixture;
+    auto instance = launch_check_instance(fixture.working_directory());
+    instance.command.args = {"spawn-grandchild"};
+    std::mutex mutex;
+    std::condition_variable changed;
+    DWORD child_id = 0;
+    int lines = 0;
+    int exits = 0;
+    auto backend = stackpad::makeProcessBackend();
+    auto started = backend->start(instance, {
+        [&](const stackpad::InstanceId&, const stackpad::LogLine& line) {
+            DWORD id = 0;
+            const auto [end, error] = std::from_chars(line.text.data(),
+                line.text.data() + line.text.size(), id);
+            if (error == std::errc{} && end == line.text.data() + line.text.size()) {
+                { std::lock_guard lock(mutex); child_id = id; ++lines; }
+                changed.notify_all();
+            }
+        },
+        [&](const stackpad::InstanceId&, stackpad::ProcessExit) {
+            std::lock_guard lock(mutex);
+            ++exits;
+        }});
+    REQUIRE(started.has_value());
+    auto run = std::move(*started);
+    { std::unique_lock lock(mutex); REQUIRE(changed.wait_for(lock, 5s, [&] { return child_id != 0; })); }
+    const auto launcher_id = parent_process_id(child_id);
+    const ScopedHandle launcher(OpenProcess(SYNCHRONIZE, FALSE, launcher_id));
+    const ScopedHandle child(OpenProcess(SYNCHRONIZE, FALSE, child_id));
+    REQUIRE(launcher != nullptr);
+    REQUIRE(child != nullptr);
+    run.reset();
+    CHECK(WaitForSingleObject(launcher.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(child.get(), 5'000) == WAIT_OBJECT_0);
+    { std::lock_guard lock(mutex); CHECK(lines == 1); CHECK(exits == 1); }
+    CHECK(backend->stopAll().has_value());
+    { std::lock_guard lock(mutex); CHECK(lines == 1); CHECK(exits == 1); }
 }
 
 TEST_CASE("Windows process backend reports a failed launch", "[process][windows]") {
@@ -557,6 +1011,7 @@ TEST_CASE("Windows backend isolates a failed instance from a blocked survivor",
 TEST_CASE("Windows backend reports an unrequested exit once and finished stop is a no-op",
           "[process][windows][callbacks]") {
     TemporaryFixture fixture;
+    TemporaryFixture peer_fixture;
     auto instance = launch_check_instance(fixture.working_directory());
     instance.command.args = {"exit", "3"};
 
@@ -564,6 +1019,16 @@ TEST_CASE("Windows backend reports an unrequested exit once and finished stop is
     std::condition_variable changed;
     std::vector<stackpad::ProcessExit> exits;
     auto backend = stackpad::makeProcessBackend();
+    auto peer = backend->start(
+        launch_check_instance(peer_fixture.working_directory(), true), {});
+    REQUIRE(peer.has_value());
+    auto peer_run = std::move(*peer);
+    LaunchMarker peer_marker;
+    REQUIRE(wait_for_marker(peer_fixture.marker(), peer_marker));
+    const ScopedHandle peer_process(OpenProcess(
+        SYNCHRONIZE, FALSE, peer_marker.process_id));
+    REQUIRE(peer_process != nullptr);
+
     auto started = backend->start(instance, {
         {},
         [&](const stackpad::InstanceId&, stackpad::ProcessExit exit) {
@@ -585,14 +1050,22 @@ TEST_CASE("Windows backend reports an unrequested exit once and finished stop is
         CHECK(exits.front().cause == stackpad::ProcessExitCause::Unrequested);
     }
     REQUIRE(backend->stop(*run).has_value());
+    REQUIRE(backend->stop(*run).has_value());
     {
         std::lock_guard lock(mutex);
         CHECK(exits.size() == 1);
+        CHECK(exits.front().code == 3);
+        CHECK_FALSE(exits.front().forced);
+        CHECK(exits.front().cause == stackpad::ProcessExitCause::Unrequested);
     }
+    CHECK(WaitForSingleObject(peer_process.get(), 0) == WAIT_TIMEOUT);
+    REQUIRE(backend->stop(*peer_run).has_value());
+    CHECK(WaitForSingleObject(peer_process.get(), 5'000) == WAIT_OBJECT_0);
 }
 
 TEST_CASE("Windows backend reports requested forced stop after draining output",
           "[process][windows][callbacks]") {
+    ScopedConsoleDetach detached_host;
     TemporaryFixture fixture;
     auto instance = launch_check_instance(fixture.working_directory());
     instance.command.args = {"ignore-term"};
@@ -600,6 +1073,7 @@ TEST_CASE("Windows backend reports requested forced stop after draining output",
     std::mutex mutex;
     std::condition_variable changed;
     bool ready = false;
+    bool acknowledged = false;
     bool exited = false;
     bool line_after_exit = false;
     std::optional<stackpad::ProcessExit> exit;
@@ -610,8 +1084,9 @@ TEST_CASE("Windows backend reports requested forced stop after draining output",
             if (exited) line_after_exit = true;
             if (line.text == "ready") {
                 ready = true;
-                changed.notify_all();
             }
+            if (line.text == "ack") acknowledged = true;
+            changed.notify_all();
         },
         [&](const stackpad::InstanceId&, stackpad::ProcessExit result) {
             {
@@ -628,14 +1103,32 @@ TEST_CASE("Windows backend reports requested forced stop after draining output",
         std::unique_lock lock(mutex);
         REQUIRE(changed.wait_for(lock, 5s, [&] { return ready; }));
     }
+    const auto process_id = direct_child_process_id(GetCurrentProcessId());
+    REQUIRE(process_id != 0);
+    const ScopedHandle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                           FALSE, process_id));
+    REQUIRE(process != nullptr);
+    REQUIRE(WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT);
+    const auto stop_started = std::chrono::steady_clock::now();
     REQUIRE(backend->stop(*run).has_value());
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_started;
+    CHECK(stop_elapsed >= 400ms);
+    CHECK(stop_elapsed < 5s);
+    CHECK(WaitForSingleObject(process.get(), 5'000) == WAIT_OBJECT_0);
+    DWORD actual_exit_code = STILL_ACTIVE;
+    REQUIRE(GetExitCodeProcess(process.get(), &actual_exit_code));
+    CHECK(actual_exit_code != STILL_ACTIVE);
     {
         std::lock_guard lock(mutex);
+        CHECK(acknowledged);
         REQUIRE(exit.has_value());
+        CHECK(exit->code == actual_exit_code);
         CHECK(exit->forced);
         CHECK(exit->cause == stackpad::ProcessExitCause::RequestedStop);
         CHECK_FALSE(line_after_exit);
     }
+    CHECK(detached_host.consoleless());
+    REQUIRE(detached_host.restore());
 }
 
 TEST_CASE("Windows backend reports the actual exit code for a forced stop",

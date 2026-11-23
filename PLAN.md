@@ -123,13 +123,13 @@ Goal: a working build and test loop, and approved module contracts.
 
 ## Phase 6: Clean stop (hardest part, review carefully)
 
-- [ ] **6.1 [A] Assign each instance to its own Job Object** with kill-on-close, started in a new process group. Acceptance: the instance and its children are in that job; two instances are in different jobs.
-- [ ] **6.2 [A] Graceful-stop spike:** try Ctrl+Break to the process group from a console-less GUI-style host, measure what works, and record the chosen mechanism and fallback in an ADR. Acceptance: ADR written, a test proves the chosen mechanism.
-- [ ] **6.3 [A] `stop(instance)`:** graceful stop, wait a grace period, then `TerminateJobObject`. Acceptance: `testhelper spawn-grandchild` leaves no process alive after stop (checked by pid, with polling and a timeout).
-- [ ] **6.4 [A] Stubborn process:** `testhelper ignore-term` is force-killed after the grace period.
-- [ ] **6.5 [A] `stopAll` and stop-on-destruction:** the backend never leaves orphans if the app exits or the object is destroyed normally; closing the job handle kills the tree.
-- [ ] **6.6 [A] Already-exited and double-stop are safe** (no error, no action against a reused pid).
-- [ ] **6.7 [M] Manual check** with a real `npm run dev` project: start, stop, then confirm the port is free (`netstat -ano | findstr :<port>`).
+- [x] **6.1 [A] Assign each instance to its own Job Object** with kill-on-close, started in a new process group. Acceptance: the instance and its children are in that job; two instances are in different jobs.
+- [x] **6.2 [A] Graceful-stop spike:** try Ctrl+Break to the process group from a console-less GUI-style host, measure what works, and record the chosen mechanism and fallback in an ADR. Acceptance: ADR written, a test proves the chosen mechanism.
+- [x] **6.3 [A] `stop(instance)`:** graceful stop, wait a grace period, then `TerminateJobObject`. Acceptance: `testhelper spawn-grandchild` leaves no process alive after stop (checked by pid, with polling and a timeout).
+- [x] **6.4 [A] Stubborn process:** `testhelper ignore-term` is force-killed after the grace period.
+- [x] **6.5 [A] `stopAll` and stop-on-destruction:** the backend never leaves orphans if the app exits or the object is destroyed normally; closing the job handle kills the tree.
+- [x] **6.6 [A] Already-exited and double-stop are safe** (no error, no action against a reused pid).
+- [x] **6.7 [M] Manual check** with a real `npm run dev` project: start, stop, then confirm the port is free (`netstat -ano | findstr :<port>`).
 
 ---
 

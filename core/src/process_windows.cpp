@@ -4,7 +4,9 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -192,6 +194,60 @@ bool safeCmdArgument(const std::wstring& value) {
 
 std::error_code lastError();
 
+bool sendCtrlBreak(HANDLE process, HANDLE job) {
+    static std::mutex consoleMutex;
+    std::lock_guard lock(consoleMutex);
+
+    const DWORD pid = GetProcessId(process);
+    if (!pid || pid == GetCurrentProcessId() ||
+        WaitForSingleObject(process, 0) != WAIT_TIMEOUT)
+        return false;
+
+    std::array<DWORD, 64> clients{};
+    SetLastError(ERROR_SUCCESS);
+    const auto initialCount = GetConsoleProcessList(clients.data(), static_cast<DWORD>(clients.size()));
+    const auto consoleError = GetLastError();
+    if (initialCount != 0 ||
+        (consoleError != ERROR_INVALID_PARAMETER && consoleError != ERROR_INVALID_HANDLE))
+        return false;
+    const auto stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    const auto stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+    const auto stderrHandle = GetStdHandle(STD_ERROR_HANDLE);
+    if (!AttachConsole(pid)) return false;
+
+    BOOL targetInJob = FALSE;
+    bool isolated = IsProcessInJob(process, job, &targetInJob) && targetInJob;
+    const DWORD count = isolated
+        ? GetConsoleProcessList(clients.data(), static_cast<DWORD>(clients.size()))
+        : 0;
+    bool containsTarget = false;
+    if (count && count < clients.size()) {
+        for (DWORD i = 0; isolated && i < count; ++i) {
+            const DWORD clientPid = clients[i];
+            if (clientPid == GetCurrentProcessId()) continue;
+            if (clientPid == pid) {
+                containsTarget = true;
+                continue;
+            }
+            Handle client(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, clientPid));
+            BOOL inJob = FALSE;
+            isolated = client.get() &&
+                       IsProcessInJob(client.get(), job, &inJob) && inJob;
+        }
+    } else {
+        isolated = false;
+    }
+    const bool sent = isolated && containsTarget &&
+                      WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
+                      GetProcessId(process) == pid &&
+                      GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != FALSE;
+    const bool detached = FreeConsole() != FALSE;
+    SetStdHandle(STD_INPUT_HANDLE, stdinHandle);
+    SetStdHandle(STD_OUTPUT_HANDLE, stdoutHandle);
+    SetStdHandle(STD_ERROR_HANDLE, stderrHandle);
+    return sent && detached;
+}
+
 std::wstring systemCmd() {
     std::vector<wchar_t> path(32768);
     const UINT size = GetSystemDirectoryW(path.data(), static_cast<UINT>(path.size()));
@@ -225,29 +281,64 @@ struct Run {
     std::error_code finish() {
         std::unique_lock lock(stateMutex);
         if (!ended && process.get()) {
-            if (TerminateProcess(process.get(), 1)) {
-                exit = ProcessExit{0, true, ProcessExitCause::RequestedStop};
-                if (!TerminateJobObject(job.get(), 1)) {
-                    finishError = lastError();
+            const bool rootRunning = WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT;
+            const bool signaled = rootRunning && sendCtrlBreak(process.get(), job.get());
+            if (signaled) {
+                exit = ProcessExit{0, false, ProcessExitCause::RequestedStop};
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(500);
+                lock.unlock();
+                while (std::chrono::steady_clock::now() < deadline) {
+                    lock.lock();
+                    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+                    const bool queried = job.get() &&
+                        QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                                  &info, sizeof(info), nullptr);
+                    if (!queried) {
+                        if (!finishError) finishError = lastError();
+                        lock.unlock();
+                        break;
+                    }
+                    const bool empty = info.ActiveProcesses == 0;
+                    const bool runEnded = ended;
+                    lock.unlock();
+                    if (empty || runEnded) break;
+                    Sleep(10);
+                }
+                lock.lock();
+            }
+            if (!ended && job.get()) {
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+                if (!QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                               &info, sizeof(info), nullptr)) {
+                    if (!finishError) finishError = lastError();
                     abortCompletion = true;
                     abandonReaders = true;
                     job = Handle{};
-                }
-            } else {
-                const auto terminateError = lastError();
-                const auto wait = WaitForSingleObject(process.get(), 0);
-                if (wait == WAIT_OBJECT_0) {
-                    if (!TerminateJobObject(job.get(), 1)) {
+                } else if (info.ActiveProcesses != 0) {
+                    BOOL rootInJob = FALSE;
+                    const bool ownedRoot = IsProcessInJob(process.get(), job.get(), &rootInJob) &&
+                                           rootInJob;
+                    if (ownedRoot && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
+                        if (TerminateProcess(process.get(), 1)) {
+                            if (rootRunning)
+                                exit = ProcessExit{0, true, ProcessExitCause::RequestedStop};
+                        } else {
+                            const auto terminateError = lastError();
+                            if (WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) {
+                                finishError = terminateError;
+                                abortCompletion = true;
+                                abandonReaders = true;
+                                job = Handle{};
+                            }
+                        }
+                    }
+                    if (job.get() && !TerminateJobObject(job.get(), 1)) {
                         finishError = lastError();
                         abortCompletion = true;
                         abandonReaders = true;
                         job = Handle{};
                     }
-                } else {
-                    finishError = wait == WAIT_FAILED ? lastError() : terminateError;
-                    abortCompletion = true;
-                    abandonReaders = true;
-                    job = Handle{};
                 }
             }
         }
@@ -382,7 +473,7 @@ public:
             if (!CreateProcessW(cmdShim ? cmd.c_str() : executable.c_str(), mutableCommand.data(),
                                 nullptr, nullptr, TRUE,
                                 CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT |
-                                    CREATE_NO_WINDOW,
+                                    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
                                 env.data(), cwd.empty() ? nullptr : cwd.c_str(),
                                 &startup.StartupInfo, &processInfo))
                 return std::unexpected(lastError());
