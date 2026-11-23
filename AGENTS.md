@@ -172,6 +172,7 @@ ctest --test-dir build --output-on-failure
 ## 9. Git workflow
 
 - Start from a clean `main` and create a branch for each requested phase or group of phases, e.g. `phase-2-detect`. Keep all work on that branch.
+- After creating the branch, run the `grilling` (Grill Me) skill with the maintainer before starting each new phase. Review the phase in `PLAN.md`, ask about unresolved scope, design, and acceptance criteria in rounds, and wait for the maintainer to confirm the agreed scope before drafting interfaces or writing tests or code. This does not replace any later approval gate.
 - Only the maintainer stages and commits, after each iteration. Agents never stage, commit, amend, or push. Keep Red-before-Green verification and record both results in the review note; do not create test commits.
 - When work is finished, report the branch and leave it checked out. After the maintainer commits and explicitly asks to merge, verify the working tree is clean, switch to `main`, and fast-forward with `git merge --ff-only`. If it cannot fast-forward, stop and ask. The maintainer pushes.
 - Keep build output, runtime logs, `.env` files, and machine-specific paths out of version control.
