@@ -1,8 +1,11 @@
 #include "project_list_view_model.hpp"
+#include "project_session_registry.hpp"
+#include "project_view_model.hpp"
 
 #include <QMetaObject>
 #include <QDateTime>
 #include <QRegularExpression>
+#include <QTimer>
 
 #include <algorithm>
 
@@ -29,10 +32,19 @@ public:
     enum Role { ProjectIdRole = Qt::UserRole + 1, NameRole, PathRole, StackBadgesRole,
                 InstanceCountRole, StatusRole, LastRunRole, RunningCountRole, CpuPercentRole, MemoryBytesRole };
     using QAbstractListModel::QAbstractListModel;
+    struct Runtime {
+        QString status = QStringLiteral("stopped");
+        int runningCount = 0;
+        double cpuPercent = 0;
+        qulonglong memoryBytes = 0;
+    };
     int rowCount(const QModelIndex& parent = {}) const override { return parent.isValid() ? 0 : rows.size(); }
     QVariant data(const QModelIndex& index, int role) const override {
         if (!index.isValid() || index.row() < 0 || index.row() >= rows.size()) return {};
         const auto& p = rows[index.row()];
+        const auto state = runtime.find(p.id);
+        const Runtime empty;
+        const auto& values = state == runtime.end() ? empty : state->second;
         switch (role) {
         case ProjectIdRole: return fromUtf8(p.id);
         case NameRole: return fromUtf8(p.name);
@@ -46,12 +58,12 @@ public:
             return badges;
         }
         case InstanceCountRole: return static_cast<int>(p.instances.size());
-        case StatusRole: return QStringLiteral("stopped");
+        case StatusRole: return values.status;
         case LastRunRole:
             return p.lastRun ? QVariant(QDateTime::fromSecsSinceEpoch(p.lastRun->time_since_epoch().count())) : QVariant{};
-        case RunningCountRole: return 0;
-        case CpuPercentRole: return 0.0;
-        case MemoryBytesRole: return QVariant::fromValue<qlonglong>(0);
+        case RunningCountRole: return values.runningCount;
+        case CpuPercentRole: return values.cpuPercent;
+        case MemoryBytesRole: return QVariant::fromValue<qulonglong>(values.memoryBytes);
         default: return {};
         }
     }
@@ -63,7 +75,17 @@ public:
     }
     std::vector<stackpad::Project> all;
     QVector<stackpad::Project> rows;
+    std::unordered_map<std::string, Runtime> runtime;
     QString filter;
+    void setRuntime(const std::string& id, Runtime value) {
+        runtime[id] = std::move(value);
+        const auto row = std::find_if(rows.cbegin(), rows.cend(),
+            [&](const auto& project) { return project.id == id; });
+        if (row == rows.cend()) return;
+        const auto index = static_cast<int>(std::distance(rows.cbegin(), row));
+        emit dataChanged(this->index(index, 0), this->index(index, 0),
+                         {StatusRole, RunningCountRole, CpuPercentRole, MemoryBytesRole});
+    }
     void apply() {
         beginResetModel();
         rows.clear();
@@ -80,14 +102,19 @@ public:
 };
 
 ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, QObject* parent)
-    : ProjectListViewModel(store, nullptr, parent) {}
+    : ProjectListViewModel(store, nullptr, nullptr, parent) {}
 
 ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex& storeMutex, QObject* parent)
-    : ProjectListViewModel(store, &storeMutex, parent) {}
+    : ProjectListViewModel(store, &storeMutex, nullptr, parent) {}
 
-ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex* storeMutex, QObject* parent)
+ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex& storeMutex,
+                                           ProjectSessionRegistry& sessions, QObject* parent)
+    : ProjectListViewModel(store, &storeMutex, &sessions, parent) {}
+
+ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::mutex* storeMutex,
+                                           ProjectSessionRegistry* sessions, QObject* parent)
     : QObject(parent), store_(store), storeMutex_(storeMutex ? storeMutex : &ownedStoreMutex_),
-      model_(std::make_unique<Model>()),
+      model_(std::make_unique<Model>()), sessions_(sessions),
       worker_([this] {
           for (;;) {
               std::function<void()> task;
@@ -100,7 +127,40 @@ ProjectListViewModel::ProjectListViewModel(stackpad::ProjectStore& store, std::m
               }
               task();
           }
-      }) { refresh(); }
+      }) {
+    if (sessions_) {
+        runtimeTimer_ = new QTimer(this);
+        runtimeTimer_->setInterval(500);
+        connect(runtimeTimer_, &QTimer::timeout, sessions_,
+                &ProjectSessionRegistry::requestActiveSnapshots);
+        connect(sessions_, &ProjectSessionRegistry::snapshotReady, this,
+                [this](const QString& id, const ProjectSessionSnapshot& snapshot) {
+                    applySnapshot(id, snapshot);
+                });
+        connect(sessions_, &ProjectSessionRegistry::sessionEvent, this,
+                [this](const QString& id, const stackpad::SessionEvent& event) {
+                    if (const auto* status = std::get_if<stackpad::InstanceStatus>(&event.data)) {
+                        if (status->state() == stackpad::InstanceState::Starting ||
+                            status->state() == stackpad::InstanceState::Running)
+                            runtimeTimer_->start();
+                        sessions_->requestSnapshot(id);
+                    }
+                });
+        connect(sessions_, &ProjectSessionRegistry::actionFinished, this,
+                [this](const QString& id, const QString& action, const QString& error) {
+                    const auto found = pendingActions_.find(id.toUtf8().toStdString());
+                    if (found == pendingActions_.end() || found->second != action) return;
+                    pendingActions_.erase(found);
+                    if (errorText_ != error) {
+                        errorText_ = error;
+                        emit errorTextChanged();
+                    }
+                });
+        connect(sessions_, &ProjectSessionRegistry::projectRemovalFinished, this,
+                &ProjectListViewModel::applyRegistryRemoval);
+    }
+    refresh();
+}
 
 ProjectListViewModel::~ProjectListViewModel() {
     { std::lock_guard lock(queueMutex_); stopping_ = true; }
@@ -121,6 +181,10 @@ void ProjectListViewModel::setSearchText(const QString& text) {
 QString ProjectListViewModel::errorText() const { return errorText_; }
 bool ProjectListViewModel::busy() const noexcept { return busy_; }
 QString ProjectListViewModel::selectedProjectId() const { return selectedProjectId_; }
+QObject* ProjectListViewModel::projectDetail() const { return projectDetail_; }
+int ProjectListViewModel::runningCount() const noexcept { return runningCount_; }
+double ProjectListViewModel::cpuPercent() const noexcept { return cpuPercent_; }
+qulonglong ProjectListViewModel::memoryBytes() const noexcept { return memoryBytes_; }
 void ProjectListViewModel::setBusy(bool value) {
     if (busy_ == value) return;
     busy_ = value;
@@ -157,6 +221,7 @@ void ProjectListViewModel::refresh() {
                 }
                 model_->apply();
                 emit projectsChanged();
+                publishRuntimeTotals();
             }
             if (errorText_ != error) { errorText_ = error; emit errorTextChanged(); }
             emit refreshCompleted(error.isEmpty());
@@ -165,9 +230,17 @@ void ProjectListViewModel::refresh() {
     });
 }
 void ProjectListViewModel::removeProject(const QString& id) {
+    const auto key = id.toUtf8().toStdString();
+    if (sessions_) {
+        if (pendingActions_.contains(key)) return;
+        pendingActions_[key] = QStringLiteral("remove");
+        ++pendingOperations_;
+        setBusy(true);
+        sessions_->requestRemoveProject(id);
+        return;
+    }
     ++pendingOperations_;
     setBusy(true);
-    const auto key = id.toUtf8().toStdString();
     enqueue([this, key] {
         std::expected<void, stackpad::StoreError> result;
         { std::lock_guard lock(*storeMutex_); result = store_.remove(key); }
@@ -185,12 +258,134 @@ void ProjectListViewModel::removeProject(const QString& id) {
     });
 }
 
+void ProjectListViewModel::runProject(const QString& id) {
+    if (!sessions_) return;
+    const auto key = id.toUtf8().toStdString();
+    const auto project = std::find_if(model_->all.begin(), model_->all.end(),
+        [&key](const auto& value) { return value.id == key; });
+    if (project == model_->all.end() || project->instances.empty() || pendingActions_.contains(key))
+        return;
+    const auto state = model_->runtime.find(key);
+    if (state != model_->runtime.end() &&
+        (state->second.status == "running" || state->second.status == "starting" ||
+         state->second.status == "stopping"))
+        return;
+    pendingActions_[key] = QStringLiteral("runAll");
+    auto runtime = state == model_->runtime.end() ? Model::Runtime{} : state->second;
+    runtime.status = QStringLiteral("starting");
+    model_->setRuntime(key, runtime);
+    sessions_->requestAction(id, QStringLiteral("runAll"));
+    runtimeTimer_->start();
+}
+
+void ProjectListViewModel::stopProject(const QString& id) {
+    if (!sessions_) return;
+    const auto key = id.toUtf8().toStdString();
+    const auto state = model_->runtime.find(key);
+    if (state == model_->runtime.end() ||
+        (state->second.status != "running" && state->second.status != "starting") ||
+        pendingActions_.contains(key))
+        return;
+    pendingActions_[key] = QStringLiteral("stopAll");
+    auto runtime = state->second;
+    runtime.status = QStringLiteral("stopping");
+    model_->setRuntime(key, runtime);
+    sessions_->requestAction(id, QStringLiteral("stopAll"));
+}
+
+void ProjectListViewModel::applySnapshot(const QString& projectId,
+                                         const ProjectSessionSnapshot& snapshot) {
+    const auto key = projectId.toUtf8().toStdString();
+    Model::Runtime runtime;
+    bool starting = false;
+    bool failed = false;
+    for (const auto& instance : snapshot.instances) {
+        if (instance.state == stackpad::InstanceState::Starting) starting = true;
+        if (instance.state == stackpad::InstanceState::Failed) failed = true;
+        if (instance.state != stackpad::InstanceState::Running) continue;
+        ++runtime.runningCount;
+        if (instance.metrics) {
+            if (instance.metrics->cpuPercent) runtime.cpuPercent += *instance.metrics->cpuPercent;
+            runtime.memoryBytes += instance.metrics->workingSetBytes;
+        }
+    }
+    if (runtime.runningCount) runtime.status = QStringLiteral("running");
+    else if (starting) runtime.status = QStringLiteral("starting");
+    else if (failed) runtime.status = QStringLiteral("failed");
+    model_->setRuntime(key, std::move(runtime));
+    publishRuntimeTotals();
+    const bool active = std::any_of(model_->runtime.begin(), model_->runtime.end(),
+        [](const auto& entry) {
+            return entry.second.status == "running" || entry.second.status == "starting" ||
+                   entry.second.status == "stopping";
+        });
+    if (!active && runtimeTimer_) runtimeTimer_->stop();
+}
+
+void ProjectListViewModel::publishRuntimeTotals() {
+    int running = 0;
+    double cpu = 0;
+    qulonglong memory = 0;
+    for (const auto& project : model_->all) {
+        const auto state = model_->runtime.find(project.id);
+        if (state == model_->runtime.end()) continue;
+        running += state->second.runningCount;
+        cpu += state->second.cpuPercent;
+        memory += state->second.memoryBytes;
+    }
+    if (running == runningCount_ && cpu == cpuPercent_ && memory == memoryBytes_) return;
+    runningCount_ = running;
+    cpuPercent_ = cpu;
+    memoryBytes_ = memory;
+    emit runtimeChanged();
+}
+
+void ProjectListViewModel::applyRegistryRemoval(const QString& projectId, bool removed,
+                                               bool active, const QString& error) {
+    const auto key = projectId.toUtf8().toStdString();
+    const auto pending = pendingActions_.find(key);
+    if (pending == pendingActions_.end() || pending->second != "remove") return;
+    pendingActions_.erase(pending);
+    if (removed) {
+        std::erase_if(model_->all, [&key](const auto& project) { return project.id == key; });
+        model_->runtime.erase(key);
+        if (selectedProjectId_ == projectId) {
+            selectedProjectId_.clear();
+            emit selectedProjectIdChanged();
+            closeProjectDetail();
+        }
+        model_->apply();
+        emit projectsChanged();
+        publishRuntimeTotals();
+    }
+    const auto message = active ? QStringLiteral("Stop the project before removing it.") : error;
+    if (errorText_ != message) {
+        errorText_ = message;
+        emit errorTextChanged();
+    }
+    emit removeProjectCompleted(projectId, removed);
+    finishOperation();
+}
+
 void ProjectListViewModel::selectProject(const QString& id) {
     const bool exists = std::any_of(model_->all.begin(), model_->all.end(), [&id](const auto& project) {
         return fromUtf8(project.id) == id;
     });
-    if (!exists || selectedProjectId_ == id) return;
-    selectedProjectId_ = id;
-    emit selectedProjectIdChanged();
-    emit projectSelected(id);
+    if (!exists) return;
+    if (selectedProjectId_ != id) {
+        selectedProjectId_ = id;
+        emit selectedProjectIdChanged();
+        emit projectSelected(id);
+    }
+    if (!sessions_) return;
+    closeProjectDetail();
+    projectDetail_ = new ProjectViewModel(id, *sessions_, this);
+    emit projectDetailChanged();
+}
+
+void ProjectListViewModel::closeProjectDetail() {
+    if (!projectDetail_) return;
+    delete projectDetail_;
+    projectDetail_ = nullptr;
+    emit projectDetailChanged();
 }

@@ -73,7 +73,7 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 color: "transparent"
-                visible: !!screen.projectList && screen.projectList.busy &&
+                visible: !!screen.projectList && !!screen.projectList.busy &&
                          screen.projectList.totalCount === 0 &&
                          !screen.projectList.errorText
                 Column {
@@ -189,9 +189,10 @@ Item {
                             boundsBehavior: Flickable.StopAtBounds
                             contentWidth: width
                             contentHeight: rowItems.height
-                            Column {
+                            Item {
                                 id: rowItems
                                 width: projectScroll.width
+                                height: projectRows.count * 54
                                 Repeater {
                                     id: projectRows
                                     model: screen.projectList ? screen.projectList.projects : null
@@ -204,9 +205,11 @@ Item {
                                         required property int instanceCount
                                         required property string status
                                         required property var lastRun
+                                        required property int index
                                         objectName: "projectRow_" + projectId
                                         width: rowItems.width
                                         height: 54
+                                        y: index * height
                                         Accessible.name: name + ", " + status + ", " + path
                                         Item {
                                             anchors.fill: parent
@@ -222,21 +225,43 @@ Item {
                                                 width: screen.projectColumnWidth
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 spacing: 2
-                                                Label {
-                                                    objectName: "projectName_" + projectRow.projectId
+                                                Button {
+                                                    objectName: "openProjectButton_" + projectRow.projectId
+                                                    property string projectIdForOpen: projectRow.projectId
                                                     width: parent.width
+                                                    height: 26
+                                                    flat: true
+                                                    leftPadding: 0
+                                                    rightPadding: 0
                                                     text: projectRow.name
-                                                    color: Theme.text
-                                                    font.family: Theme.fontFamily
-                                                    font.weight: Font.DemiBold
-                                                    font.pixelSize: screen.tableContentWidth > 1000 ? 16 : 14
-                                                    elide: Text.ElideRight
-                                                    Accessible.name: "Project name: " + projectRow.name
+                                                    Accessible.name: "Open project " + projectRow.name
+                                                    background: Rectangle {
+                                                        color: "transparent"
+                                                        radius: Theme.radius
+                                                        border.color: parent.activeFocus
+                                                                      ? Theme.accent : "transparent"
+                                                    }
+                                                    contentItem: Label {
+                                                        objectName: "projectName_" + projectRow.projectId
+                                                        text: projectRow.name
+                                                        textFormat: Text.PlainText
+                                                        color: Theme.text
+                                                        font.family: Theme.fontFamily
+                                                        font.weight: Font.DemiBold
+                                                        font.pixelSize: screen.tableContentWidth > 1000 ? 16 : 14
+                                                        elide: Text.ElideRight
+                                                        verticalAlignment: Text.AlignVCenter
+                                                    }
+                                                    onClicked: {
+                                                        if (screen.projectList)
+                                                            screen.projectList.selectProject(projectIdForOpen)
+                                                    }
                                                 }
                                                 Label {
                                                     objectName: "projectPath_" + projectRow.projectId
                                                     width: parent.width
                                                     text: projectRow.path
+                                                    textFormat: Text.PlainText
                                                     color: Theme.mutedText
                                                     font.family: Theme.fontFamily
                                                     font.pixelSize: screen.tableContentWidth > 1000 ? 13 : 12
@@ -298,30 +323,56 @@ Item {
                                                 y: (parent.height - height) / 2
                                                 spacing: 2
                                                 ToolButton {
-                                                    objectName: "runProjectButton"
-                                                    enabled: false
+                                                    objectName: !screen.projectList || !screen.projectList.runProject ||
+                                                                (projectRow.status !== "running" &&
+                                                                 projectRow.status !== "starting" &&
+                                                                 projectRow.status !== "stopping")
+                                                                ? "runProjectButton"
+                                                                : "runProjectButton_" + projectRow.projectId
+                                                    property string actionProjectId: projectRow.projectId
+                                                    enabled: !!screen.projectList && !!screen.projectList.runProject &&
+                                                             !screen.projectList.busy && projectRow.instanceCount > 0 &&
+                                                             projectRow.status !== "running" &&
+                                                             projectRow.status !== "starting" &&
+                                                             projectRow.status !== "stopping"
                                                     width: 34
                                                     height: 36
                                                     y: (parent.height - height) / 2
                                                     icon.source: "qrc:/qt/qml/StackPad/assets/run.svg"
                                                     icon.width: 20
                                                     icon.height: 20
-                                                    Accessible.name: "Run " + projectRow.name + " (not available yet)"
+                                                    Accessible.name: "Run " + projectRow.name
                                                     ToolTip.visible: hovered
-                                                    ToolTip.text: "Run is not available yet"
+                                                    ToolTip.text: "Run project"
+                                                    onClicked: {
+                                                        if (screen.projectList && screen.projectList.runProject)
+                                                            screen.projectList.runProject(actionProjectId)
+                                                    }
                                                 }
                                                 ToolButton {
-                                                    objectName: "stopProjectButton"
-                                                    enabled: false
+                                                    objectName: !screen.projectList || !screen.projectList.stopProject ||
+                                                                projectRow.status === "running" ||
+                                                                projectRow.status === "starting"
+                                                                ? "stopProjectButton"
+                                                                : "stopProjectButton_" + projectRow.projectId
+                                                    property string actionProjectId: projectRow.projectId
+                                                    enabled: !!screen.projectList && !!screen.projectList.stopProject &&
+                                                             !screen.projectList.busy &&
+                                                             (projectRow.status === "running" ||
+                                                              projectRow.status === "starting")
                                                     width: 34
                                                     height: 36
                                                     y: (parent.height - height) / 2
                                                     icon.source: "qrc:/qt/qml/StackPad/assets/stop.svg"
                                                     icon.width: 20
                                                     icon.height: 20
-                                                    Accessible.name: "Stop " + projectRow.name + " (not available yet)"
+                                                    Accessible.name: "Stop " + projectRow.name
                                                     ToolTip.visible: hovered
-                                                    ToolTip.text: "Stop is not available yet"
+                                                    ToolTip.text: "Stop project"
+                                                    onClicked: {
+                                                        if (screen.projectList && screen.projectList.stopProject)
+                                                            screen.projectList.stopProject(actionProjectId)
+                                                    }
                                                 }
                                                 ToolButton {
                                                     objectName: "removeProjectButton"

@@ -5,9 +5,58 @@ import QtTest
 import StackPad as SP
 
 Item {
+    id: testRoot
     width: 640
     height: 480
     visible: true
+
+    Component {
+        id: detailProjectComponent
+        QtObject {
+            property string name: ""
+            property string status: "stopped"
+            property var instances: []
+            property var cpuPercent: 0
+            property var memoryBytes: 0
+        }
+    }
+
+    Component {
+        id: fakeProjectListComponent
+        Item {
+            property var projects: [
+                { projectId: "alpha-id", name: "Alpha project", path: "C:/work/alpha",
+                  stackBadges: ["Vite"], instanceCount: 1, status: "stopped",
+                  lastRun: "", runningCount: 0, cpuPercent: 0, memoryBytes: 0 },
+                { projectId: "beta-id", name: "Beta project", path: "C:/work/beta",
+                  stackBadges: ["Node"], instanceCount: 1, status: "stopped",
+                  lastRun: "", runningCount: 0, cpuPercent: 0, memoryBytes: 0 }
+            ]
+            property string searchText: ""
+            property string selectedProjectId: ""
+            property var projectDetail: null
+            property int totalCount: projects.length
+            property bool busy: false
+            property string errorText: ""
+            property int runningCount: 0
+            property real cpuPercent: 0
+            property double memoryBytes: 0
+            property string runCalledId: ""
+            property string stopCalledId: ""
+            function runProject(id) { runCalledId = id }
+            function stopProject(id) { stopCalledId = id }
+            function selectProject(id) {
+                selectedProjectId = id
+                const row = projects.find(function(project) {
+                    return project.projectId === id
+                })
+                projectDetail = detailProjectComponent.createObject(testRoot, {
+                    name: row ? row.name : ""
+                })
+            }
+            function closeProjectDetail() { projectDetail = null }
+        }
+    }
 
     TestCase {
         name: "MainShell"
@@ -104,6 +153,108 @@ Item {
                 compare(Number(memory.text), 0, "Memory must start at zero")
             } finally {
                 shell.destroy()
+            }
+        }
+
+        function test_projectQuickActionsAndFooterUsePublicValues() {
+            const model = fakeProjectListComponent.createObject(testRoot)
+            verify(model !== null, "Fake project-list model failed to create")
+            const shell = createMain()
+            try {
+                shell.width = 1100
+                shell.height = 720
+                model.projects = [
+                    { projectId: "alpha-id", name: "Alpha project", path: "C:/work/alpha",
+                      stackBadges: ["Vite"], instanceCount: 1, status: "stopped",
+                      lastRun: "", runningCount: 0, cpuPercent: 0, memoryBytes: 0 },
+                    { projectId: "beta-id", name: "Beta project", path: "C:/work/beta",
+                      stackBadges: ["Node"], instanceCount: 1, status: "running",
+                      lastRun: "", runningCount: 1, cpuPercent: 12.5, memoryBytes: 1048576 }
+                ]
+                model.runningCount = 1
+                model.cpuPercent = 12.5
+                model.memoryBytes = 1048576
+                shell.projectList = model
+
+                let alphaRow = null
+                let betaRow = null
+                tryVerify(function() {
+                    alphaRow = descendants(shell.contentItem).find(function(item) {
+                        return item.objectName === "projectRow_alpha-id"
+                    }) || null
+                    betaRow = descendants(shell.contentItem).find(function(item) {
+                        return item.objectName === "projectRow_beta-id"
+                    }) || null
+                    return alphaRow !== null && betaRow !== null
+                }, 1000, "Project rows did not appear")
+                const run = findChild(alphaRow, "runProjectButton")
+                const stop = findChild(betaRow, "stopProjectButton")
+                verify(run !== null && run.enabled, "Stopped project Run action must be enabled")
+                verify(stop !== null && stop.enabled, "Running project Stop action must be enabled")
+                mouseClick(run)
+                mouseClick(stop)
+                compare(model.runCalledId, "alpha-id",
+                        "Run action must target its row's stable project ID")
+                compare(model.stopCalledId, "beta-id",
+                        "Stop action must target its row's stable project ID")
+
+                const running = findChild(shell, "runningCountValue")
+                const cpu = findChild(shell, "cpuValue")
+                const memory = findChild(shell, "memoryValue")
+                tryCompare(running, "text", "1")
+                compare(Number(cpu.text), 12.5)
+                compare(Number(memory.text), 1)
+                model.runningCount = 2
+                model.cpuPercent = 37.5
+                model.memoryBytes = 2 * 1048576
+                tryCompare(running, "text", "2")
+                tryVerify(function() { return Number(cpu.text) === 37.5 })
+                tryVerify(function() { return Number(memory.text) === 2 })
+            } finally {
+                shell.destroy()
+                model.destroy()
+            }
+        }
+
+        function test_projectRowsNavigateToCorrectDetailAndBack() {
+            const model = fakeProjectListComponent.createObject(testRoot)
+            verify(model !== null, "Fake project-list model failed to create")
+            const shell = createMain()
+            try {
+                shell.width = 1100
+                shell.height = 720
+                shell.projectList = model
+
+                function openAndCheck(id, expectedName) {
+                    let openButton = null
+                    tryVerify(function() {
+                        openButton = descendants(shell.contentItem).find(function(item) {
+                            return item.objectName === "openProjectButton_" + id
+                        }) || null
+                        return openButton !== null && openButton.visible
+                    }, 1000, "Missing accessible project open control for " + id)
+                    mouseClick(openButton)
+                    tryVerify(function() {
+                        const name = findChild(shell, "projectName")
+                        return name !== null && name.visible &&
+                               String(name.text).includes(expectedName)
+                    }, 1000, "Project detail did not show " + expectedName)
+                    compare(model.selectedProjectId, id,
+                            "Opening a row must select its project ID")
+                }
+
+                openAndCheck("alpha-id", "Alpha project")
+                mouseClick(findChild(shell, "projectsNavButton"))
+                tryCompare(model, "projectDetail", null, 1000,
+                           "Projects navigation must close the current detail")
+                openAndCheck("alpha-id", "Alpha project")
+                mouseClick(findChild(shell, "projectsNavButton"))
+                tryCompare(model, "projectDetail", null, 1000,
+                           "Projects navigation must close the reopened detail")
+                openAndCheck("beta-id", "Beta project")
+            } finally {
+                shell.destroy()
+                model.destroy()
             }
         }
     }

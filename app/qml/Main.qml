@@ -18,6 +18,7 @@ Window {
     property var projectList: null
     property var addProject: null
     property bool showingAddProject: false
+    readonly property bool showingProjectDetail: !!projectList && !!projectList.projectDetail
     property string pendingLeave: ""
     property bool allowClose: false
     property bool closeAfterSave: false
@@ -30,6 +31,7 @@ Window {
 
     Connections {
         target: shell.projectList
+        ignoreUnknownSignals: true
         function onSearchTextChanged() {
             if (searchField.text !== shell.projectList.searchText)
                 searchField.text = shell.projectList.searchText
@@ -46,6 +48,11 @@ Window {
 
     function requestLeave(destination) {
         if (!showingAddProject) {
+            if (destination === "projects") {
+                if (projectList && projectList.closeProjectDetail)
+                    projectList.closeProjectDetail()
+                return
+            }
             showingAddProject = destination === "add"
             return
         }
@@ -177,7 +184,10 @@ Window {
                     anchors.leftMargin: 28
                     anchors.rightMargin: 28
                     Text {
-                        text: shell.showingAddProject ? "Add project" : "Projects"
+                        text: shell.showingAddProject ? "Add project" :
+                              shell.showingProjectDetail && shell.projectList &&
+                              shell.projectList.projectDetail
+                              ? shell.projectList.projectDetail.name : "Projects"
                         color: Theme.text
                         font.family: Theme.fontFamily
                         font.pixelSize: 20
@@ -246,8 +256,18 @@ Window {
                     anchors.fill: parent
                     projectList: shell.projectList
                     addProject: shell.addProject
-                    visible: !shell.showingAddProject
+                    visible: !shell.showingAddProject && !shell.showingProjectDetail
                     onAddProjectRequested: shell.requestLeave("add")
+                }
+                Loader {
+                    anchors.fill: parent
+                    active: shell.showingProjectDetail && !shell.showingAddProject
+                    sourceComponent: Component {
+                        ProjectDetail {
+                            anchors.fill: parent
+                            project: shell.projectList ? shell.projectList.projectDetail : null
+                        }
+                    }
                 }
                 AddProject {
                     id: addProjectScreen
@@ -272,18 +292,39 @@ Window {
                         spacing: 7
                         Rectangle { width: 6; height: 6; radius: 3; color: Theme.mutedText }
                         Text { text: "Running"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
-                        Text { objectName: "runningCountValue"; text: "0"; color: Theme.text; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text {
+                            objectName: "runningCountValue"
+                            text: shell.projectList && shell.projectList.runningCount !== undefined
+                                  ? shell.projectList.runningCount : 0
+                            color: Theme.text
+                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                        }
                     }
                     RowLayout {
                         spacing: 7
                         Text { text: "CPU"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
-                        Text { objectName: "cpuValue"; text: "0"; color: Theme.text; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text {
+                            objectName: "cpuValue"
+                            text: shell.projectList && shell.projectList.cpuPercent !== undefined
+                                  ? shell.projectList.cpuPercent : 0
+                            color: Theme.text
+                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                        }
                         Text { text: "%"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
                     }
                     RowLayout {
                         spacing: 7
                         Text { text: "Memory"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
-                        Text { objectName: "memoryValue"; text: "0"; color: Theme.text; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text {
+                            objectName: "memoryValue"
+                            text: shell.projectList && shell.projectList.memoryBytes !== undefined
+                                  ? shell.projectList.memoryBytes / 1048576 : 0
+                            color: Theme.text
+                            font.pixelSize: 11
+                            font.family: Theme.fontFamily
+                        }
                         Text { text: "MB"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
                     }
                     Item { Layout.fillWidth: true }

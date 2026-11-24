@@ -87,6 +87,8 @@ if(STACKPAD_BUILD_APP)
             PROPERTIES QT_RESOURCE_ALIAS components/${component}.qml)
     endforeach()
     set_source_files_properties(app/qml/Projects.qml PROPERTIES QT_RESOURCE_ALIAS Projects.qml)
+    set_source_files_properties(app/qml/ProjectDetail.qml PROPERTIES QT_RESOURCE_ALIAS app/qml/ProjectDetail.qml)
+    set_source_files_properties(app/qml/LogsPanel.qml PROPERTIES QT_RESOURCE_ALIAS app/qml/LogsPanel.qml)
     set_source_files_properties(app/qml/assets/projects.svg PROPERTIES QT_RESOURCE_ALIAS assets/projects.svg)
     set_source_files_properties(app/qml/assets/search.svg PROPERTIES QT_RESOURCE_ALIAS assets/search.svg)
     foreach(icon folder run stop)
@@ -99,6 +101,8 @@ if(STACKPAD_BUILD_APP)
         QML_FILES
             app/qml/Main.qml
             app/qml/Projects.qml
+            app/qml/ProjectDetail.qml
+            app/qml/LogsPanel.qml
             app/qml/AddProject.qml
             app/qml/Theme.qml
             app/qml/components/Button.qml
@@ -121,6 +125,10 @@ if(STACKPAD_BUILD_APP)
     target_link_libraries(stackpad PRIVATE stackpad_core stackpad_ui Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2)
     stackpad_target_defaults(stackpad)
     add_library(stackpad_project_list_view_model STATIC app/viewmodels/project_list_view_model.cpp)
+    target_sources(stackpad_project_list_view_model PRIVATE
+        app/viewmodels/project_session_registry.cpp
+        app/viewmodels/project_view_model.cpp
+        app/viewmodels/log_view_model.cpp)
     target_include_directories(stackpad_project_list_view_model PUBLIC app/viewmodels)
     target_link_libraries(stackpad_project_list_view_model PUBLIC stackpad_core Qt6::Core)
     stackpad_target_defaults(stackpad_project_list_view_model)
@@ -173,6 +181,20 @@ if(STACKPAD_BUILD_APP)
             add_custom_command(TARGET qt_add_project_edit_bridge_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:libsodium>" "$<TARGET_FILE_DIR:qt_add_project_edit_bridge_test>")
         endif()
+        add_executable(qt_logs_panel_reset_test app/tests/tst_logs_panel_reset.cpp)
+        target_compile_definitions(qt_logs_panel_reset_test PRIVATE
+            STACKPAD_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+            STACKPAD_QML_FILE="${CMAKE_CURRENT_BINARY_DIR}/StackPad/app/qml/LogsPanel.qml")
+        target_link_libraries(qt_logs_panel_reset_test PRIVATE
+            stackpad_project_list_view_model stackpad_ui
+            Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2 Qt6::Test)
+        stackpad_target_defaults(qt_logs_panel_reset_test)
+        add_dependencies(qt_logs_panel_reset_test stackpad_ui)
+        add_test(NAME qt_logs_panel_reset COMMAND qt_logs_panel_reset_test)
+        set_tests_properties(qt_logs_panel_reset PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:qt_logs_panel_reset_test>;PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
         add_test(NAME qt_main_shell
             COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_main_shell.qml"
                     -import "${CMAKE_CURRENT_BINARY_DIR}")
@@ -201,6 +223,21 @@ if(STACKPAD_BUILD_APP)
             TIMEOUT 30
             ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_test(NAME qt_project_detail_screen
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_project_detail_screen.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}"
+                    -o "${CMAKE_CURRENT_BINARY_DIR}/qt_project_detail_screen.txt,txt")
+        set_tests_properties(qt_project_detail_screen PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
+        add_test(NAME qt_logs_panel
+            COMMAND Qt6::qmltestrunner -input "${CMAKE_CURRENT_SOURCE_DIR}/app/tests/tst_logs_panel.qml"
+                    -import "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(qt_logs_panel PROPERTIES
+            TIMEOUT 30
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:stackpad_ui>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen;QT_QPA_FONTDIR=set:$ENV{WINDIR}/Fonts;QT_QUICK_CONTROLS_STYLE=set:Basic")
         add_executable(qt_window_smoke app/tests/qt_window_smoke.cpp)
         stackpad_target_defaults(qt_window_smoke)
         add_test(NAME qt_window_smoke

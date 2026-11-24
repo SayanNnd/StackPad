@@ -191,12 +191,12 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ## Phase 12: Project detail and logs
 
-- [ ] **12.1 [A] `ProjectViewModel`** wrapping `Session`: instance rows with state, port link, CPU, memory, actions.
-- [ ] **12.2 [A] Project detail screen:** header with status and "Run all" / "Stop all", stat cards, instances table with one-click actions.
-- [ ] **12.3 [A] `LogViewModel`:** bounded in-memory scrollback per instance, search, errors-only filter, clear, auto-scroll toggle.
-- [ ] **12.4 [A] Logs tab:** monospace log view, toolbar, error lines tinted, "Open log file".
-- [ ] **12.5 [A] Split view:** two instances' logs side by side.
-- [ ] **12.6 [A] Failed-instance state** shown only on that instance (pill, highlighted lines); others unaffected.
+- [x] **12.1 [A] `ProjectViewModel`** wrapping `Session`: instance rows with state, port link, CPU, memory, actions.
+- [x] **12.2 [A] Project detail screen:** header with status and "Run all" / "Stop all", stat cards, instances table with one-click actions.
+- [x] **12.3 [A] `LogViewModel`:** bounded in-memory scrollback per instance, search, errors-only filter, clear, auto-scroll toggle.
+- [x] **12.4 [A] Logs tab:** monospace log view, toolbar, error lines tinted, "Open log file".
+- [x] **12.5 [A] Split view:** two instances' logs side by side.
+- [x] **12.6 [A] Failed-instance state** shown only on that instance (pill, highlighted lines); others unaffected.
 
 ---
 
