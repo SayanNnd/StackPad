@@ -144,6 +144,15 @@ Item {
             return findChild(screen, name)
         }
 
+        function descendantsWithText(root, wanted, found) {
+            if (!root)
+                return
+            if (root.text === wanted)
+                found.push(root)
+            for (const child of root.children || [])
+                descendantsWithText(child, wanted, found)
+        }
+
         function test_headerStatusAndAggregateStatsReflectProject() {
             const setup = createScreen()
             if (!setup)
@@ -223,16 +232,310 @@ Item {
             }
         }
 
-        function test_runAllAndStopAllCallProjectActions() {
+        function test_projectActionTracksStatusAndKeepsFixedWidth() {
             const setup = createScreen()
             if (!setup)
                 return
             try {
-                mouseClick(visual(setup.screen, "runAllButton"))
+                const action = visual(setup.screen, "projectActionButton")
+                verify(action !== null, "Project must expose one dynamic action")
+                if (action === null)
+                    return
+                const width = action.width
+                compare(action.text, "Run all")
+                mouseClick(action)
                 compare(setup.project.runAllCalls, 1)
                 setup.project.status = "running"
-                mouseClick(visual(setup.screen, "stopAllButton"))
+                tryCompare(action, "text", "Stop all")
+                compare(action.width, width, "Project action width must not change with label")
+                mouseClick(action)
                 compare(setup.project.stopAllCalls, 1)
+                setup.project.status = "stopped"
+                tryCompare(action, "text", "Run all")
+                compare(action.width, width)
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_startAndStopDispatchStableInstanceIds() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                mouseClick(visual(setup.screen, "startInstanceButton_api-id"))
+                compare(setup.project.instanceActions[0].action, "start")
+                compare(setup.project.instanceActions[0].id, "api-id")
+                mouseClick(visual(setup.screen, "stopInstanceButton_web-id"))
+                compare(setup.project.instanceActions[1].action, "stop")
+                compare(setup.project.instanceActions[1].id, "web-id")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_fractionalInstanceMetricsUseOneDecimalPlace() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                setup.project.instances.setProperty(0, "cpuPercent", 12.56)
+                setup.project.instances.setProperty(0, "memoryBytes", 1572864)
+                setup.project.cpuPercent = 12.56
+                setup.project.memoryBytes = 1572864
+                const row = visual(setup.screen, "instanceRow_web-id")
+                const instanceCpu = []
+                descendantsWithText(row, "12.6%", instanceCpu)
+                verify(instanceCpu.length > 0,
+                       "Instance CPU must use one decimal place")
+                const instanceMemory = []
+                descendantsWithText(row, "1.5 MB", instanceMemory)
+                verify(instanceMemory.length > 0,
+                       "Instance memory must use one decimal place")
+                compare(visual(setup.screen, "projectCpuStat").text, "12.6%")
+                compare(visual(setup.screen, "projectMemoryStat").text, "1.5 MB")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_instanceColumnsStayInBoundsWithoutOverlapAtWidths() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                for (const width of [760, 1000, 1440]) {
+                    setup.screen.width = width
+                    tryVerify(function() {
+                        const row = visual(setup.screen, "instanceRow_web-id")
+                        if (!row || row.width <= 0)
+                            return false
+                        const layout = row.children[0]
+                        let previousRight = 0
+                        for (let i = 0; i < layout.children.length; ++i) {
+                            const child = layout.children[i]
+                            if (!child.visible || child.width <= 0)
+                                continue
+                            if (child.x + 1 < previousRight ||
+                                    child.x < -1 || child.x + child.width > row.width + 1)
+                                return false
+                            previousRight = child.x + child.width
+                        }
+                        return true
+                    }, 3000, "Instance columns must remain ordered and within row at " + width)
+                }
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_tableHeadingsMeetMinimumReadableSize() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                for (const heading of ["INSTANCE", "STACK", "STATUS", "COMMAND",
+                                       "CPU", "MEMORY", "ACTIONS"]) {
+                    const matches = []
+                    descendantsWithText(setup.screen, heading, matches)
+                    verify(matches.length > 0, "Missing table heading: " + heading)
+                    verify(matches[0].font.pixelSize >= 12,
+                           heading + " heading must use at least 12px type")
+                }
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_instanceActionLabelsFitTheirSlotsAtMinimumWidth() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                setup.screen.width = 760
+                let diagnostic = "layout condition not evaluated"
+                tryVerify(function() {
+                    const buttons = [
+                        visual(setup.screen, "instancePortLink_web-id"),
+                        visual(setup.screen, "restartInstanceButton_web-id"),
+                        visual(setup.screen, "stopInstanceButton_web-id"),
+                        visual(setup.screen, "instanceLogsButton_web-id"),
+                        visual(setup.screen, "startInstanceButton_api-id"),
+                        visual(setup.screen, "stopInstanceButton_api-id"),
+                        visual(setup.screen, "instanceLogsButton_api-id")
+                    ]
+                    const names = [
+                        "instancePortLink_web-id",
+                        "restartInstanceButton_web-id",
+                        "stopInstanceButton_web-id",
+                        "instanceLogsButton_web-id",
+                        "startInstanceButton_api-id",
+                        "stopInstanceButton_api-id",
+                        "instanceLogsButton_api-id"
+                    ]
+                    const metrics = buttons.map((button, index) => {
+                        const content = button && button.contentItem
+                        return names[index] + "{width=" + (button ? button.width : "missing") +
+                            ",height=" + (button ? button.height : "missing") +
+                            ",contentWidth=" + (content ? content.width : "missing") +
+                            ",contentHeight=" + (content ? content.height : "missing") +
+                            ",implicitWidth=" + (button ? button.implicitWidth : "missing") +
+                            ",implicitHeight=" + (button ? button.implicitHeight : "missing") + "}"
+                    }).join("; ")
+                    const fail = condition => {
+                        diagnostic = condition + "; buttons: " + metrics
+                        console.warn(diagnostic)
+                        return false
+                    }
+                    for (let i = 0; i < buttons.length; ++i) {
+                        const button = buttons[i]
+                        if (!button)
+                            return fail(names[i] + " missing")
+                        if (!button.visible)
+                            return fail(names[i] + " hidden")
+                    }
+                    const webGroup = buttons[2].parent
+                    const apiGroup = buttons[5].parent
+                    if (!webGroup || !apiGroup)
+                        return fail("group containment: action group missing")
+                    if (webGroup.x + webGroup.width > webGroup.parent.width + 1)
+                        return fail("group containment: web action group exceeds parent")
+                    if (apiGroup.x + apiGroup.width > apiGroup.parent.width + 1)
+                        return fail("group containment: api action group exceeds parent")
+                    const contained = (button, group) => {
+                        const point = button.mapToItem(group, 0, 0)
+                        return point.x >= -1 &&
+                            point.y >= -1 && point.x + button.width <= group.width + 1 &&
+                            point.y + button.height <= group.height + 1
+                    }
+                    for (let i = 0; i < buttons.length; ++i) {
+                        const group = i < 4 ? webGroup : apiGroup
+                        if (!contained(buttons[i], group))
+                            return fail("group containment: " + names[i] + " outside " +
+                                        (i < 4 ? "web" : "api") + " action group")
+                    }
+                    for (let i = 0; i < buttons.length; ++i) {
+                        const button = buttons[i]
+                        const content = button.contentItem
+                        if (button.width <= 0 || !content || content.width <= 0 ||
+                                content.implicitWidth > content.width + 1)
+                            return fail("width: " + names[i] + " content exceeds slot")
+                        if (button.height <= 0 || content.height > button.height + 1)
+                            return fail("height: " + names[i] + " content exceeds slot")
+                    }
+                    diagnostic = ""
+                    return true
+                }, 3000,
+                   "Start/Stop/Logs/Open labels must fit without clipping at 760px; " +
+                   "latest layout diagnostic is logged above")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_projectAndLogsStayWithinMinimumNormalAndReferenceWorkspaces() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            const originalWidth = testRoot.width
+            const originalHeight = testRoot.height
+            try {
+                const sizes = [
+                    { width: 672, height: 414, label: "minimum (760x520 window)" },
+                    { width: 1012, height: 614, label: "normal (1100x720 window)" },
+                    { width: 1352, height: 794, label: "reference (1440x900 window)" }
+                ]
+                const panelButton = visual(setup.screen, "instanceLogsButton_web-id")
+                verify(panelButton !== null, "Web instance Logs action must exist")
+                mouseClick(panelButton)
+
+                for (const size of sizes) {
+                    const previousTableWidth =
+                        visual(setup.screen, "instancesList").width
+                    testRoot.width = size.width
+                    testRoot.height = size.height
+                    setup.screen.width = size.width
+                    setup.screen.height = size.height
+                    wait(0)
+                    tryVerify(function() {
+                        const table = visual(setup.screen, "instancesList")
+                        return testRoot.width === size.width &&
+                            testRoot.height === size.height &&
+                            setup.screen.width === size.width &&
+                            setup.screen.height === size.height &&
+                            table && table.width > 0 &&
+                            table.width !== previousTableWidth
+                    }, 1000, "Workspace and table geometry must update at " + size.label +
+                       ": root=" + testRoot.width + "x" + testRoot.height +
+                       ", screen=" + setup.screen.width + "x" + setup.screen.height +
+                       ", table=" + visual(setup.screen, "instancesList").width)
+                    tryVerify(function() {
+                        const panel = visual(setup.screen, "logsPanel")
+                        const list = visual(panel, "logList")
+                        return panel && panel.visible && list && list.visible
+                    }, 1000, "Logs panel and list must be visible at " + size.label)
+
+                    const items = [
+                        ["project action", visual(setup.screen, "projectActionButton")],
+                        ["uptime stat", visual(setup.screen, "projectUptimeStat")],
+                        ["instance table", visual(setup.screen, "instancesList")],
+                        ["instance row", visual(setup.screen, "instanceRow_web-id")],
+                        ["row Logs action", visual(setup.screen, "instanceLogsButton_web-id")],
+                        ["Logs panel", visual(setup.screen, "logsPanel")],
+                        ["search field", visual(setup.screen, "logSearchField")],
+                        ["log list", visual(setup.screen, "logList")]
+                    ]
+                    for (const [name, item] of items) {
+                        verify(item !== null && item.visible,
+                               name + " must be visible at " + size.label)
+                        if (!item || !item.visible)
+                            continue
+                        const point = item.mapToItem(testRoot, 0, 0)
+                        const right = point.x + item.width
+                        const bottom = point.y + item.height
+                        verify(item.width > 0 && item.height > 0 &&
+                               point.x >= -1 && point.y >= -1 &&
+                               right <= size.width + 1 && bottom <= size.height + 1,
+                               name + " bounds at " + size.label + ": " +
+                               "x=" + point.x + ", y=" + point.y +
+                               ", width=" + item.width + ", height=" + item.height +
+                               ", workspace=" + size.width + "x" + size.height +
+                               ", root=" + testRoot.width + "x" + testRoot.height +
+                               ", screen=" + setup.screen.width + "x" +
+                               setup.screen.height)
+                    }
+                }
+            } finally {
+                testRoot.width = originalWidth
+                testRoot.height = originalHeight
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_browserOpenOnlyForRunningInstanceWithPort() {
+            const setup = createScreen()
+            if (!setup)
+                return
+            try {
+                const web = visual(setup.screen, "instancePortLink_web-id")
+                verify(web !== null && web.visible && web.enabled,
+                       "Running instance with valid port must expose enabled Open action")
+                mouseClick(web)
+                compare(setup.project.portActions, ["web-id"])
+                const apiRow = visual(setup.screen, "instanceRow_api-id")
+                verify(findChild(apiRow, "instancePortLink_api-id") === null,
+                       "Stopped instance without port must not expose Open action")
+                setup.project.instances.setProperty(1, "port", 43128)
+                const stoppedOpen = visual(setup.screen, "instancePortLink_api-id")
+                verify(stoppedOpen !== null && !stoppedOpen.enabled,
+                       "Stopped instance must not enable browser Open action")
+                mouseClick(stoppedOpen)
+                compare(setup.project.portActions, ["web-id"],
+                       "Stopped instance must not dispatch browser Open action")
+                setup.project.instances.setProperty(1, "state", "running")
+                setup.project.instances.setProperty(1, "port", 0)
+                verify(visual(setup.screen, "instancePortLink_api-id") === null,
+                       "Invalid port must not expose browser Open action")
             } finally {
                 cleanupSetup(setup)
             }
@@ -244,11 +547,14 @@ Item {
                 return
             try {
                 setup.project.status = "starting"
-                const runAll = visual(setup.screen, "runAllButton")
-                verify(runAll === null || !runAll.enabled,
-                       "Run all must be unavailable while project is starting")
-                if (runAll !== null && runAll.enabled)
-                    mouseClick(runAll)
+                const projectAction = visual(setup.screen, "projectActionButton")
+                verify(projectAction !== null && projectAction.visible,
+                       "Project action must remain visible while project is starting")
+                compare(projectAction.text, "Stop all",
+                        "Starting project must not expose Run all")
+                mouseClick(projectAction)
+                compare(setup.project.stopAllCalls, 1,
+                        "Starting project action must dispatch stopAll")
                 compare(setup.project.runAllCalls, 0,
                         "Starting project must not receive another runAll action")
 
@@ -371,7 +677,7 @@ Item {
             }
         }
 
-        function test_splitLogsKeepViewersIndependentAndDoNotChangeRunOwnership() {
+        function test_singleLogViewerReplacesAndRetiresPreviousModel() {
             const setup = createScreen()
             if (!setup)
                 return
@@ -379,108 +685,29 @@ Item {
                 const apiButton = visual(setup.screen, "instanceLogsButton_api-id")
                 const webButton = visual(setup.screen, "instanceLogsButton_web-id")
                 mouseClick(apiButton)
-                const primary = visual(setup.screen, "logsPanel")
-                verify(primary !== null, "Selecting Logs must open the primary viewer")
-                const primaryViewModel = primary.logViewModel
-                compare(primaryViewModel.instanceId, "api-id")
-
-                const splitButton = visual(setup.screen, "splitLogsButton")
-                verify(splitButton !== null,
-                       "Project detail must expose a split-view toggle")
-                if (splitButton === null)
-                    return
-                mouseClick(splitButton)
+                const panel = visual(setup.screen, "logsPanel")
+                verify(panel !== null, "Selecting Logs must open one viewer")
+                const previous = panel.logViewModel
+                compare(previous.instanceId, "api-id")
                 mouseClick(webButton)
+                compare(panel.logViewModel.instanceId, "web-id")
+                compare(previous.deleteLaterCalls, 1,
+                        "Replacing selected instance must retire previous log model")
+                compare(findChild(setup.screen, "secondaryLogsPanel"), null)
+                compare(findChild(setup.screen, "splitLogsButton"), null)
+                compare(setup.screen.splitLogs, undefined)
+                compare(setup.screen.secondaryLogViewModel, undefined)
 
-                const secondary = visual(setup.screen, "secondaryLogsPanel")
-                verify(secondary !== null && secondary.visible,
-                       "Split view must show a second log panel")
-                if (secondary === null)
-                    return
-                compare(primary.logViewModel.instanceId, "api-id",
-                        "Selecting the second instance must retain the primary viewer")
-                compare(secondary.logViewModel.instanceId, "web-id")
-                verify(primary.x + primary.width <= secondary.x ||
-                       secondary.x + secondary.width <= primary.x,
-                       "Split log panels must be side by side without overlap")
-                verify(Math.abs(primary.y - secondary.y) < 2,
-                        "Side-by-side panels must share a row")
-                verify(primary.x >= 0 && secondary.x >= 0 &&
-                       primary.x + primary.width <= setup.screen.width + 1 &&
-                       secondary.x + secondary.width <= setup.screen.width + 1,
-                       "Side-by-side panels must fit within the detail screen")
-                mouseClick(visual(secondary, "openLogButton"))
-                compare(setup.project.logActions, ["web-id"],
-                        "Secondary Open log action must target its own instance")
-
-                testRoot.width = 1440
-                testRoot.height = 900
-                setup.screen.width = 1440
-                setup.screen.height = 900
-                tryVerify(function() {
-                    return primary.visible && secondary.visible &&
-                           (primary.x + primary.width <= secondary.x ||
-                            secondary.x + secondary.width <= primary.x) &&
-                           primary.x >= 0 && secondary.x >= 0 &&
-                           primary.y >= 0 && secondary.y >= 0 &&
-                           primary.x + primary.width <= setup.screen.width + 1 &&
-                           secondary.x + secondary.width <= setup.screen.width + 1 &&
-                           primary.y + primary.height <= setup.screen.height + 1 &&
-                           secondary.y + secondary.height <= setup.screen.height + 1 &&
-                           Math.abs(primary.y - secondary.y) < 2
-                }, 3000,
-                   "Both log panels must remain side by side, in bounds, and on the same row at 1440x900")
-
-                const primarySearch = visual(primary, "logSearchField")
-                const secondarySearch = visual(secondary, "logSearchField")
-                primarySearch.text = "api only"
-                secondarySearch.text = "web only"
-                compare(primaryViewModel.searchText, "api only")
-                compare(secondary.logViewModel.searchText, "web only")
-                mouseClick(visual(secondary, "errorsOnlyButton"))
-                compare(secondary.logViewModel.errorsOnly, true)
-                compare(primaryViewModel.errorsOnly, false)
-                const primaryAutoScroll = visual(primary, "autoScrollButton")
-                verify(primaryAutoScroll !== null,
-                       "Primary viewer must expose its auto-scroll control")
-                if (primaryAutoScroll === null)
-                    return
-                verify(primaryAutoScroll.visible && primaryAutoScroll.enabled &&
-                       primaryAutoScroll.width > 0 && primaryAutoScroll.height > 0,
-                       "Primary auto-scroll control must be visible, enabled, and sized")
-                tryVerify(function() {
-                    if (primary.width <= 0)
-                        return false
-                    const position = primaryAutoScroll.mapToItem(primary, 0, 0)
-                    return position.x >= 0 &&
-                           position.x + primaryAutoScroll.width <= primary.width + 1
-                }, 3000,
-                   "Primary auto-scroll control must fit within the primary panel")
-                compare(primary.logViewModel, primaryViewModel,
-                        "Primary control must belong to the primary viewer model")
-                mouseClick(primaryAutoScroll,
-                           primaryAutoScroll.width / 2,
-                           primaryAutoScroll.height / 2)
-                compare(primaryViewModel.autoScrollCalls, 1,
-                        "Clicking auto-scroll must deliver one model setter call")
-                tryCompare(primaryViewModel, "autoScroll", false)
-                compare(secondary.logViewModel.autoScroll, true)
-
-                const secondaryViewModel = secondary.logViewModel
-                mouseClick(splitButton)
-                verify(!secondary.visible,
-                       "Turning split view off must release/hide the secondary viewer")
-                compare(secondaryViewModel.deleteLaterCalls, 1,
-                        "Exiting split view must release the secondary viewer model")
-                compare(primaryViewModel.deleteLaterCalls, 0,
-                        "Exiting split view must retain the primary viewer model")
-                compare(primary.logViewModel, primaryViewModel,
-                        "Exiting split view must retain the primary viewer")
-                compare(primary.logViewModel.instanceId, "api-id")
+                const selected = panel.logViewModel
+                const search = visual(panel, "logSearchField")
+                search.text = "web only"
+                compare(selected.searchText, "web only")
+                mouseClick(visual(panel, "errorsOnlyButton"))
+                compare(selected.errorsOnly, true)
+                compare(setup.project.instanceActions.length, 0,
+                        "Log controls must not change instance run ownership")
                 compare(setup.project.runAllCalls, 0)
                 compare(setup.project.stopAllCalls, 0)
-                compare(setup.project.instanceActions.length, 0,
-                        "Log viewer controls must not change instance run/session ownership")
             } finally {
                 cleanupSetup(setup)
             }

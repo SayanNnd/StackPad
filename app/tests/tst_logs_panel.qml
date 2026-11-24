@@ -60,6 +60,55 @@ Item {
         name: "LogsPanel"
         when: windowShown
 
+        function test_controlsShareOneAccessibleToolbarRowAtSupportedWidths() {
+            const component = Qt.createComponent(
+                        "qrc:/qt/qml/StackPad/app/qml/LogsPanel.qml")
+            tryVerify(function() { return component.status !== Component.Loading }, 3000)
+            verify(component.status === Component.Ready, component.errorString())
+            const logViewModel = fakeLogViewModelComponent.createObject(testRoot)
+            const panel = createTemporaryObject(component, testRoot, {
+                width: 760, height: 500, logViewModel: logViewModel,
+                logAvailable: true
+            })
+            verify(panel && logViewModel)
+            const controls = [
+                findChild(panel, "logSearchField"),
+                findChild(panel, "errorsOnlyButton"),
+                findChild(panel, "clearLogsButton"),
+                findChild(panel, "autoScrollButton"),
+                findChild(panel, "openLogButton")
+            ]
+            for (let width of [760, 1000, 1440]) {
+                panel.width = width
+                tryVerify(function() {
+                    if (controls.some(control => !control || !control.visible ||
+                            !control.enabled || control.width <= 0))
+                        return false
+                    const positions = controls.map(control =>
+                        control.mapToItem(panel, 0, 0))
+                    const rowY = positions[0].y
+                    return positions.every((position, index) =>
+                        Math.abs(position.y - rowY) < 2 &&
+                        position.x >= -1 &&
+                        position.x + controls[index].width <= panel.width + 1)
+                }, 2000, "Log controls must share an in-bounds row at " + width)
+            }
+            let openRequests = 0
+            panel.openLogRequested.connect(function() { openRequests++ })
+            controls[0].text = "ready"
+            compare(logViewModel.searchText, "ready")
+            mouseClick(controls[1])
+            compare(logViewModel.errorsOnly, true)
+            mouseClick(controls[2])
+            compare(logViewModel.clearCalls, 1)
+            mouseClick(controls[3])
+            compare(logViewModel.autoScroll, false)
+            mouseClick(controls[4])
+            compare(openRequests, 1)
+            panel.destroy()
+            logViewModel.destroy()
+        }
+
         function test_standalonePanelLogsActionsAndTailBehavior() {
             const component = Qt.createComponent(
                         "qrc:/qt/qml/StackPad/app/qml/LogsPanel.qml")

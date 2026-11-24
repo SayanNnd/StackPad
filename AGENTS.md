@@ -75,6 +75,8 @@ docs/review-notes/**       one note per finished phase
 
 The UI is a dark, dashboard-style desktop app: left sidebar navigation, rounded panels, tables with status pills, one accent color, monospace only for logs. The full visual spec is in `PROJECT_BRIEF.md` section 4. Define colors, spacing and radii once in a QML theme singleton (`Theme.qml`); no hardcoded colors elsewhere.
 
+Buttons keep fixed dimensions for their shared variant or action slot; changing a label must not resize or shift a control. Size each variant for its longest current label and reuse it consistently. For UI copy, typography, or visual-cleanup work, load and follow the `de-slop` skill when available; do not install it without approval.
+
 ## 6. TDD rules (non-negotiable)
 
 Every task follows **Red, Green, Refactor**, performed by different roles (section 7). Finish and verify each task before starting the next. Record evidence by task in the phase review note.

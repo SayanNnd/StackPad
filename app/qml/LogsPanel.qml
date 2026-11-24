@@ -13,61 +13,52 @@ Item {
         anchors.fill: parent
         spacing: Theme.spacing
 
-        ColumnLayout {
+        RowLayout {
             Layout.fillWidth: true
-            RowLayout {
+            Layout.minimumWidth: 0
+            spacing: Theme.spacing
+            TextField {
+                id: searchField
+                objectName: "logSearchField"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                TextField {
-                    id: searchField
-                    objectName: "logSearchField"
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    placeholderText: "Search logs"
-                    Accessible.name: "Search logs"
-                    onTextChanged: if (panel.logViewModel) panel.logViewModel.setSearchText(text)
-                }
-                Button {
-                    objectName: "errorsOnlyButton"
-                    text: panel.logViewModel && panel.logViewModel.errorsOnly ? "All lines" : "Errors only"
-                    checkable: true
-                    checked: !!panel.logViewModel && panel.logViewModel.errorsOnly
-                    Accessible.name: "Show errors only"
-                    onClicked: if (panel.logViewModel) panel.logViewModel.setErrorsOnly(checked)
-                }
+                placeholderText: "Search logs"
+                Accessible.name: "Search logs"
+                onTextChanged: if (panel.logViewModel) panel.logViewModel.setSearchText(text)
             }
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Button {
-                    objectName: "autoScrollButton"
-                    text: panel.logViewModel && panel.logViewModel.autoScroll ? "Following" : "Auto-scroll"
-                    checkable: true
-                    checked: !!panel.logViewModel && panel.logViewModel.autoScroll
-                    Accessible.name: "Toggle log auto-scroll"
-                    onClicked: if (panel.logViewModel)
-                                   panel.logViewModel.setAutoScroll(!panel.logViewModel.autoScroll)
-                }
+            Button {
+                objectName: "errorsOnlyButton"
+                Layout.preferredWidth: 116
+                text: panel.logViewModel && panel.logViewModel.errorsOnly ? "All lines" : "Errors only"
+                checkable: true
+                checked: !!panel.logViewModel && panel.logViewModel.errorsOnly
+                Accessible.name: "Show errors only"
+                onClicked: if (panel.logViewModel) panel.logViewModel.setErrorsOnly(checked)
             }
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Button {
-                    objectName: "clearLogsButton"
-                    text: "Clear"
-                    Accessible.name: "Clear visible logs"
-                    onClicked: if (panel.logViewModel) panel.logViewModel.clear()
-                }
+            Button {
+                objectName: "clearLogsButton"
+                Layout.preferredWidth: 76
+                text: "Clear"
+                Accessible.name: "Clear visible logs"
+                onClicked: if (panel.logViewModel) panel.logViewModel.clear()
             }
-            RowLayout {
-                Layout.fillWidth: true
-                Button {
-                    objectName: "openLogButton"
-                    text: "Open log file"
-                    enabled: panel.logAvailable
-                    Accessible.name: "Open saved log file"
-                    onClicked: panel.openLogRequested()
-                }
+            Button {
+                objectName: "autoScrollButton"
+                Layout.preferredWidth: 116
+                text: panel.logViewModel && panel.logViewModel.autoScroll ? "Following" : "Auto-scroll"
+                checkable: true
+                checked: !!panel.logViewModel && panel.logViewModel.autoScroll
+                Accessible.name: "Toggle log auto-scroll"
+                onClicked: if (panel.logViewModel)
+                               panel.logViewModel.setAutoScroll(!panel.logViewModel.autoScroll)
+            }
+            Button {
+                objectName: "openLogButton"
+                Layout.preferredWidth: 124
+                text: "Open log file"
+                enabled: panel.logAvailable
+                Accessible.name: "Open saved log file"
+                onClicked: panel.openLogRequested()
             }
         }
 

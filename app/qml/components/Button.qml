@@ -4,6 +4,8 @@ import StackPad
 
 Controls.Button {
     id: control
+    property real fixedWidth: 140
+    implicitWidth: fixedWidth
     implicitHeight: 38
     leftPadding: 16
     rightPadding: 16

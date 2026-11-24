@@ -200,6 +200,16 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ---
 
+## Phase 12A: Existing screen visual consistency
+
+- [x] **12A.1 [A] Shared controls:** fixed button dimensions per variant/action slot, stable across label changes; document the rule and `de-slop` skill use in `AGENTS.md`.
+- [x] **12A.2 [A] Projects screen:** align populated and empty states to the existing references; labeled Run/Stop and Delete actions; stable columns and one-decimal fractional metrics.
+- [x] **12A.3 [A] Add Project screen:** align existing folder selection, detected-instance editing, and save flow to its reference without adding features.
+- [x] **12A.4 [A] Project Detail and Logs:** align the existing layout; use Run/Stop/Open project actions, per-instance Start/Stop, fixed columns, one-decimal fractional metrics, and one log viewer for the selected instance; remove split-view UI and state.
+- [x] **12A.5 [A] Visual verification:** check all in-scope screens at minimum, normal, and reference-sized windows; record automated and manual evidence.
+
+---
+
 ## Phase 13: Instance settings, browser button, Expo QR
 
 - [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.

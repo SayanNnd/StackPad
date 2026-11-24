@@ -85,6 +85,38 @@ Item {
             clickedSpy.target = null
         }
 
+        function test_buttonDimensionsStayFixedAcrossStateLabels() {
+            const component = Qt.createComponent(
+                        "qrc:/qt/qml/StackPad/components/Button.qml")
+            tryCompare(component, "status", Component.Ready, 3000,
+                       "Button did not become ready: " + component.errorString())
+
+            const fixedButton = createTemporaryObject(component, fixture,
+                                                      { text: "Run", fixedWidth: 140 })
+            verify(fixedButton !== null, "fixed-width Button failed to create")
+            compare(fixedButton.implicitWidth, 140,
+                    "Button did not apply its fixedWidth variant")
+            const fixedHeight = fixedButton.implicitHeight
+
+            fixedButton.text = "Stop"
+            compare(fixedButton.implicitWidth, 140,
+                    "fixed-width Button width changed from Run to Stop")
+            compare(fixedButton.implicitHeight, fixedHeight,
+                    "fixed-width Button height changed from Run to Stop")
+
+            const button = createTemporaryObject(component, fixture,
+                                                 { text: "Run" })
+            verify(button !== null, "Button failed to create")
+            const width = button.implicitWidth
+            const height = button.implicitHeight
+
+            button.text = "Stop"
+            compare(button.implicitWidth, width,
+                    "Button width changed from Run to Stop")
+            compare(button.implicitHeight, height,
+                    "Button height changed from Run to Stop")
+        }
+
         function test_tabBarLaysOutAndSelectsTabs() {
             const source = `
                 import QtQuick

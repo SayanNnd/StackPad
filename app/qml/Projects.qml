@@ -17,7 +17,7 @@ Item {
         : badgeWidth * 4 + tableGap * 3
     readonly property int instancesColumnWidth: compactTable ? 48 : 70
     readonly property int lastRunColumnWidth: compactTable ? 76 : 110
-    readonly property int actionsColumnWidth: compactTable ? 108 : 120
+    readonly property int actionsColumnWidth: compactTable ? 160 : 180
     readonly property int projectColumnWidth: Math.max(96, Math.min(
         tableContentWidth > 1000 ? 300 : 240,
         tableContentWidth - statusColumnWidth - stacksColumnWidth -
@@ -90,37 +90,60 @@ Item {
 
             Card {
                 objectName: "emptyProjectsState"
-                anchors.centerIn: parent
-                width: Math.min(parent.width - 32, 440)
-                height: 180
+                anchors.fill: parent
                 visible: !!screen.projectList && !screen.projectList.busy &&
                          !screen.projectList.errorText && screen.projectList.totalCount === 0
-                Column {
+                ColumnLayout {
                     anchors.centerIn: parent
-                    width: parent.width - Theme.spacing * 4
-                    spacing: 10
-                    Image {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        source: "qrc:/qt/qml/StackPad/assets/folder.svg"
-                        sourceSize.width: 24
-                        sourceSize.height: 24
-                        Accessible.ignored: true
+                    width: Math.min(parent.width - Theme.spacing * 4, 520)
+                    spacing: 8
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: 64
+                        Layout.preferredHeight: 64
+                        radius: Theme.radius
+                        color: Theme.selected
+                        Image {
+                            anchors.centerIn: parent
+                            source: "qrc:/qt/qml/StackPad/assets/folder.svg"
+                            sourceSize.width: 24
+                            sourceSize.height: 24
+                            Accessible.ignored: true
+                        }
                     }
                     Label {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: "No saved projects"
+                        Layout.fillWidth: true
+                        text: "A good day to build something."
                         color: Theme.text
                         font.family: Theme.fontFamily
-                        font.pixelSize: 18
+                        font.pixelSize: 22
                         font.weight: Font.DemiBold
+                        horizontalAlignment: Text.AlignHCenter
                     }
                     Label {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: parent.width
-                        text: "Projects you add will appear here. Your project files stay where they are."
+                        Layout.fillWidth: true
+                        text: "Add a project folder. I’ll find the services you can run together."
                         color: Theme.mutedText
                         font.family: Theme.fontFamily
                         wrapMode: Text.Wrap
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                    Button {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.topMargin: 8
+                        text: "Add your first project"
+                        fixedWidth: 208
+                        enabled: !!screen.addProject
+                        Accessible.name: "Add your first project"
+                        onClicked: screen.addProjectRequested()
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        text: "Supports Node, Vite, Expo, and custom commands"
+                        color: Theme.mutedText
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 14
                         horizontalAlignment: Text.AlignHCenter
                     }
                 }
@@ -264,7 +287,7 @@ Item {
                                                     textFormat: Text.PlainText
                                                     color: Theme.mutedText
                                                     font.family: Theme.fontFamily
-                                                    font.pixelSize: screen.tableContentWidth > 1000 ? 13 : 12
+                                                     font.pixelSize: 14
                                                     elide: Text.ElideMiddle
                                                     Accessible.name: "Project path: " + projectRow.path
                                                 }
@@ -313,7 +336,8 @@ Item {
                                                       ? Qt.formatDateTime(projectRow.lastRun, "MMM d, yyyy") : "—"
                                                 color: Theme.mutedText
                                                 font.family: Theme.fontFamily
-                                                font.pixelSize: 12
+                                                font.pixelSize: 14
+                                                elide: Text.ElideRight
                                                 Accessible.name: projectRow.lastRun ? "Last run" : "Last run: Never"
                                                 anchors.verticalCenter: parent.verticalCenter
                                             }
@@ -321,68 +345,42 @@ Item {
                                                 x: screen.actionsColumnX
                                                 width: screen.actionsColumnWidth
                                                 y: (parent.height - height) / 2
-                                                spacing: 2
-                                                ToolButton {
-                                                    objectName: !screen.projectList || !screen.projectList.runProject ||
-                                                                (projectRow.status !== "running" &&
-                                                                 projectRow.status !== "starting" &&
-                                                                 projectRow.status !== "stopping")
-                                                                ? "runProjectButton"
-                                                                : "runProjectButton_" + projectRow.projectId
+                                                spacing: 4
+                                                Button {
+                                                    objectName: canStop || projectRow.status === "stopping"
+                                                               ? "stopProjectButton" : "runProjectButton"
                                                     property string actionProjectId: projectRow.projectId
-                                                    enabled: !!screen.projectList && !!screen.projectList.runProject &&
-                                                             !screen.projectList.busy && projectRow.instanceCount > 0 &&
-                                                             projectRow.status !== "running" &&
-                                                             projectRow.status !== "starting" &&
-                                                             projectRow.status !== "stopping"
-                                                    width: 34
-                                                    height: 36
-                                                    y: (parent.height - height) / 2
-                                                    icon.source: "qrc:/qt/qml/StackPad/assets/run.svg"
-                                                    icon.width: 20
-                                                    icon.height: 20
-                                                    Accessible.name: "Run " + projectRow.name
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: "Run project"
+                                                    readonly property bool canStop: projectRow.status === "running" ||
+                                                                                   projectRow.status === "starting" ||
+                                                                                   projectRow.status === "stopping"
+                                                    text: canStop ? "Stop" : "Run"
+                                                    width: 72
+                                                    height: 30
+                                                    fixedWidth: 72
+                                                    enabled: !!screen.projectList && !screen.projectList.busy &&
+                                                             (canStop
+                                                              ? projectRow.status !== "stopping" &&
+                                                                !!screen.projectList.stopProject
+                                                              : !!screen.projectList.runProject &&
+                                                                projectRow.instanceCount > 0 &&
+                                                                projectRow.status !== "stopping")
+                                                    Accessible.name: text + " " + projectRow.name
                                                     onClicked: {
-                                                        if (screen.projectList && screen.projectList.runProject)
+                                                        if (!screen.projectList)
+                                                            return
+                                                        if (canStop && screen.projectList.stopProject)
+                                                            screen.projectList.stopProject(actionProjectId)
+                                                        else if (!canStop && screen.projectList.runProject)
                                                             screen.projectList.runProject(actionProjectId)
                                                     }
                                                 }
-                                                ToolButton {
-                                                    objectName: !screen.projectList || !screen.projectList.stopProject ||
-                                                                projectRow.status === "running" ||
-                                                                projectRow.status === "starting"
-                                                                ? "stopProjectButton"
-                                                                : "stopProjectButton_" + projectRow.projectId
-                                                    property string actionProjectId: projectRow.projectId
-                                                    enabled: !!screen.projectList && !!screen.projectList.stopProject &&
-                                                             !screen.projectList.busy &&
-                                                             (projectRow.status === "running" ||
-                                                              projectRow.status === "starting")
-                                                    width: 34
-                                                    height: 36
-                                                    y: (parent.height - height) / 2
-                                                    icon.source: "qrc:/qt/qml/StackPad/assets/stop.svg"
-                                                    icon.width: 20
-                                                    icon.height: 20
-                                                    Accessible.name: "Stop " + projectRow.name
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: "Stop project"
-                                                    onClicked: {
-                                                        if (screen.projectList && screen.projectList.stopProject)
-                                                            screen.projectList.stopProject(actionProjectId)
-                                                    }
-                                                }
-                                                ToolButton {
+                                                Button {
                                                     objectName: "removeProjectButton"
-                                                    width: 34
-                                                    height: 36
-                                                    y: (parent.height - height) / 2
-                                                    icon.width: 20
-                                                    icon.height: 20
+                                                    text: "Delete"
+                                                    width: 76
+                                                    height: 30
+                                                    fixedWidth: 76
                                                     Accessible.name: "Remove " + projectRow.name + " from StackPad"
-                                                    icon.source: "qrc:/qt/qml/StackPad/assets/trash.svg"
                                                     onClicked: {
                                                         screen.pendingRemovalId = projectRow.projectId
                                                         removeProjectConfirmation.open()

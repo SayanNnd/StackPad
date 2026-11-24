@@ -17,7 +17,14 @@ Item {
             property int totalCount: allRows.length
             property var projects: []
             property string removedId: ""
+            property string runId: ""
+            property string stopId: ""
+            property int runningCount: 0
+            property real cpuPercent: 0
+            property real memoryBytes: 0
             function removeProject(id) { removedId = id }
+            function runProject(id) { runId = id }
+            function stopProject(id) { stopId = id }
             function refresh() {}
             function setRows(rows) {
                 allRows = rows
@@ -102,6 +109,121 @@ Item {
             return result
         }
 
+        function findAction(row, accessibleName) {
+            const pending = [row]
+            while (pending.length) {
+                const item = pending.pop()
+                if (item.Accessible && item.Accessible.name === accessibleName)
+                    return item
+                const children = item.children || []
+                for (let i = 0; i < children.length; ++i)
+                    pending.push(children[i])
+            }
+            return null
+        }
+
+        function test_labeledRunStopActionsKeepWidthAndRouteStableId() {
+            let setup
+            try {
+                setup = createShell([makeRow("action-id", "Alpha", "C:/work/alpha", "")])
+                let row = findVisual(setup.shell, "projectRow_action-id")
+                verify(row !== null, "Project row did not appear")
+                let run = findAction(row, "Run Alpha")
+                let remove = findAction(row, "Remove Alpha from StackPad")
+                verify(run !== null && run.visible && run.text === "Run",
+                       "Stopped row must expose a visible labeled Run button")
+                verify(remove !== null && remove.visible && remove.text === "Delete",
+                       "Row must expose a visible labeled Delete button")
+                const actionWidth = run.width
+                mouseClick(run)
+                compare(setup.model.runId, "action-id", "Run must route the stable project ID")
+
+                setup.model.projects = [{
+                    projectId: "action-id", name: "Alpha", path: "C:/work/alpha",
+                    stackBadges: ["Vite"], instanceCount: 2, status: "running",
+                    lastRun: null, instanceName: "web api"
+                }]
+                row = findVisual(setup.shell, "projectRow_action-id")
+                run = findAction(row, "Stop Alpha")
+                verify(run !== null && run.visible && run.text === "Stop",
+                       "Running row must change its action label to Stop")
+                compare(run.width, actionWidth, "Run/Stop action must keep fixed width")
+                mouseClick(run)
+                compare(setup.model.stopId, "action-id", "Stop must route the stable project ID")
+
+                setup.model.projects = [{
+                    projectId: "action-id", name: "Alpha", path: "C:/work/alpha",
+                    stackBadges: ["Vite"], instanceCount: 2, status: "stopping",
+                    lastRun: null, instanceName: "web api"
+                }]
+                row = findVisual(setup.shell, "projectRow_action-id")
+                run = findAction(row, "Stop Alpha")
+                verify(run !== null && run.visible && run.text === "Stop" && !run.enabled,
+                       "Stopping row must retain a visible, disabled Stop action")
+                compare(run.width, actionWidth,
+                        "Stopping action must keep the same fixed width")
+                remove = findAction(row, "Remove Alpha from StackPad")
+                mouseClick(remove)
+                const dialog = findChild(setup.shell, "removeProjectConfirmation")
+                tryVerify(function() { return dialog !== null && dialog.visible },
+                          1000, "Delete must preserve the existing confirmation flow")
+                compare(setup.model.removedId, "", "Delete must not remove before confirmation")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_footerFormatsFractionalMetricsToOneDecimal() {
+            let setup
+            try {
+                setup = createShell([])
+                setup.model.runningCount = 3
+                setup.model.cpuPercent = 12.34
+                setup.model.memoryBytes = 12.34 * 1048576
+                compare(findVisual(setup.shell, "runningCountValue").text, "3")
+                compare(findVisual(setup.shell, "cpuValue").text, "12.3",
+                        "CPU footer value must use one decimal place")
+                compare(findVisual(setup.shell, "memoryValue").text, "12.3",
+                        "Memory footer value must use one decimal place")
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
+        function test_labeledActionsFitAtMinimumAndReferenceWidths() {
+            let setup
+            try {
+                setup = createShell([makeRow("bounds-id", "Alpha", "C:/work/alpha", "")])
+                const widths = [760, 1440]
+                const row = findVisual(setup.shell, "projectRow_bounds-id")
+                for (let i = 0; i < widths.length; ++i) {
+                    setup.shell.width = widths[i]
+                    tryCompare(setup.shell, "width", widths[i], 1000)
+                    tryVerify(function() { return row.width > 0 }, 1000)
+                    const run = findAction(row, "Run Alpha")
+                    const remove = findAction(row, "Remove Alpha from StackPad")
+                    verify(run !== null && remove !== null,
+                           "Labeled Run/Delete controls missing at " + widths[i] + "px")
+                    verify(run.visible && run.text === "Run",
+                           "Visible Run label missing at " + widths[i] + "px")
+                    verify(remove.visible && remove.text === "Delete",
+                           "Visible Delete label missing at " + widths[i] + "px")
+                    for (const control of [run, remove]) {
+                        const point = control.mapToItem(setup.shell.contentItem, 0, 0)
+                        verify(point.x >= 0 &&
+                               point.x + control.width <= setup.shell.contentItem.width,
+                               "Action spills outside window at " + widths[i] + "px")
+                    }
+                    const runPoint = run.mapToItem(row, 0, 0)
+                    const deletePoint = remove.mapToItem(row, 0, 0)
+                    verify(runPoint.x + run.width <= deletePoint.x,
+                           "Run and Delete actions overlap at " + widths[i] + "px")
+                }
+            } finally {
+                cleanupSetup(setup)
+            }
+        }
+
         function test_emptySavedListAndStoreErrorAreDistinct() {
             let setup
             try {
@@ -109,6 +231,35 @@ Item {
                 const empty = findVisual(setup.shell, "emptyProjectsState")
                 verify(empty !== null && empty.visible,
                        "Empty saved list needs a visible empty state")
+                function findText(root, text) {
+                    const pending = [root]
+                    while (pending.length) {
+                        const item = pending.pop()
+                        if (item.text === text)
+                            return item
+                        const children = item.children || []
+                        for (let i = 0; i < children.length; ++i)
+                            pending.push(children[i])
+                    }
+                    return null
+                }
+                compare(findText(empty, "A good day to build something.") !== null, true,
+                        "Empty state must show the reference title")
+                compare(findText(empty,
+                                 "Add a project folder. I’ll find the services you can run together.") !== null,
+                        true, "Empty state must show the reference description")
+                const firstProject = findText(empty, "Add your first project")
+                verify(firstProject !== null && firstProject.visible &&
+                       firstProject.text === "Add your first project",
+                       "Empty state must show the first-project CTA")
+                const support = findText(
+                    empty, "Supports Node, Vite, Expo, and custom commands")
+                verify(support !== null && support.font.pixelSize >= 14,
+                       "Visible supported-stacks text must be at least 14px")
+                const emptyParent = empty.parent
+                verify(empty.width >= emptyParent.width - 2 &&
+                       empty.height >= emptyParent.height - 2,
+                       "Empty state card must fill available workspace")
                 const noMatches = findVisual(setup.shell, "noProjectsMatchState")
                 verify(noMatches === null || !noMatches.visible,
                        "Empty store must not be described as no search matches")
@@ -129,14 +280,20 @@ Item {
                 const row = findVisual(setup.shell, "projectRow_stable-id")
                 verify(row !== null && row.visible, "Stored project row must be visible")
                 verify(findChild(row, "projectName_stable-id").text.includes("Alpha"))
-                verify(findChild(row, "projectPath_stable-id").text.includes("C:/work/alpha"))
+                const path = findChild(row, "projectPath_stable-id")
+                verify(path.text.includes("C:/work/alpha"))
+                verify(path.font.pixelSize >= 14,
+                       "Project path text must be at least 14px")
                 compare(findChild(row, "projectStatus_stable-id").text.toLowerCase(), "stopped")
                 verify(descendantTexts(row).some(function(text) {
                     return text.includes("Vite")
                 }), "Visible stack badge must show Vite")
                 compare(findChild(row, "projectInstanceCount_stable-id").text, "2")
-                verify(findChild(row, "projectLastRun_stable-id").text.length > 0,
+                const lastRun = findChild(row, "projectLastRun_stable-id")
+                verify(lastRun.text.length > 0,
                        "Missing lastRun must show an honest unavailable value")
+                verify(lastRun.font.pixelSize >= 14,
+                       "Last-run metadata must be at least 14px")
                 const field = findVisual(setup.shell, "searchField")
                 field.text = "api"
                 tryCompare(setup.model, "searchText", "api")
@@ -151,9 +308,12 @@ Item {
                 setup = createShell([makeRow("stable-id", "Alpha", "C:/work/alpha", "")])
                 const row = findVisual(setup.shell, "projectRow_stable-id")
                 verify(row !== null, "Project row delegate did not appear")
+                setup.model.busy = true
                 verify(!findVisual(setup.shell, "addProjectButton").enabled)
-                verify(!findChild(row, "runProjectButton").enabled)
-                verify(!findChild(row, "stopProjectButton").enabled)
+                const run = findAction(row, "Run Alpha")
+                verify(run !== null && !run.enabled,
+                       "Run must be disabled while project actions are busy")
+                setup.model.busy = false
                 findVisual(setup.shell, "searchField").text = "not present"
                 tryCompare(setup.model, "searchText", "not present")
                 const noMatches = findVisual(setup.shell, "noProjectsMatchState")

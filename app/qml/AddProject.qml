@@ -28,7 +28,7 @@ Item {
                 text: "Projects   /   Add project"
                 color: Theme.mutedText
                 font.family: Theme.fontFamily
-                font.pixelSize: 12
+                font.pixelSize: 14
                 Accessible.name: "Projects"
             }
             Item { Layout.fillWidth: true }
@@ -55,7 +55,7 @@ Item {
                     text: "Choose a folder. Bring your whole stack along."
                     color: Theme.mutedText
                     font.family: Theme.fontFamily
-                    font.pixelSize: 13
+                    font.pixelSize: 14
                 }
             }
             Item { Layout.fillWidth: true }
@@ -63,11 +63,18 @@ Item {
 
         Card {
             Layout.fillWidth: true
-            Layout.preferredHeight: 100
+            Layout.preferredHeight: 112
             RowLayout {
                 anchors.fill: parent
                 spacing: 14
-                Label { text: "▱"; color: Theme.mutedText; font.pixelSize: 22 }
+                Image {
+                    source: "qrc:/qt/qml/StackPad/assets/folder.svg"
+                    sourceSize.width: 20
+                    sourceSize.height: 20
+                    Layout.preferredWidth: 20
+                    Layout.preferredHeight: 20
+                    Accessible.name: "Project folder"
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 3
@@ -91,12 +98,10 @@ Item {
                         Accessible.role: Accessible.AlertMessage
                     }
                     Label {
-                        text: screen.addProject && screen.addProject.folder
-                              ? "Choose a different project folder."
-                              : "Choose the project folder to scan."
+                        text: "Drop a different project folder here, or browse to change it."
                         color: Theme.mutedText
                         font.family: Theme.fontFamily
-                        font.pixelSize: 12
+                        font.pixelSize: 14
                     }
                 }
                 Button {
@@ -108,30 +113,40 @@ Item {
             }
         }
 
-        RowLayout {
+        ColumnLayout {
             Layout.fillWidth: true
-            Label {
-                text: "Detected setup"
-                color: Theme.text
-                font.family: Theme.fontFamily
-                font.pixelSize: 17
-                font.weight: Font.DemiBold
-            }
-            Item { Layout.fillWidth: true }
-            Label {
-                text: {
-                    if (!instanceRepeater) return "0 selected"
-                    let selected = 0
-                    for (let i = 0; i < instanceRepeater.count; ++i) {
-                        const row = instanceRepeater.itemAt(i)
-                        if (row && row.selected) ++selected
-                    }
-                    return selected + " of " + instanceRepeater.count + " selected"
+            spacing: 4
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: "Detected setup"
+                    color: Theme.text
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 17
+                    font.weight: Font.DemiBold
                 }
+                Item { Layout.fillWidth: true }
+                Label {
+                    text: {
+                        if (!instanceRepeater) return "0 selected"
+                        let selected = 0
+                        for (let i = 0; i < instanceRepeater.count; ++i) {
+                            const row = instanceRepeater.itemAt(i)
+                            if (row && row.selected) ++selected
+                        }
+                        return selected + " of " + instanceRepeater.count + " selected"
+                    }
+                    color: Theme.mutedText
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 14
+                    Accessible.name: text
+                }
+            }
+            Label {
+                text: "Select the instances to add to this project."
                 color: Theme.mutedText
                 font.family: Theme.fontFamily
-                font.pixelSize: 12
-                Accessible.name: text
+                font.pixelSize: 14
             }
         }
 
@@ -183,7 +198,7 @@ Item {
                         required property int index
                         objectName: "instanceCard_" + instanceId
                         width: cards.width
-                        height: 116
+                        height: 88
                         enabled: !screen.addProject || !screen.addProject.busy
                         RowLayout {
                             anchors.fill: parent
@@ -229,7 +244,7 @@ Item {
                                     onEditingFinished: instanceCard.workingDir = text
                                     color: Theme.mutedText
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: 12
+                                    font.pixelSize: 14
                                     background: Rectangle { color: "transparent"; border.width: 0 }
                                 }
                                 Label {
@@ -249,7 +264,7 @@ Item {
                                     text: "COMMAND"
                                     color: Theme.mutedText
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: 9
+                                    font.pixelSize: 12
                                 }
                                 TextField {
                                     objectName: "instanceCommandField_" + instanceCard.instanceId
@@ -307,7 +322,7 @@ Item {
                 text: "You can change commands and environment variables later."
                 color: Theme.mutedText
                 font.family: Theme.fontFamily
-                font.pixelSize: 12
+                font.pixelSize: 14
                 wrapMode: Text.Wrap
             }
             Item { Layout.fillWidth: true }

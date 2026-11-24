@@ -162,7 +162,7 @@ Window {
                             text: "Projects"
                             color: Theme.text
                             font.family: Theme.fontFamily
-                            font.pixelSize: 11
+                             font.pixelSize: 12
                         }
                     }
                 }
@@ -235,7 +235,7 @@ Window {
                                 text: "Ctrl+K"
                                 color: Theme.mutedText
                                 font.family: Theme.fontFamily
-                                font.pixelSize: 11
+                                 font.pixelSize: 12
                             }
                         }
                     }
@@ -291,44 +291,44 @@ Window {
                     RowLayout {
                         spacing: 7
                         Rectangle { width: 6; height: 6; radius: 3; color: Theme.mutedText }
-                        Text { text: "Running"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text { text: "Running"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                         Text {
                             objectName: "runningCountValue"
                             text: shell.projectList && shell.projectList.runningCount !== undefined
                                   ? shell.projectList.runningCount : 0
                             color: Theme.text
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.family: Theme.fontFamily
                         }
                     }
                     RowLayout {
                         spacing: 7
-                        Text { text: "CPU"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text { text: "CPU"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                         Text {
                             objectName: "cpuValue"
-                            text: shell.projectList && shell.projectList.cpuPercent !== undefined
-                                  ? shell.projectList.cpuPercent : 0
+                            text: Number(shell.projectList && shell.projectList.cpuPercent !== undefined
+                                         ? shell.projectList.cpuPercent : 0).toFixed(1)
                             color: Theme.text
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.family: Theme.fontFamily
                         }
-                        Text { text: "%"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text { text: "%"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                     }
                     RowLayout {
                         spacing: 7
-                        Text { text: "Memory"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text { text: "Memory"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                         Text {
                             objectName: "memoryValue"
-                            text: shell.projectList && shell.projectList.memoryBytes !== undefined
-                                  ? shell.projectList.memoryBytes / 1048576 : 0
+                            text: Number(shell.projectList && shell.projectList.memoryBytes !== undefined
+                                         ? shell.projectList.memoryBytes / 1048576 : 0).toFixed(1)
                             color: Theme.text
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.family: Theme.fontFamily
                         }
-                        Text { text: "MB"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                        Text { text: "MB"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                     }
                     Item { Layout.fillWidth: true }
-                    Text { text: "StackPad"; color: Theme.mutedText; font.pixelSize: 11; font.family: Theme.fontFamily }
+                    Text { text: "StackPad"; color: Theme.mutedText; font.pixelSize: 12; font.family: Theme.fontFamily }
                 }
                 Rectangle {
                     anchors.top: parent.top
