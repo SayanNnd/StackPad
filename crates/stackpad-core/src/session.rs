@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
 };
@@ -39,6 +39,45 @@ pub enum SessionError {
 }
 basic_error!(SessionError, "session operation unavailable");
 
+fn redact(text: &str, secrets: &[String]) -> String {
+    if secrets.iter().any(|secret| "[REDACTED]".contains(secret)) {
+        let mut safe = text.to_owned();
+        for secret in secrets {
+            let mut offset = 0;
+            while let Some(found) = safe[offset..].find(secret) {
+                let start = offset + found;
+                safe.replace_range(start..start + secret.len(), "*");
+                offset = start + 1;
+                if offset > safe.len() {
+                    break;
+                }
+            }
+        }
+        return safe;
+    }
+
+    let mut ranges = Vec::new();
+    for secret in secrets {
+        for (start, _) in text.match_indices(secret) {
+            ranges.push((start, start + secret.len()));
+        }
+    }
+    ranges.sort_unstable();
+    let mut safe = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if start > cursor {
+            safe.push_str(&text[cursor..start]);
+        }
+        if end > cursor {
+            safe.push_str("[REDACTED]");
+            cursor = end;
+        }
+    }
+    safe.push_str(&text[cursor..]);
+    safe
+}
+
 struct Run {
     handle: Box<dyn ProcessHandle>,
     drain: JoinHandle<()>,
@@ -51,6 +90,7 @@ pub struct Session<'a> {
     events: Sender<SessionEvent>,
     statuses: BTreeMap<InstanceId, InstanceStatus>,
     runs: BTreeMap<InstanceId, Run>,
+    log_paths: BTreeMap<InstanceId, PathBuf>,
 }
 
 impl<'a> Session<'a> {
@@ -78,6 +118,7 @@ impl<'a> Session<'a> {
             events,
             statuses,
             runs: BTreeMap::new(),
+            log_paths: BTreeMap::new(),
         }
     }
 
@@ -128,6 +169,20 @@ impl<'a> Session<'a> {
         }
         self.statuses.insert(id.clone(), starting);
         self.emit_status(id);
+        self.log_paths.remove(id);
+        let (mut log, open_error) = match self._services.0.open(&self.project.id, id) {
+            Ok(log) => {
+                self.log_paths.insert(id.clone(), log.path().to_path_buf());
+                (Some(log), None)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(error) = open_error {
+            let _ = self.events.send(SessionEvent {
+                instance_id: id.clone(),
+                data: SessionEventData::LogOpenWarning(LogOpenWarning { error }),
+            });
+        }
         let (sender, receiver) = mpsc::channel();
         let handle = match self.backend.start(instance, sender) {
             Ok(handle) => handle,
@@ -152,16 +207,31 @@ impl<'a> Session<'a> {
         let events = self.events.clone();
         let instance_id = id.clone();
         let status = self.statuses.get(id).map(InstanceStatus::share);
+        let secrets: Vec<String> = instance
+            .environment
+            .values()
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .collect();
         let drain = thread::spawn(move || {
+            let mut log = log.take();
             while let Ok(event) = receiver.recv() {
                 match event {
-                    ProcessEvent::Line { line, .. } => {
+                    ProcessEvent::Line { mut line, .. } => {
+                        line.text = redact(&line.text, &secrets);
+                        let save_error = match log.as_mut().map(|file| file.append(&line)) {
+                            Some(Err(error)) => {
+                                log = None;
+                                Some(error)
+                            }
+                            Some(Ok(())) | None => None,
+                        };
                         let _ = events.send(SessionEvent {
                             instance_id: instance_id.clone(),
                             data: SessionEventData::Log(SessionLogLine {
                                 error_looking: classify::is_error_looking(&line.text),
                                 line,
-                                save_error: None,
+                                save_error,
                             }),
                         });
                     }
@@ -282,8 +352,8 @@ impl<'a> Session<'a> {
     pub fn status(&self, id: &InstanceId) -> Option<&InstanceStatus> {
         self.statuses.get(id)
     }
-    pub fn log_path(&self, _: &InstanceId) -> Option<&Path> {
-        None
+    pub fn log_path(&self, id: &InstanceId) -> Option<&Path> {
+        self.log_paths.get(id).map(PathBuf::as_path)
     }
     pub fn metrics(&self, id: &InstanceId) -> Option<ProcessMetrics> {
         let _ = id;

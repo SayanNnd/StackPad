@@ -1,8 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use stackpad_core::{
@@ -29,6 +34,55 @@ impl ProcessHandle for FakeHandle {}
 
 type RunEvents = Arc<Mutex<Option<mpsc::Sender<ProcessEvent>>>>;
 type RunRegistry = Mutex<BTreeMap<usize, (String, RunEvents)>>;
+
+struct TemporaryLogDirectory(PathBuf);
+
+impl TemporaryLogDirectory {
+    fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "stackpad-session-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TemporaryLogDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temporary_logs() -> (TemporaryLogDirectory, LogStore) {
+    let directory = TemporaryLogDirectory::new();
+    let logs = LogStore::new(directory.0.clone());
+    (directory, logs)
+}
+
+fn receive_log_lines(
+    receiver: &mpsc::Receiver<stackpad_core::session::SessionEvent>,
+    expected: usize,
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut lines = Vec::new();
+    while lines.len() < expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = receiver
+            .recv_timeout(remaining)
+            .expect("expected session log lines before timeout");
+        if let SessionEventData::Log(line) = event.data {
+            lines.push(line.line.text);
+        }
+    }
+    lines
+}
 
 #[derive(Default)]
 struct FakeBackend {
@@ -254,7 +308,7 @@ fn concurrent_instances_keep_event_attribution_and_per_instance_order() {
         last_run: None,
     };
     let backend = Arc::new(FakeBackend::default());
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, backend.as_ref(), &logs, &mut store, sender);
@@ -354,7 +408,7 @@ fn asynchronous_exit_updates_only_its_instance_status() {
         last_run: None,
     };
     let backend = Arc::new(FakeBackend::default());
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, backend.as_ref(), &logs, &mut store, sender);
@@ -406,7 +460,7 @@ fn launch_failure_fails_only_that_instance_without_exit_details() {
     };
     let backend = Arc::new(FakeBackend::default());
     backend.fail_start.lock().unwrap().insert("frontend".into());
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, backend.as_ref(), &logs, &mut store, sender);
@@ -456,7 +510,7 @@ fn run_all_continues_after_launch_failure_and_keeps_peer_running() {
     };
     let backend = FakeBackend::default();
     backend.fail_start.lock().unwrap().insert("frontend".into());
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, &backend, &logs, &mut store, sender);
@@ -501,7 +555,7 @@ fn run_all_skips_running_instance_and_starts_idle_peer() {
         last_run: None,
     };
     let backend = FakeBackend::default();
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, &backend, &logs, &mut store, sender);
@@ -558,7 +612,7 @@ fn run_all_child_exit_only_fails_its_instance() {
         last_run: None,
     };
     let backend = FakeBackend::default();
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = Session::new(project, &backend, &logs, &mut store, sender);
@@ -622,7 +676,7 @@ fn drop_finishes_after_stop_error_releases_sender_with_handle() {
     let (done_tx, done_rx) = mpsc::channel();
     let worker_backend = backend.clone();
     std::thread::spawn(move || {
-        let logs = LogStore::new(PathBuf::from("logs"));
+        let (_temp_logs, logs) = temporary_logs();
         let mut store = ProjectStore::open(PathBuf::from("projects.json"));
         let (events, _receiver) = mpsc::channel();
         let mut session = Session::new(project, worker_backend.as_ref(), &logs, &mut store, events);
@@ -642,7 +696,7 @@ fn natural_exits_map_to_terminal_states_and_restarts_clear_old_details() {
     for (code, expected) in [(0, InstanceState::Exited), (23, InstanceState::Failed)] {
         let backend = FakeBackend::default();
         let id = InstanceId::new("server".into()).unwrap();
-        let logs = LogStore::new(PathBuf::from("logs"));
+        let (_temp_logs, logs) = temporary_logs();
         let mut store = ProjectStore::open(PathBuf::from("projects.json"));
         let (sender, receiver) = mpsc::channel();
         let mut session = session_for(
@@ -697,7 +751,7 @@ fn requested_nonzero_forced_exit_is_stopped_and_retains_exit_details() {
         },
     );
     let id = InstanceId::new("server".into()).unwrap();
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = session_for(
@@ -740,7 +794,7 @@ fn requested_nonzero_forced_exit_is_stopped_and_retains_exit_details() {
 fn invalid_operations_preserve_status_and_exit_details() {
     let backend = FakeBackend::default();
     let id = InstanceId::new("server".into()).unwrap();
-    let logs = LogStore::new(PathBuf::from("logs"));
+    let (_temp_logs, logs) = temporary_logs();
     let mut store = ProjectStore::open(PathBuf::from("projects.json"));
     let (sender, receiver) = mpsc::channel();
     let mut session = session_for(
@@ -786,4 +840,165 @@ fn invalid_operations_preserve_status_and_exit_details() {
         receiver.try_recv().is_err(),
         "terminal stop emits no status"
     );
+}
+
+#[test]
+fn configured_environment_values_are_redacted_before_live_output_and_saved_logs() {
+    let mut instance = instance("server", "server", "5173");
+    instance.environment = BTreeMap::from([
+        (
+            "URL_TOKEN".into(),
+            "http://localhost:48123/url-secret".into(),
+        ),
+        ("REPEATED".into(), "repeat-sensitive".into()),
+        ("OVERLAP_A".into(), "overlap-sensitive".into()),
+        ("OVERLAP_B".into(), "sensitive-tail".into()),
+        ("CONTAINER".into(), "contained-sensitive-value".into()),
+        ("CONTAINED".into(), "sensitive".into()),
+    ]);
+    let id = instance.id.clone();
+    let project = Project {
+        id: ProjectId::new("redaction-project".into()).unwrap(),
+        name: "Redaction project".into(),
+        root: PathBuf::from("fixtures/redaction-project"),
+        instances: vec![instance],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let temp_logs = TemporaryLogDirectory::new();
+    let logs = LogStore::new(temp_logs.0.clone());
+    let mut store =
+        ProjectStore::open(std::env::temp_dir().join("stackpad-redaction-projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    session.start(&id).unwrap();
+    for text in [
+        "value=http://localhost:48123/url-secret",
+        "before repeat-sensitive between repeat-sensitive after",
+        "overlap-sensitive-tail",
+        "contained-sensitive-value",
+        "safe neighbor",
+    ] {
+        backend.emit(
+            "server",
+            ProcessEvent::Line {
+                instance_id: id.clone(),
+                line: LogLine {
+                    stream: OutputStream::Stdout,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+
+    let live_lines = receive_log_lines(&receiver, 5);
+    let configured: [(&str, &str); 6] = [
+        ("URL_TOKEN", "http://localhost:48123/url-secret"),
+        ("REPEATED", "repeat-sensitive"),
+        ("OVERLAP_A", "overlap-sensitive"),
+        ("OVERLAP_B", "sensitive-tail"),
+        ("CONTAINER", "contained-sensitive-value"),
+        ("CONTAINED", "sensitive"),
+    ];
+    for (_, value) in configured {
+        assert!(
+            live_lines.iter().all(|line| !line.contains(value)),
+            "configured value leaked in live output: {value}"
+        );
+    }
+    assert!(live_lines.iter().any(|line| line == "safe neighbor"));
+    assert!(
+        receiver.try_iter().all(|event| match event.data {
+            SessionEventData::Urls(urls) => {
+                !urls
+                    .browser
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("url-secret")
+                    && !urls
+                        .expo
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("url-secret")
+            }
+            _ => true,
+        }),
+        "secret URL must not be emitted"
+    );
+
+    let path = session
+        .log_path(&id)
+        .expect("started session has a log path");
+    let path_text = path.to_string_lossy();
+    let contents = fs::read_to_string(path).unwrap();
+    for (key, value) in configured {
+        assert!(
+            !path_text.contains(key),
+            "environment key leaked in log path: {key}"
+        );
+        assert!(
+            !path_text.contains(value),
+            "environment value leaked in log path: {value}"
+        );
+        assert!(
+            !contents.contains(key),
+            "environment key leaked in log metadata: {key}"
+        );
+        assert!(
+            !contents.contains(value),
+            "environment value leaked in saved log: {value}"
+        );
+    }
+    assert!(contents.contains("safe neighbor"));
+}
+
+#[test]
+fn redaction_marker_override_does_not_break_safe_output() {
+    let mut instance = instance("server", "server", "5173");
+    instance
+        .environment
+        .insert("TOKEN".into(), "[REDACTED]".into());
+    let id = instance.id.clone();
+    let project = Project {
+        id: ProjectId::new("marker-project".into()).unwrap(),
+        name: "Marker project".into(),
+        root: PathBuf::from("fixtures/marker-project"),
+        instances: vec![instance],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let temp_logs = TemporaryLogDirectory::new();
+    let logs = LogStore::new(temp_logs.0.clone());
+    let mut store = ProjectStore::open(std::env::temp_dir().join("stackpad-marker-projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    session.start(&id).unwrap();
+    for text in ["safe neighbor", "literal [REDACTED] value"] {
+        backend.emit(
+            "server",
+            ProcessEvent::Line {
+                instance_id: id.clone(),
+                line: LogLine {
+                    stream: OutputStream::Stdout,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+    let live_lines = receive_log_lines(&receiver, 2);
+    assert!(live_lines.iter().any(|line| line == "safe neighbor"));
+    assert!(
+        live_lines.iter().all(|line| !line.contains("[REDACTED]")),
+        "configured marker literal leaked in live output"
+    );
+    let path = session
+        .log_path(&id)
+        .expect("started session has a log path");
+    let path_text = path.to_string_lossy();
+    let contents = fs::read_to_string(path).unwrap();
+    assert!(!path_text.contains("TOKEN"));
+    assert!(!path_text.contains("[REDACTED]"));
+    assert!(!contents.contains("TOKEN"));
+    assert!(!contents.contains("[REDACTED]"));
+    assert!(contents.contains("safe neighbor"));
 }
