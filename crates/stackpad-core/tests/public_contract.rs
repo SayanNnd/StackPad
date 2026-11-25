@@ -284,7 +284,8 @@ fn detection_and_log_signatures(
 ) {
     let _: Result<detect::Detection, detect::DetectError> = detector.detect(folder);
     let _: Result<detect::PackageManager, detect::DetectError> = detector.package_manager(folder);
-    let _: Result<Vec<model::Instance>, detect::DetectError> = detector.suggest_instances(folder);
+    let _: Result<Vec<model::DetectedInstanceDraft>, detect::DetectError> =
+        detector.suggest_instances(folder);
     let _: fn(PathBuf) -> logstore::LogStore = logstore::LogStore::new;
     let _: for<'a> fn(
         &'a logstore::LogStore,

@@ -41,6 +41,13 @@ pub struct Command {
     pub executable: PathBuf,
     pub args: Vec<String>,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetectedInstanceDraft {
+    pub name: String,
+    pub working_dir: PathBuf,
+    pub stack: DetectedStack,
+    pub command: Command,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     pub id: InstanceId,
