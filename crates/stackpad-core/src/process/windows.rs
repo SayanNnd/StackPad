@@ -1,0 +1,1182 @@
+use super::*;
+use crate::model::Instance;
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::Read,
+    os::{
+        windows::ffi::OsStrExt,
+        windows::io::{FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
+    ptr,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+    thread::{self, JoinHandle},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::SECURITY_ATTRIBUTES,
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        },
+        Pipes::CreatePipe,
+        Threading::{
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
+            GetExitCodeProcess, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+            WaitForSingleObject,
+        },
+    },
+};
+
+pub fn make_windows_backend() -> Box<dyn ProcessBackend> {
+    Box::new(WindowsBackend {
+        runs: Arc::new(Mutex::new(HashMap::new())),
+    })
+}
+
+struct WindowsBackend {
+    runs: Arc<Mutex<HashMap<usize, Weak<WindowsRun>>>>,
+}
+
+impl Drop for WindowsBackend {
+    fn drop(&mut self) {
+        let mut registry = match self.runs.lock() {
+            Ok(runs) => runs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let runs = registry
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        registry.clear();
+        drop(registry);
+        for run in &runs {
+            run.report_exit.store(false, Ordering::Release);
+            if matches!(root_running(run), Ok(true)) {
+                run.requested_stop.store(true, Ordering::Release);
+            }
+            // SAFETY: upgraded run owns a live Job Object handle.
+            unsafe {
+                TerminateJobObject(run.job.as_raw_handle() as HANDLE, 1);
+            }
+        }
+        for run in &runs {
+            run.join_completion();
+            run.join_readers();
+        }
+    }
+}
+
+struct WindowsRun {
+    _process: OwnedHandle,
+    job: OwnedHandle,
+    readers: Arc<ReaderGroup>,
+    completion: Mutex<Option<JoinHandle<()>>>,
+    requested_stop: Arc<AtomicBool>,
+    report_exit: Arc<AtomicBool>,
+}
+
+struct ReaderGroup(Mutex<Vec<JoinHandle<()>>>);
+impl ReaderGroup {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<JoinHandle<()>>>> {
+        self.0.lock()
+    }
+}
+
+impl WindowsRun {
+    fn join_readers(&self) {
+        if let Ok(mut readers) = self.readers.lock() {
+            for reader in readers.drain(..) {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    fn join_completion(&self) {
+        let worker = self
+            .completion
+            .lock()
+            .ok()
+            .and_then(|mut completion| completion.take());
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for WindowsRun {
+    fn drop(&mut self) {
+        self.report_exit.store(false, Ordering::Release);
+        if matches!(root_running(self), Ok(true)) {
+            self.requested_stop.store(true, Ordering::Release);
+        }
+        // SAFETY: job is a live handle owned by this run; terminating it closes child pipe writers.
+        unsafe {
+            TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1);
+        }
+        self.join_completion();
+        self.join_readers();
+    }
+}
+struct WindowsRunToken {
+    _run: Arc<WindowsRun>,
+    registry: Arc<Mutex<HashMap<usize, Weak<WindowsRun>>>>,
+    key: usize,
+}
+impl ProcessHandle for WindowsRunToken {}
+impl Drop for WindowsRunToken {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = self.registry.lock() {
+            runs.remove(&self.key);
+        }
+    }
+}
+
+impl ProcessBackend for WindowsBackend {
+    fn start(
+        &self,
+        instance: &Instance,
+        events: Sender<ProcessEvent>,
+    ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
+        let run = Arc::new(launch(instance, events)?);
+        let mut token = Box::new(WindowsRunToken {
+            _run: Arc::clone(&run),
+            registry: Arc::clone(&self.runs),
+            key: 0,
+        });
+        let key = (&*token as *const WindowsRunToken) as usize;
+        token.key = key;
+        self.runs
+            .lock()
+            .map_err(|_| ProcessError::Launch(std::io::Error::other("process registry poisoned")))?
+            .insert(key, Arc::downgrade(&run));
+        Ok(token)
+    }
+
+    fn stop(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError> {
+        let key = (run as *const dyn ProcessHandle as *const ()) as usize;
+        let owned = self
+            .runs
+            .lock()
+            .map_err(|_| ProcessError::Stop(std::io::Error::other("process registry poisoned")))?
+            .remove(&key)
+            .and_then(|run| run.upgrade());
+        let Some(owned) = owned else {
+            return Err(ProcessError::InvalidRunToken);
+        };
+        let running = root_running(&owned);
+        let result = stop_run_with(&owned, matches!(&running, Ok(true)), terminate_run);
+        owned.join_completion();
+        owned.join_readers();
+        match running {
+            Err(error) => Err(error),
+            Ok(_) => result,
+        }
+    }
+
+    fn stop_all(&self) -> Result<(), ProcessError> {
+        self.stop_all_with(terminate_run)
+    }
+    fn sample_metrics(&self, _run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
+        Err(ProcessError::MetricsUnavailable)
+    }
+}
+
+impl WindowsBackend {
+    fn stop_all_with(
+        &self,
+        mut terminate: impl FnMut(&WindowsRun) -> Result<(), ProcessError>,
+    ) -> Result<(), ProcessError> {
+        let runs = self
+            .runs
+            .lock()
+            .map_err(|_| ProcessError::Stop(std::io::Error::other("process registry poisoned")))?
+            .drain()
+            .filter_map(|(_, run)| run.upgrade())
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for run in &runs {
+            let running = root_running(run);
+            let result = stop_run_with(run, matches!(&running, Ok(true)), |run| terminate(run));
+            if let Err(error) = running
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        for run in &runs {
+            run.join_completion();
+            run.join_readers();
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+fn stop_run_with(
+    run: &WindowsRun,
+    root_running: bool,
+    terminate: impl FnOnce(&WindowsRun) -> Result<(), ProcessError>,
+) -> Result<(), ProcessError> {
+    if root_running {
+        run.requested_stop.store(true, Ordering::Release);
+    }
+    terminate(run)
+}
+
+fn root_running(run: &WindowsRun) -> Result<bool, ProcessError> {
+    // SAFETY: run owns a live root-process handle; zero timeout only polls its signaled state.
+    match unsafe { WaitForSingleObject(run._process.as_raw_handle() as HANDLE, 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => {
+            // SAFETY: capture GetLastError immediately after the failed wait.
+            Err(ProcessError::Stop(std::io::Error::from_raw_os_error(
+                unsafe { GetLastError() } as i32,
+            )))
+        }
+    }
+}
+
+fn terminate_run(run: &WindowsRun) -> Result<(), ProcessError> {
+    // SAFETY: run owns a live Job Object handle.
+    if unsafe { TerminateJobObject(run.job.as_raw_handle() as HANDLE, 1) } == 0 {
+        // SAFETY: capture GetLastError immediately after TerminateJobObject failed.
+        return Err(ProcessError::Stop(std::io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32,
+        )));
+    }
+    Ok(())
+}
+
+use std::os::windows::io::AsRawHandle;
+
+fn launch(instance: &Instance, events: Sender<ProcessEvent>) -> Result<WindowsRun, ProcessError> {
+    launch_with_assignment_and_events(
+        instance,
+        |process, job| {
+            // SAFETY: launch supplies valid handles; assignment happens while process remains suspended.
+            unsafe { AssignProcessToJobObject(job, process) }
+        },
+        Some((events, instance.id.clone())),
+    )
+}
+
+#[cfg(test)]
+fn launch_with_assignment<F>(instance: &Instance, assign: F) -> Result<WindowsRun, ProcessError>
+where
+    F: FnOnce(HANDLE, HANDLE) -> windows_sys::core::BOOL,
+{
+    launch_with_assignment_and_events(instance, assign, None)
+}
+
+fn launch_with_assignment_and_events<F>(
+    instance: &Instance,
+    assign: F,
+    events: Option<(Sender<ProcessEvent>, crate::model::InstanceId)>,
+) -> Result<WindowsRun, ProcessError>
+where
+    F: FnOnce(HANDLE, HANDLE) -> windows_sys::core::BOOL,
+{
+    let mut stdout_read = ptr::null_mut();
+    let mut stdout_write = ptr::null_mut();
+    let mut stderr_read = ptr::null_mut();
+    let mut stderr_write = ptr::null_mut();
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: output pointers and attributes point to initialized writable storage.
+    if unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, &attrs, 0) } == 0 {
+        return Err(last_launch_error());
+    }
+    // SAFETY: output pointers and attributes point to initialized writable storage.
+    if unsafe { CreatePipe(&mut stderr_read, &mut stderr_write, &attrs, 0) } == 0 {
+        close(stdout_read);
+        close(stdout_write);
+        return Err(last_launch_error());
+    }
+    // SAFETY: write handles are valid pipe handles; clearing inheritance keeps child-side readers private.
+    let handles_ok = unsafe {
+        SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0) != 0
+            && SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0) != 0
+    };
+    if !handles_ok {
+        close(stdout_read);
+        close(stdout_write);
+        close(stderr_read);
+        close(stderr_write);
+        return Err(last_launch_error());
+    }
+    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if job.is_null() {
+        close(stdout_read);
+        close(stdout_write);
+        close(stderr_read);
+        close(stderr_write);
+        return Err(last_launch_error());
+    }
+    // SAFETY: zero is the valid initial state for this Win32 input structure.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: limits has the exact structure and length required for extended job limits.
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &mut limits as *mut _ as _,
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        close(job);
+        close(stdout_read);
+        close(stdout_write);
+        close(stderr_read);
+        close(stderr_write);
+        return Err(last_launch_error());
+    }
+    let mut cwd: Vec<u16> = instance
+        .working_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut env = std::env::vars_os().collect::<Vec<_>>();
+    for (key, value) in &instance.environment {
+        if let Some((_, existing)) = env
+            .iter_mut()
+            .find(|(existing, _)| existing.to_string_lossy().eq_ignore_ascii_case(key))
+        {
+            *existing = value.into();
+        } else {
+            env.push((key.into(), value.into()));
+        }
+    }
+    env.sort_by(|(a, _), (b, _)| {
+        a.to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.to_string_lossy().to_lowercase())
+    });
+    let executable = match resolve_executable(
+        instance.command.executable.as_os_str(),
+        &instance.working_dir,
+        &env,
+    ) {
+        Ok(executable) => executable,
+        Err(error) => {
+            close(job);
+            close(stdout_read);
+            close(stdout_write);
+            close(stderr_read);
+            close(stderr_write);
+            return Err(ProcessError::Launch(error));
+        }
+    };
+    if executable
+        .extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("bat"))
+    {
+        close(job);
+        close(stdout_read);
+        close(stdout_write);
+        close(stderr_read);
+        close(stderr_write);
+        return Err(ProcessError::Launch(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            ".bat launchers are unsupported",
+        )));
+    }
+    let is_cmd = executable
+        .extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("cmd"));
+    let application = if is_cmd {
+        match system_cmd() {
+            Ok(path) => path,
+            Err(error) => {
+                close(job);
+                close(stdout_read);
+                close(stdout_write);
+                close(stderr_read);
+                close(stderr_write);
+                return Err(ProcessError::Launch(error));
+            }
+        }
+    } else {
+        executable.clone()
+    };
+    let mut command = Vec::new();
+    if is_cmd {
+        let values = std::iter::once(executable.as_os_str())
+            .chain(instance.command.args.iter().map(OsStr::new))
+            .chain(instance.flags.iter().map(OsStr::new));
+        if values.clone().any(|value| !safe_cmd_argument(value)) {
+            close(job);
+            close(stdout_read);
+            close(stdout_write);
+            close(stderr_read);
+            close(stderr_write);
+            return Err(ProcessError::Launch(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe argument for .cmd launcher",
+            )));
+        }
+        quote(&mut command, application.as_os_str());
+        command.extend(" /d /s /v:off /c \"\"".encode_utf16());
+        command.extend(executable.as_os_str().encode_wide());
+        command.push(b'"' as u16);
+        for value in instance.command.args.iter().chain(&instance.flags) {
+            command.push(b' ' as u16);
+            quote(&mut command, OsStr::new(value));
+        }
+        command.push(b'"' as u16);
+    } else {
+        quote(&mut command, application.as_os_str());
+        for value in instance.command.args.iter().chain(&instance.flags) {
+            command.push(b' ' as u16);
+            quote(&mut command, OsStr::new(value));
+        }
+    }
+    command.push(0);
+    let mut envblock = Vec::new();
+    for (key, value) in env {
+        envblock.extend(key.encode_wide());
+        envblock.push(b'=' as u16);
+        envblock.extend(value.encode_wide());
+        envblock.push(0);
+    }
+    envblock.push(0);
+    // SAFETY: STARTUPINFOW is a plain Win32 structure whose unspecified fields must be zero.
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = 0x100;
+    si.hStdOutput = stdout_write;
+    si.hStdError = stderr_write;
+    si.hStdInput = ptr::null_mut();
+    // SAFETY: PROCESS_INFORMATION is an output structure initialized by CreateProcessW.
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: buffers are NUL-terminated and writable where required; handles are inheritable pipe ends.
+    let created = unsafe {
+        CreateProcessW(
+            application
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+                .as_ptr(),
+            command.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            envblock.as_mut_ptr() as _,
+            cwd.as_mut_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    close(stdout_write);
+    close(stderr_write);
+    if created == 0 {
+        close(job);
+        close(stdout_read);
+        close(stderr_read);
+        return Err(last_launch_error());
+    }
+    // SAFETY: pi handles are valid outputs from successful CreateProcessW.
+    let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
+    // SAFETY: thread handle is valid output from successful CreateProcessW.
+    let thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
+    // SAFETY: suspended process and job are valid; assignment occurs before resume.
+    if assign(pi.hProcess, job) == 0 {
+        // SAFETY: GetLastError is captured immediately after the failed assignment callback.
+        let assignment_error = unsafe { GetLastError() };
+        // SAFETY: pi.hProcess is the live suspended child created above.
+        let terminated = unsafe { TerminateProcess(pi.hProcess, 1) };
+        let terminate_error = if terminated == 0 {
+            // SAFETY: capture the failure from TerminateProcess before waiting.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
+        // SAFETY: pi.hProcess remains open and waiting here prevents a child from escaping cleanup.
+        let wait = unsafe { WaitForSingleObject(pi.hProcess, u32::MAX) };
+        let cleanup_error = if let Some(error) = terminate_error {
+            Some(error)
+        } else if wait != WAIT_OBJECT_0 {
+            // SAFETY: capture the failure from WaitForSingleObject.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
+        close(job);
+        close(stdout_read);
+        close(stderr_read);
+        return Err(ProcessError::Launch(std::io::Error::from_raw_os_error(
+            cleanup_error.unwrap_or(assignment_error) as i32,
+        )));
+    }
+    // SAFETY: thread is the valid primary thread created suspended above.
+    if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
+        close(job);
+        close(stdout_read);
+        close(stderr_read);
+        return Err(last_launch_error());
+    }
+    drop(thread);
+    let (readers, completion_events, completion_id) = if let Some((events, id)) = events {
+        let mut readers = Vec::new();
+        // SAFETY: these pipe handles are transferred once into owned File handles.
+        let stdout = File::from(unsafe { OwnedHandle::from_raw_handle(stdout_read as _) });
+        // SAFETY: these pipe handles are transferred once into owned File handles.
+        let stderr = File::from(unsafe { OwnedHandle::from_raw_handle(stderr_read as _) });
+        let stdout_events = events.clone();
+        let stdout_id = id.clone();
+        let stdout_reader =
+            thread::Builder::new()
+                .name("stackpad-stdout".into())
+                .spawn(move || {
+                    stream_pipe(
+                        stdout,
+                        stdout_events,
+                        stdout_id,
+                        crate::model::OutputStream::Stdout,
+                    )
+                });
+        let stdout_reader = match stdout_reader {
+            Ok(reader) => reader,
+            Err(error) => {
+                stop_failed_readers(job, pi.hProcess, Vec::new());
+                return Err(ProcessError::Launch(error));
+            }
+        };
+        readers.push(stdout_reader);
+        let stderr_events = events.clone();
+        let stderr_id = id.clone();
+        let stderr_reader =
+            thread::Builder::new()
+                .name("stackpad-stderr".into())
+                .spawn(move || {
+                    stream_pipe(
+                        stderr,
+                        stderr_events,
+                        stderr_id,
+                        crate::model::OutputStream::Stderr,
+                    )
+                });
+        match stderr_reader {
+            Ok(reader) => readers.push(reader),
+            Err(error) => {
+                stop_failed_readers(job, pi.hProcess, readers);
+                return Err(ProcessError::Launch(error));
+            }
+        }
+        (readers, Some(events), Some(id))
+    } else {
+        close(stdout_read);
+        close(stderr_read);
+        (Vec::new(), None, None)
+    };
+    let readers = Arc::new(ReaderGroup(Mutex::new(readers)));
+    let mut monitor_process = ptr::null_mut();
+    // SAFETY: duplicate the live process handle for a completion worker with identical access.
+    if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            pi.hProcess,
+            GetCurrentProcess(),
+            &mut monitor_process,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        let error = last_launch_error();
+        stop_failed_readers(job, pi.hProcess, take_readers(&readers));
+        return Err(error);
+    }
+    // SAFETY: DuplicateHandle succeeded and transferred a unique process-handle ownership.
+    let monitor_process = unsafe { OwnedHandle::from_raw_handle(monitor_process as _) };
+    let monitor_readers = Arc::clone(&readers);
+    let requested_stop = Arc::new(AtomicBool::new(false));
+    let monitor_requested_stop = Arc::clone(&requested_stop);
+    let report_exit = Arc::new(AtomicBool::new(true));
+    let monitor_report_exit = Arc::clone(&report_exit);
+    let completion = thread::Builder::new()
+        .name("stackpad-process-exit".into())
+        .spawn(move || {
+            monitor_completion(
+                monitor_process,
+                monitor_readers,
+                completion_events,
+                completion_id,
+                monitor_requested_stop,
+                monitor_report_exit,
+            );
+        });
+    let completion = match completion {
+        Ok(worker) => worker,
+        Err(error) => {
+            stop_failed_readers(job, pi.hProcess, take_readers(&readers));
+            return Err(ProcessError::Launch(error));
+        }
+    };
+    Ok(WindowsRun {
+        _process: process,
+        // SAFETY: job and pipe handles are valid, uniquely owned handles.
+        // SAFETY: these handles are each valid and transferred into unique ownership.
+        job: unsafe { OwnedHandle::from_raw_handle(job as _) },
+        readers,
+        completion: Mutex::new(Some(completion)),
+        requested_stop,
+        report_exit,
+    })
+}
+
+fn stop_failed_readers(job: HANDLE, process: HANDLE, readers: Vec<JoinHandle<()>>) {
+    // SAFETY: job and process are live handles from this launch; job close enforces kill-on-close.
+    unsafe {
+        TerminateJobObject(job, 1);
+    }
+    close(job);
+    // SAFETY: process is still owned by the launch; wait until the child can no longer hold pipes.
+    unsafe {
+        WaitForSingleObject(process, u32::MAX);
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+}
+
+fn take_readers(readers: &ReaderGroup) -> Vec<JoinHandle<()>> {
+    readers
+        .lock()
+        .map(|mut readers| std::mem::take(&mut *readers))
+        .unwrap_or_default()
+}
+
+fn monitor_completion(
+    process: OwnedHandle,
+    readers: Arc<ReaderGroup>,
+    events: Option<Sender<ProcessEvent>>,
+    instance_id: Option<crate::model::InstanceId>,
+    requested_stop: Arc<AtomicBool>,
+    report_exit: Arc<AtomicBool>,
+) {
+    let handle = process.as_raw_handle() as HANDLE;
+    // SAFETY: worker owns a live duplicated handle for the launched process.
+    unsafe {
+        WaitForSingleObject(handle, u32::MAX);
+    }
+    let mut code = u32::MAX;
+    // SAFETY: handle is live and code is writable output storage.
+    unsafe {
+        GetExitCodeProcess(handle, &mut code);
+    }
+    if let Ok(mut readers) = readers.lock() {
+        for reader in readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+    if report_exit.load(Ordering::Acquire)
+        && let (Some(events), Some(instance_id)) = (events, instance_id)
+    {
+        let forced = requested_stop.load(Ordering::Acquire);
+        let _ = events.send(ProcessEvent::Exited {
+            instance_id,
+            exit: crate::model::ProcessExit {
+                code,
+                forced,
+                cause: if forced {
+                    crate::model::ProcessExitCause::RequestedStop
+                } else {
+                    crate::model::ProcessExitCause::Unrequested
+                },
+            },
+        });
+    }
+}
+
+fn stream_pipe(
+    mut pipe: File,
+    events: Sender<ProcessEvent>,
+    id: crate::model::InstanceId,
+    stream: crate::model::OutputStream,
+) {
+    let mut pending = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                pending.extend_from_slice(&buffer[..count]);
+                while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                    let mut line: Vec<u8> = pending.drain(..=end).collect();
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    send_line(&events, &id, stream, &line);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        send_line(&events, &id, stream, &pending);
+    }
+}
+
+fn send_line(
+    events: &Sender<ProcessEvent>,
+    id: &crate::model::InstanceId,
+    stream: crate::model::OutputStream,
+    bytes: &[u8],
+) {
+    let _ = events.send(ProcessEvent::Line {
+        instance_id: id.clone(),
+        line: crate::model::LogLine {
+            stream,
+            text: String::from_utf8_lossy(bytes).into_owned(),
+        },
+    });
+}
+
+fn resolve_executable(
+    requested: &OsStr,
+    working_dir: &Path,
+    environment: &[(OsString, OsString)],
+) -> std::io::Result<PathBuf> {
+    let requested_path = Path::new(requested);
+    let extension = requested_path.extension();
+    if extension.is_some_and(|value| value.to_string_lossy().eq_ignore_ascii_case("bat")) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            ".bat launchers are unsupported",
+        ));
+    }
+    let explicit = requested_path.is_absolute()
+        || requested
+            .to_string_lossy()
+            .chars()
+            .any(|character| matches!(character, '\\' | '/'));
+    if !explicit && requested.to_string_lossy().contains(':') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "drive-relative executable paths are unsupported",
+        ));
+    }
+    let cwd = if working_dir.is_absolute() {
+        working_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(working_dir)
+    };
+    if explicit {
+        let base = if requested_path.is_absolute() {
+            requested_path.to_path_buf()
+        } else {
+            cwd.join(requested_path)
+        };
+        let candidates = if extension.is_some() {
+            vec![base.clone()]
+        } else {
+            vec![base.with_extension("cmd"), base.with_extension("exe"), base]
+        };
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    } else {
+        let candidates = executable_candidates(requested_path);
+        let path = environment
+            .iter()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_os_str())
+            .unwrap_or_else(|| OsStr::new(""));
+        for directory in std::env::split_paths(path) {
+            let directory = if directory.is_absolute() {
+                directory
+            } else if directory.as_os_str().is_empty() {
+                cwd.clone()
+            } else {
+                cwd.join(directory)
+            };
+            for name in &candidates {
+                let candidate = directory.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("executable not found: {}", requested.to_string_lossy()),
+    ))
+}
+
+fn executable_candidates(requested: &Path) -> Vec<OsString> {
+    if requested.extension().is_some() {
+        return vec![requested.as_os_str().to_os_string()];
+    }
+    let mut cmd = requested.as_os_str().to_os_string();
+    cmd.push(".cmd");
+    let mut exe = requested.as_os_str().to_os_string();
+    exe.push(".exe");
+    vec![cmd, exe, requested.as_os_str().to_os_string()]
+}
+
+fn system_cmd() -> std::io::Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "SystemRoot is unavailable")
+        })?;
+    let path = PathBuf::from(root).join("System32").join("cmd.exe");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "system cmd.exe not found",
+        ))
+    }
+}
+
+fn safe_cmd_argument(value: &OsStr) -> bool {
+    !value.encode_wide().any(|unit| {
+        unit == 0
+            || unit < 32
+            || unit == 127
+            || matches!(unit, 34 | 37 | 38 | 33 | 40 | 41 | 124 | 60 | 62 | 94)
+    })
+}
+
+fn quote(out: &mut Vec<u16>, value: &OsStr) {
+    let s: Vec<u16> = value.encode_wide().collect();
+    out.push(b'"' as u16);
+    let mut slashes = 0;
+    for c in s {
+        if c == b'\\' as u16 {
+            slashes += 1;
+        } else {
+            if c == b'"' as u16 {
+                out.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2 + 1));
+            } else {
+                out.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+            }
+            slashes = 0;
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    out.push(b'"' as u16);
+}
+fn close(handle: HANDLE) {
+    if !handle.is_null() {
+        // SAFETY: handle is an owned raw handle from a successful Win32 creation call.
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+fn last_launch_error() -> ProcessError {
+    // SAFETY: GetLastError is thread-local and called immediately after failed Win32 operation.
+    ProcessError::Launch(std::io::Error::from_raw_os_error(
+        unsafe { GetLastError() } as i32
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use windows_sys::Win32::{
+        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, SetLastError, WAIT_OBJECT_0},
+        System::Threading::{
+            GetCurrentProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
+        },
+    };
+
+    #[test]
+    fn assignment_failure_terminates_suspended_child() {
+        let helper = std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("deps directory")
+            .parent()
+            .expect("profile directory")
+            .join("stackpad-testhelper.exe");
+        assert!(
+            helper.is_file(),
+            "build stackpad-testhelper before this test"
+        );
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let cwd = std::env::temp_dir().join(format!(
+            "stackpad-assignment-failure-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&cwd).expect("create working directory");
+        let instance = Instance {
+            id: crate::model::InstanceId::new("assignment-failure".into()).unwrap(),
+            name: "assignment failure".into(),
+            working_dir: cwd,
+            stack: crate::model::DetectedStack::Unknown,
+            command: crate::model::Command {
+                executable: helper,
+                args: vec!["launch-check".into(), "hold".into()],
+            },
+            flags: Vec::new(),
+            environment: BTreeMap::new(),
+            manual_url: None,
+        };
+
+        let mut retained_process = ptr::null_mut();
+        let mut pid = 0;
+        let result = launch_with_assignment(&instance, |process, _job| {
+            // SAFETY: callback receives the live process handle from successful CreateProcessW.
+            pid = unsafe { GetProcessId(process) };
+            // SAFETY: duplicate the live process handle into this process with identical rights.
+            assert_ne!(
+                unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        process,
+                        GetCurrentProcess(),
+                        &mut retained_process,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                },
+                0,
+                "retain process handle for post-launch wait"
+            );
+            // SAFETY: setting the calling thread's last-error value is valid.
+            unsafe { SetLastError(1234) };
+            0
+        });
+        assert!(
+            result.is_err(),
+            "injected assignment failure must fail launch"
+        );
+        assert_ne!(pid, 0, "capture created process ID");
+
+        assert!(!retained_process.is_null(), "retain process handle");
+        // SAFETY: retained_process remains valid; finite timeout bounds termination checking.
+        let mut wait = unsafe {
+            WaitForSingleObject(retained_process, Duration::from_secs(5).as_millis() as u32)
+        };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: retained_process is the created child process, retained by this test.
+            unsafe { TerminateProcess(retained_process, 1) };
+            // SAFETY: second bounded wait ensures cleanup before closing our retained handle.
+            wait = unsafe {
+                WaitForSingleObject(retained_process, Duration::from_secs(5).as_millis() as u32)
+            };
+        }
+        // SAFETY: retained_process was duplicated by this test and is closed exactly once.
+        unsafe { CloseHandle(retained_process) };
+        assert_eq!(
+            wait, WAIT_OBJECT_0,
+            "failed assignment must terminate child"
+        );
+    }
+
+    #[test]
+    fn stop_all_attempts_every_run_outside_registry_lock_and_returns_first_error() {
+        let helper = std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("deps directory")
+            .parent()
+            .expect("profile directory")
+            .join("stackpad-testhelper.exe");
+        assert!(
+            helper.is_file(),
+            "build stackpad-testhelper before this test"
+        );
+        let backend = WindowsBackend {
+            runs: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let mut tokens = Vec::new();
+        for index in 0..2 {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let cwd = std::env::temp_dir().join(format!(
+                "stackpad-stop-all-{}-{index}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&cwd).expect("create working directory");
+            let instance = Instance {
+                id: crate::model::InstanceId::new(format!("stop-all-{index}")).unwrap(),
+                name: format!("stop all {index}"),
+                working_dir: cwd,
+                stack: crate::model::DetectedStack::Unknown,
+                command: crate::model::Command {
+                    executable: helper.clone(),
+                    args: vec!["launch-check".into(), "hold".into()],
+                },
+                flags: Vec::new(),
+                environment: BTreeMap::new(),
+                manual_url: None,
+            };
+            let (events, _received) = std::sync::mpsc::channel();
+            tokens.push(backend.start(&instance, events).expect("start held helper"));
+        }
+        let retained_runs = {
+            let registry = backend.runs.lock().expect("lock run registry");
+            tokens
+                .iter()
+                .map(|token| {
+                    let key = (&**token as *const dyn ProcessHandle as *const ()) as usize;
+                    registry
+                        .get(&key)
+                        .and_then(Weak::upgrade)
+                        .expect("retain registered run")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut calls = 0;
+        let result = backend.stop_all_with(|run| {
+            assert!(
+                backend.runs.try_lock().is_ok(),
+                "registry lock must not be held during termination or reader joins"
+            );
+            // SAFETY: run.job is a live job owned by this run; terminate it before joining readers.
+            assert_ne!(
+                unsafe { TerminateJobObject(run.job.as_raw_handle() as HANDLE, 1) },
+                0,
+                "terminate held helper"
+            );
+            calls += 1;
+            Err(ProcessError::Stop(std::io::Error::other(if calls == 1 {
+                "first injected stop error"
+            } else {
+                "second injected stop error"
+            })))
+        });
+        assert_eq!(
+            calls, 2,
+            "attempt termination and reader joins for every run"
+        );
+        for run in &retained_runs {
+            assert!(
+                run.readers.lock().expect("lock reader list").is_empty(),
+                "stop_all_with must join every run's readers"
+            );
+        }
+        match result {
+            Err(ProcessError::Stop(error)) => {
+                assert_eq!(error.to_string(), "first injected stop error")
+            }
+            _ => panic!("return the first injected stop error"),
+        }
+        drop(tokens);
+    }
+
+    #[test]
+    fn stopping_already_exited_run_preserves_unrequested_exit_cause() {
+        let helper = std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("deps directory")
+            .parent()
+            .expect("profile directory")
+            .join("stackpad-testhelper.exe");
+        assert!(
+            helper.is_file(),
+            "build stackpad-testhelper before this test"
+        );
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let cwd = std::env::temp_dir().join(format!(
+            "stackpad-already-exited-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&cwd).expect("create working directory");
+        let instance = Instance {
+            id: crate::model::InstanceId::new("already-exited".into()).unwrap(),
+            name: "already exited".into(),
+            working_dir: cwd,
+            stack: crate::model::DetectedStack::Unknown,
+            command: crate::model::Command {
+                executable: helper,
+                args: vec!["exit".into(), "23".into()],
+            },
+            flags: Vec::new(),
+            environment: BTreeMap::new(),
+            manual_url: None,
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let run = launch(&instance, events).expect("launch exit helper");
+        // SAFETY: run owns a live process handle; bounded wait observes natural process exit.
+        assert_eq!(
+            unsafe {
+                WaitForSingleObject(
+                    run._process.as_raw_handle() as HANDLE,
+                    Duration::from_secs(5).as_millis() as u32,
+                )
+            },
+            WAIT_OBJECT_0,
+            "helper must exit naturally before stop"
+        );
+
+        let mut cleanup_called = false;
+        stop_run_with(&run, false, |_run| {
+            cleanup_called = true;
+            Ok(())
+        })
+        .expect("cleanup already-exited run");
+        assert!(cleanup_called, "stop must still perform cleanup");
+        assert!(
+            !run.requested_stop.load(Ordering::Acquire),
+            "natural exit must not be reclassified as requested stop"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        match received.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(ProcessEvent::Exited { instance_id, exit }) => {
+                assert_eq!(instance_id, instance.id);
+                assert_eq!(exit.code, 23);
+                assert!(!exit.forced);
+                assert_eq!(exit.cause, crate::model::ProcessExitCause::Unrequested);
+            }
+            Ok(ProcessEvent::Line { .. }) => panic!("exit helper emitted unexpected output"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("natural exit event not received before deadline")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("event channel closed before natural exit event")
+            }
+        }
+    }
+}

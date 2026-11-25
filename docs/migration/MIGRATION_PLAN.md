@@ -10,7 +10,7 @@ Planning only. No source moves or implementation changes are authorized by this 
 - Preserve full read/write compatibility with `%APPDATA%\stackpad\projects.json` and the current encrypted vault. Rust and C++ must interoperate during coexistence.
 - Core process I/O uses `std::thread` and `std::sync::mpsc`; no async runtime in core. Tauri forwards core events to the web UI.
 - Keep one `tests/fixtures/` corpus at repo root. Do not edit existing fixtures without approval.
-- Approved dependency candidates: `windows-sys` 0.62; `serde` + `serde_json` 1.x; evaluate `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; Tauri v2 `tauri`, `tauri-build`, `tauri-plugin-dialog`, `tauri-plugin-opener`, plus their JS bindings and Vite/TypeScript. Exact versions, Windows API features, and lockfile resolution remain to be verified at the relevant phase. No separate metrics crate.
+- Approved dependencies: `windows-sys` 0.61.2 for Windows process APIs, with `Win32_Foundation`, `Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_JobObjects`, `Win32_System_Pipes`, and `Win32_System_Threading`; `serde` + `serde_json` 1.x. The planned 0.62.0 release was unavailable when checked on 2026-11-25; 0.61.2 was the latest published release. See [crates.io](https://crates.io/crates/windows-sys) and the [0.61.2 API docs](https://docs.rs/windows-sys/0.61.2/windows_sys/Win32/System/JobObjects/index.html). Evaluate `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; Tauri v2 `tauri`, `tauri-build`, `tauri-plugin-dialog`, `tauri-plugin-opener`, plus their JS bindings and Vite/TypeScript. Verify remaining exact versions, features, and lockfile resolution at the relevant phase. No separate metrics crate.
 - These approvals permit planning/evaluation, not silently adding further dependencies. Get approval for every new crate/package before implementation. Crypto adoption is blocked on cross-language vectors.
 - R-phase proposals, progress, file mapping, and review notes stay in `docs/migration/`; at cutover, promote phase notes as ordinary Rust project notes. Root `docs/adr/` remains product documentation.
 
@@ -61,7 +61,7 @@ R0 updates only relocation-sensitive legacy paths: fixture roots in the moved ro
 | Existing C++ module | Rust equivalent | Crates / implementation |
 |---|---|---|
 | `core/src/detect.cpp` | `stackpad_core::detect` | `std::fs` + `serde_json`; no detector framework crate. |
-| `core/src/process_windows.cpp`, `process_status.cpp` | `stackpad_core::process::{ProcessBackend,windows}` | `ProcessBackend` trait; Windows `CreateProcess`, pipes, Job Objects and process APIs via `windows-sys`; isolate and comment every `unsafe` block. |
+| `core/src/process_windows.cpp`, `process_status.cpp` | `stackpad_core::process::{ProcessBackend,windows}` | `ProcessBackend` trait; Windows `CreateProcess`, pipes, Job Objects and process APIs via approved `windows-sys` 0.61.2; isolate and comment every `unsafe` block. |
 | `core/src/logstore.cpp` | `stackpad_core::logstore` | `std::fs`/`std::io`; preserve per-instance naming, timestamps, tags and cap. |
 | `core/src/store.cpp` | `stackpad_core::store` | `serde`/`serde_json`; evaluate `argon2` + `chacha20poly1305` + `getrandom` + `zeroize` against the C++ vault vectors before any writes. |
 | `core/src/urlscan.cpp` | `stackpad_core::urlscan` | Standard library parsing; no new URL/regex crate unless separately approved. |
@@ -132,10 +132,20 @@ Task labels below are migration-only. Each numbered task targets 30–60 minutes
 
 ### R3 — Start and stream one process (PLAN Phase 3)
 
-- **Tasks:** R3.1 Windows start with cwd/environment and redirected pipes; R3.2 separate stdout/stderr line streaming, CRLF/LF and final partial line; R3.3 exit/force-stop result; R3.4 `.cmd` resolution and quoting with spaces; R3.5 labeled CLI run parity.
+- **Tasks:** R3.1 Windows start with cwd/environment and redirected pipes; create suspended, assign a kill-on-close Job Object, then resume; R3.2 separate stdout/stderr line streaming, CRLF/LF and final partial line, plus R6.5 stop-all/destruction handling; R3.3 natural exit and tree-safe force-stop result, plus R6.6 already-exited cause preservation; R3.4 `.cmd` resolution and quoting with spaces; R3.5 labeled CLI `run` parity.
 - **Legacy inputs:** `core/src/{process_windows,process_status}.cpp`, `core/include/stackpad/process.hpp`, `core/tests/process_test.cpp`, `core/tests/cli_run_test.cmake`, helper source.
 - **Rust outputs:** `crates/stackpad-core/src/process/{mod,windows}.rs`, process tests, helper updates, CLI tests.
-- **Gate:** none. **Accept:** cwd/env/argv and stream behavior match; no line mixing or quoting regressions.
+- **Gate:** none. **Accept:** cwd/env/argv and stream behavior match; separate streams, line endings and final partial lines match; token drop and stop-all terminate owned trees and drain readers; stop-all attempts every run and returns the first error; forced stop terminates the owned Job Object tree and reports `forced`; stopping an already-exited process does not relabel its natural exit; no line mixing or quoting regressions.
+
+#### R3/R6 sequencing adjustment (maintainer-approved)
+
+R1 froze `ProcessBackend` ownership around the complete process tree, while the original schedule delayed Job Object setup until R6.1. Implementing launcher-only force-stop in R3 could leave `.cmd` descendants alive. Move R6.1's suspended creation, kill-on-close Job Object assignment, and resume sequence into R3.1 so R3.3 can force-stop the owned tree safely.
+
+Move R6.5 stop-all/destruction handling into R3.2 because output readers are introduced there and must be drained without holding the run registry lock. Stop-all snapshots runs under the lock, then terminates and joins outside it; it attempts all runs and returns the first error. R6 verifies this behavior.
+
+Move R6.6's already-exited cause-preservation check into R3.3: stop must not mark a naturally exited launcher as requested/forced. R6.6 retains double-stop safety. R3 tests this race through a private test seam; no public API changes.
+
+R3 initially force-stops the Job Object and reports `forced = true`; it does not yet attempt graceful termination. R6.2–R6.4, remaining R6.6 work, and R6.7 remain responsible for graceful-stop selection/sequence and adversarial stop coverage. This is an intermediate migration state, not final contract parity: finish R6 before claiming the frozen graceful-stop contract or cutting over.
 
 ### R4 — Concurrent instances and state (PLAN Phase 4)
 
@@ -153,7 +163,7 @@ Task labels below are migration-only. Each numbered task targets 30–60 minutes
 
 ### R6 — Stop the full Windows process tree (PLAN Phase 6)
 
-- **Tasks:** R6.1 per-instance Job Object, suspended start/assignment/resume and kill-on-close; R6.2 Rust graceful-stop spike from a console-less GUI host; R6.3 graceful stop, bounded wait, job termination fallback; R6.4 stubborn child; R6.5 stop-all/destruction; R6.6 already-exited/double-stop safety; R6.7 maintainer manual real-project port-free check.
+- **Tasks:** R6.1 foundation moved to R3.1 (verify it during R6); R6.2 Rust graceful-stop spike from a console-less GUI host; R6.3 graceful stop, bounded wait, job termination fallback; R6.4 stubborn child; R6.5 stop-all/destruction moved to R3.2 (verify it during R6); R6.6 already-exited cause preservation moved to R3.3, double-stop safety remains; R6.7 maintainer manual real-project port-free check.
 - **Legacy inputs:** `core/src/process_windows.cpp`, `core/tests/{process_test,testhelper_test}.cpp`, `tests/helpers/{testhelper,ctrlc_probe}/`, `docs/adr/011-windows-graceful-stop.md`.
 - **Rust outputs:** `crates/stackpad-core/src/process/windows.rs`, process tests and helper subcommands; spike evidence in the R6 note.
 - **Gate:** no interface gate; stop for maintainer ADR decision if Rust spike changes the mechanism. **Accept:** no orphan remains after stop/close; sibling jobs stay unaffected; R6 note records limits of evidence. ADR-011 remains draft until maintainer acceptance.
@@ -240,7 +250,7 @@ After R-final, continue with Phase 13 and later tasks as normal Rust work from `
 
 ## Open questions to resolve at the named gates
 
-- R7: exact compatible releases/features for `windows-sys`, `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; crypto vector parity is a hard stop, not a format-change invitation.
+- R7: exact compatible releases/features for `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; crypto vector parity is a hard stop, not a format-change invitation.
 - R10: whether to approve a TypeScript/browser UI test dependency (for example Vitest or Playwright); until then use Rust app-state tests and a manual visual checklist.
 - R6/R-final: maintainer accepts ADR-011 only if Rust spike evidence supports the same safe behavior.
 - Phase 13 onward: resolve feature-specific dependencies and packaging choices in the normal phase grilling/approval gates; they are not migration blockers.

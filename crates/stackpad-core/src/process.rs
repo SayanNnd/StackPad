@@ -43,3 +43,9 @@ basic_display!(
     Self::MetricsUnavailable => "process metrics unavailable"
 );
 io_source!(ProcessError, Self::Launch(source) | Self::Stop(source) => source);
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::make_windows_backend;

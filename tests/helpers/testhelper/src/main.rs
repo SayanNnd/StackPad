@@ -78,7 +78,7 @@ fn package_command(args: &[String]) -> i32 {
     }
 }
 
-fn launch_check() -> std::io::Result<()> {
+fn launch_check(expected_value: &str) -> std::io::Result<()> {
     use std::io::IsTerminal;
     #[cfg(windows)]
     use std::os::windows::ffi::OsStrExt;
@@ -127,7 +127,7 @@ fn launch_check() -> std::io::Result<()> {
         (!std::io::stderr().is_terminal()) as u32,
         distinct_handles,
         (std::env::var_os("STACKPAD_PROCESS_TEST_VALUE").as_deref()
-            == Some(std::ffi::OsStr::new("override-value"))
+            == Some(std::ffi::OsStr::new(expected_value))
             && std::env::var_os("STACKPAD_PRESERVE_TEST_VALUE").as_deref()
                 == Some(std::ffi::OsStr::new("preserved-value"))) as u32,
     ];
@@ -462,12 +462,34 @@ fn main() {
         }
         [_, command, text] if command == "emit" => println!("{text}"),
         [_, command] if command == "launch-check" => {
-            if launch_check().is_err() {
+            if launch_check("override-value").is_err() {
                 process::exit(1);
             }
         }
+        [_, command] if command == "stream-lines" => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(b"out-crlf\r\nout-lf\nout-final").unwrap();
+            stdout.flush().unwrap();
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(b"err-crlf\r\nerr-lf\nerr-final").unwrap();
+            stderr.flush().unwrap();
+        }
         [_, command, value] if command == "launch-check" => {
-            if launch_check().is_err() {
+            if launch_check("override-value").is_err() {
+                process::exit(1);
+            }
+            if value == "hold" {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        }
+        [_, command] if command == "launch-check-unicode" => {
+            if launch_check("override-π").is_err() {
+                process::exit(1);
+            }
+        }
+        [_, command, value] if command == "launch-check-unicode" => {
+            if launch_check("override-π").is_err() {
                 process::exit(1);
             }
             if value == "hold" {
