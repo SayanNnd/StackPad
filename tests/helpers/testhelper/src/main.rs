@@ -435,6 +435,19 @@ unsafe extern "system" fn on_console_event(event: u32) -> i32 {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    let is_npm_alias = args
+        .first()
+        .and_then(|arg| std::path::Path::new(arg).file_stem())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("npm"));
+    if is_npm_alias {
+        let mut command_args = vec![args[0].clone(), "package-command".into()];
+        command_args.extend(args.iter().skip(1).cloned());
+        let code = package_command(&command_args);
+        if std::fs::write("exited", code.to_string()).is_err() {
+            process::exit(2);
+        }
+        process::exit(code);
+    }
     match args.as_slice() {
         [_, command, ..] if command == "package-command" => {
             process::exit(package_command(&args));

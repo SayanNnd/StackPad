@@ -555,6 +555,42 @@ fn package_command_helpers_wait_for_peer_and_preserve_outputs() {
 
 #[cfg(windows)]
 #[test]
+fn package_command_runs_when_helper_is_invoked_as_npm_exe() {
+    let temp_dir = TempDir::new();
+    let frontend = temp_dir.0.join("frontend");
+    let backend = temp_dir.0.join("backend");
+    let bin = temp_dir.0.join("bin");
+    std::fs::create_dir(&frontend).expect("create frontend directory");
+    std::fs::create_dir(&backend).expect("create backend directory");
+    std::fs::create_dir(&bin).expect("create fake package-manager directory");
+    std::fs::write(frontend.join("skip-peer-wait"), b"").expect("skip peer wait");
+    std::fs::write(frontend.join("exit-code"), b"0").expect("write exit code");
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_stackpad-testhelper"),
+        bin.join("npm.exe"),
+    )
+    .expect("copy helper as npm.exe");
+
+    let output = Command::new(bin.join("npm.exe"))
+        .args(["run", "dev"])
+        .current_dir(&frontend)
+        .output()
+        .expect("invoke npm.exe alias");
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        output.stdout,
+        b"draft=frontend cwd=frontend\nfrontend package stdout\n"
+    );
+    assert_eq!(output.stderr, b"frontend package stderr\n");
+    assert_eq!(
+        std::fs::read_to_string(frontend.join("exited")).expect("read exit marker"),
+        "0"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn package_command_hold_reports_pid_and_waits_for_marker_removal() {
     let temp_dir = TempDir::new();
     let frontend = temp_dir.0.join("frontend");

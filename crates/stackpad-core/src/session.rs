@@ -1,11 +1,20 @@
 use crate::{
+    classify,
     logstore::{LogStore, LogStoreError},
-    model::{Instance, InstanceId, InstanceStatus, LogLine, ProcessMetrics, Project},
-    process::ProcessBackend,
+    model::{
+        Instance, InstanceId, InstanceState, InstanceStatus, LogLine, ProcessMetrics, Project,
+    },
+    process::{ProcessBackend, ProcessEvent, ProcessHandle},
     store::ProjectStore,
     urlscan::InstanceUrls,
 };
-use std::{path::Path, sync::mpsc::Sender};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
+};
+
 pub struct SessionLogLine {
     pub line: LogLine,
     pub error_looking: bool,
@@ -29,18 +38,21 @@ pub enum SessionError {
     Unsupported,
 }
 basic_error!(SessionError, "session operation unavailable");
-macro_rules! unsupported_method {
-    ($name:ident($($arg:ident: $type:ty),*)) => {
-        pub fn $name(&mut self, $($arg: $type),*) -> Result<(), SessionError> {
-            Err(SessionError::Unsupported)
-        }
-    };
+
+struct Run {
+    handle: Box<dyn ProcessHandle>,
+    drain: JoinHandle<()>,
 }
+
 pub struct Session<'a> {
-    _services: (&'a dyn ProcessBackend, &'a LogStore, &'a mut ProjectStore),
-    _project: Project,
-    _events: Sender<SessionEvent>,
+    backend: &'a dyn ProcessBackend,
+    _services: (&'a LogStore, &'a mut ProjectStore),
+    project: Project,
+    events: Sender<SessionEvent>,
+    statuses: BTreeMap<InstanceId, InstanceStatus>,
+    runs: BTreeMap<InstanceId, Run>,
 }
+
 impl<'a> Session<'a> {
     pub fn new(
         project: Project,
@@ -49,26 +61,238 @@ impl<'a> Session<'a> {
         store: &'a mut ProjectStore,
         events: Sender<SessionEvent>,
     ) -> Self {
+        let statuses = project
+            .instances
+            .iter()
+            .map(|instance| {
+                (
+                    instance.id.clone(),
+                    InstanceStatus::new(InstanceState::Idle),
+                )
+            })
+            .collect();
         Self {
-            _services: (backend, logs, store),
-            _project: project,
-            _events: events,
+            backend,
+            _services: (logs, store),
+            project,
+            events,
+            statuses,
+            runs: BTreeMap::new(),
         }
     }
-    unsupported_method!(run_all());
-    unsupported_method!(stop_all());
-    unsupported_method!(start(_id: &InstanceId));
-    unsupported_method!(stop(_id: &InstanceId));
-    unsupported_method!(restart(_id: &InstanceId));
-    unsupported_method!(add_instance(_instance: Instance));
-    unsupported_method!(update_instance(_instance: Instance));
-    pub fn status(&self, _: &InstanceId) -> Option<&InstanceStatus> {
-        None
+
+    fn emit_status(&self, id: &InstanceId) {
+        if let Some(status) = self.statuses.get(id) {
+            let _ = self.events.send(SessionEvent {
+                instance_id: id.clone(),
+                data: SessionEventData::Status(status.snapshot()),
+            });
+        }
+    }
+
+    pub fn start(&mut self, id: &InstanceId) -> Result<(), SessionError> {
+        let instance = self
+            .project
+            .instances
+            .iter()
+            .find(|instance| &instance.id == id)
+            .ok_or(SessionError::Unsupported)?;
+        let Some(status) = self.statuses.get(id) else {
+            return Err(SessionError::Unsupported);
+        };
+        if matches!(
+            status.state(),
+            InstanceState::Exited | InstanceState::Failed | InstanceState::Stopped
+        ) && let Some(run) = self.runs.remove(id)
+        {
+            drop(run.handle);
+            let _ = run.drain.join();
+        }
+        let Some(status) = self.statuses.get(id) else {
+            return Err(SessionError::Unsupported);
+        };
+        if self.runs.contains_key(id)
+            || !matches!(
+                status.state(),
+                InstanceState::Idle
+                    | InstanceState::Exited
+                    | InstanceState::Failed
+                    | InstanceState::Stopped
+            )
+        {
+            return Err(SessionError::Unsupported);
+        }
+        let starting = InstanceStatus::new(status.state());
+        if !starting.transition(InstanceState::Starting, None) {
+            return Err(SessionError::Unsupported);
+        }
+        self.statuses.insert(id.clone(), starting);
+        self.emit_status(id);
+        let (sender, receiver) = mpsc::channel();
+        let handle = match self.backend.start(instance, sender) {
+            Ok(handle) => handle,
+            Err(_) => {
+                if let Some(status) = self.statuses.get(id) {
+                    let _ = status.transition(InstanceState::Failed, None);
+                }
+                self.emit_status(id);
+                return Err(SessionError::Unsupported);
+            }
+        };
+        let Some(status) = self.statuses.get(id) else {
+            drop(handle);
+            return Err(SessionError::Unsupported);
+        };
+        if !status.transition(InstanceState::Running, None) {
+            drop(handle);
+            return Err(SessionError::Unsupported);
+        }
+        self.emit_status(id);
+
+        let events = self.events.clone();
+        let instance_id = id.clone();
+        let status = self.statuses.get(id).map(InstanceStatus::share);
+        let drain = thread::spawn(move || {
+            while let Ok(event) = receiver.recv() {
+                match event {
+                    ProcessEvent::Line { line, .. } => {
+                        let _ = events.send(SessionEvent {
+                            instance_id: instance_id.clone(),
+                            data: SessionEventData::Log(SessionLogLine {
+                                error_looking: classify::is_error_looking(&line.text),
+                                line,
+                                save_error: None,
+                            }),
+                        });
+                    }
+                    ProcessEvent::Exited { exit, .. } => {
+                        let state = if exit.cause == crate::model::ProcessExitCause::RequestedStop {
+                            InstanceState::Stopped
+                        } else if exit.code == 0 {
+                            InstanceState::Exited
+                        } else {
+                            InstanceState::Failed
+                        };
+                        if let Some(status) = &status {
+                            let _ = status.transition(state, Some(exit.clone()));
+                        }
+                        let _ = events.send(SessionEvent {
+                            instance_id: instance_id.clone(),
+                            data: SessionEventData::Status(InstanceStatus::with_exit(state, exit)),
+                        });
+                    }
+                }
+            }
+        });
+        self.runs.insert(id.clone(), Run { handle, drain });
+        Ok(())
+    }
+
+    pub fn stop(&mut self, id: &InstanceId) -> Result<(), SessionError> {
+        let Some(status) = self.statuses.get(id) else {
+            return Err(SessionError::Unsupported);
+        };
+        if !self
+            .project
+            .instances
+            .iter()
+            .any(|instance| &instance.id == id)
+        {
+            return Err(SessionError::Unsupported);
+        }
+        if matches!(
+            status.state(),
+            InstanceState::Exited | InstanceState::Failed | InstanceState::Stopped
+        ) {
+            return Ok(());
+        }
+        let Some(run) = self.runs.get(id) else {
+            return Ok(());
+        };
+        self.backend
+            .stop(run.handle.as_ref())
+            .map_err(|_| SessionError::Unsupported)?;
+        let run = self.runs.remove(id);
+        if let Some(run) = run {
+            drop(run.handle);
+            let _ = run.drain.join();
+        }
+        Ok(())
+    }
+
+    pub fn run_all(&mut self) -> Result<(), SessionError> {
+        let ids: Vec<_> = self
+            .project
+            .instances
+            .iter()
+            .filter_map(|instance| {
+                self.statuses
+                    .get(&instance.id)
+                    .filter(|status| {
+                        !matches!(
+                            status.state(),
+                            InstanceState::Starting | InstanceState::Running
+                        )
+                    })
+                    .map(|_| instance.id.clone())
+            })
+            .collect();
+        let mut first_error = None;
+        for id in ids {
+            if let Err(error) = self.start(&id)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub fn stop_all(&mut self) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported)
+    }
+
+    fn stop_runs(&mut self) -> Result<(), SessionError> {
+        let runs = std::mem::take(&mut self.runs);
+        let mut failed = false;
+        for (_, run) in runs {
+            if self.backend.stop(run.handle.as_ref()).is_err() {
+                failed = true;
+            }
+            drop(run.handle);
+            let _ = run.drain.join();
+        }
+        if failed {
+            Err(SessionError::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn restart(&mut self, id: &InstanceId) -> Result<(), SessionError> {
+        let _ = id;
+        Err(SessionError::Unsupported)
+    }
+    pub fn add_instance(&mut self, _: Instance) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported)
+    }
+    pub fn update_instance(&mut self, _: Instance) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported)
+    }
+    pub fn status(&self, id: &InstanceId) -> Option<&InstanceStatus> {
+        self.statuses.get(id)
     }
     pub fn log_path(&self, _: &InstanceId) -> Option<&Path> {
         None
     }
-    pub fn metrics(&self, _: &InstanceId) -> Option<ProcessMetrics> {
+    pub fn metrics(&self, id: &InstanceId) -> Option<ProcessMetrics> {
+        let _ = id;
         None
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        let _ = self.stop_runs();
     }
 }
