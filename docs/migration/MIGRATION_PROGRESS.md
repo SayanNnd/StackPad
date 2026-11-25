@@ -15,3 +15,23 @@
 - CMake baseline did not reach build or tests; no pre-move test result is claimed.
 - Post-move Qt verification used Release configuration. Debug QML failures were a runner/plugin configuration mismatch, not a passing test result.
 - Rust scaffold checks are not evidence of later migration phases or behavioral parity.
+
+## R1 progress: Rust foundation and core contracts
+
+| Task | Red evidence | Green evidence / result |
+|---|---|---|
+| R1.1 | No distinct R1.1 Red failure recorded; the missing-workspace failure is documented under R0.4. | Workspace test, formatting, and strict Clippy checks passed; review approved. |
+| R1.2 | The three `package-command` tests failed against the unported mode: peer `ready` markers were missing, Windows `worker.pid` was not created, and invalid arguments returned generic rather than legacy-specific stderr. | Ported every testhelper mode referenced by legacy core tests. The three focused tests passed; full workspace suite passed (22 tests), `cargo fmt --all -- --check` and strict Clippy passed. Quick-stop and package-command reviews approved, followed by whole-task R1.2 review approval. |
+| R1.3 | Not applicable; this task proposes interfaces rather than behavior. | Architect drafted [R1 core contracts](proposals/R1-core-contracts.md), covering public model types, module interfaces, invariants, ownership, errors, threading, and R1.5 interface-test coverage. |
+| R1.4 | Maintainer approval required. | Maintainer approved the proposal and resolved its alternatives; module-qualified API, `SystemTime`, validated IDs, typed unreadable-path errors, full store signatures, read-only `model::InstanceStatus`, borrowed session services, terminal event disconnection, and safe path/source diagnostics are frozen. |
+| R1.5 | Initial focused Red: `error[E0432]: unresolved imports stackpad_core::{classify, detect, logstore, model, process, session, store, urlscan}`; eight public modules absent. Reviewer-driven Red: five `error[E0599]` missing-variant failures for `ProcessError::{Launch, Stop, InvalidRunToken, RunEnded, MetricsUnavailable}`. | Added approved `ProcessError` variants with I/O sources and compile-only coverage. Final fresh review approved with no findings. Orchestrator checks pass: focused test 1/1, workspace 24 tests, formatting, strict Clippy, and `git diff --check`. |
+
+R1.4 approval freezes the public contracts; it does not imply implementation.
+
+### Re-verification (2026-11-25)
+
+- `cargo test --workspace`: passed; 24 tests passed, 0 failed, 0 ignored (1 public-contract test, 1 workspace smoke test, 22 testhelper integration tests).
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
+- `git diff --check`: passed; Git reported existing LF-to-CRLF working-copy warnings.
+- R1.1/R1.2 still verify on the current branch. R1.4 is approved and frozen. R1.5 review approved; compile/use coverage only, behavior tests remain in R2–R9.
