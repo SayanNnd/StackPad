@@ -1,10 +1,11 @@
 # StackPad Rust migration plan
 
-Planning only. No source moves or implementation changes are authorized by this file. Each R phase still needs its own approved request, grilling round, Red/Green/Refactor cycle, review, and phase-end note.
+Planning only. No source moves or implementation changes are authorized by this file. Migration scope ends at R12A, matching the current completed `PLAN.md`; R-final cuts over there. Phase 13 and later remain ordinary, unimplemented Rust work in `PLAN.md` after cutover. Each R phase still needs its own approved request, grilling round, Red/Green/Refactor cycle, review, and phase-end note.
 
 ## Settled decisions
 
 - Rebuild in Rust, Windows x64 first. Rust 2024, stable, MSRV 1.90. Core is a UI-free library; Linux remains later work behind the process trait.
+- Replay only current completed work: PLAN Phases 1–12A. Do not implement or replay Phases 13 onward as migration phases.
 - GUI: Tauri v2 with plain TypeScript/HTML/CSS and Vite; no React. The app depends on core, never the reverse.
 - Preserve full read/write compatibility with `%APPDATA%\stackpad\projects.json` and the current encrypted vault. Rust and C++ must interoperate during coexistence.
 - Core process I/O uses `std::thread` and `std::sync::mpsc`; no async runtime in core. Tauri forwards core events to the web UI.
@@ -76,7 +77,7 @@ The current vault contract is `schemaVersion: 1`: readable project metadata; per
 ## Rust workflow translation
 
 - Keep the existing phase/task order, one approved phase at a time, grilling first, and the Architect → Test Author (Red) → Implementer (Green/Refactor) → Reviewer → Explainer sequence. Maintainer stages/commits only.
-- Public Rust module contracts use `pub` types/traits. Architect proposes them in `docs/migration/proposals/`; stop at the same gates as the C++ plan: R1 core contracts, R7 store/vault contract and crypto choice, R10 app/view contracts for R10–R13. Maintainer approval freezes each contract; later changes require an approved proposal.
+- Public Rust module contracts use `pub` types/traits. Architect proposes them in `docs/migration/proposals/`; stop at the same gates as the current plan: R1 core contracts, R7 store/vault contract and crypto choice, R10 app/view contracts. The R10 gate may define the future Phase 13 interface, but migration implementation ends at R12A; Phase 13 code starts after cutover. Maintainer approval freezes each contract; later changes require an approved proposal.
 - `ProcessBackend` becomes a Rust trait. Core emits owned events through `mpsc` channels (callback closures only where a synchronous callback is the simpler contract); Tauri adapts events to the UI thread.
 - No `unwrap()` or `expect()` in production code. Return typed `Result`s and propagate/handle errors. No `unsafe` without a local safety comment and reviewer approval; keep Win32 unsafe code in the Windows backend.
 - Core never imports Tauri, prints, or makes network calls. CLI owns terminal output. Use `Path`/`PathBuf`/`OsStr`; test Windows paths with spaces, `.cmd` launchers, UTF-8 paths, CRLF and ANSI output.
@@ -110,10 +111,10 @@ Task labels below are migration-only. Each numbered task targets 30–60 minutes
 
 ### R0 — Isolate legacy project and scaffold Cargo
 
-- **Tasks:** R0.1 capture baseline and add a relocation acceptance check (Red); R0.2 move the exact paths above and fix only moved fixture/scaffold paths; R0.3 configure/build/test in fresh `legacy-cpp/build/`; R0.4 add root workspace and core crate with a failing-then-passing trivial test; R0.5 add CLI, app and testhelper workspace members; R0.6 add the marked AGENTS migration instructions and build-output ignore rule.
+- **Tasks:** R0.1 capture baseline and add a relocation acceptance check (Red); R0.2 move the exact paths above and fix only moved fixture/scaffold paths; R0.3 configure/build/test in fresh `legacy-cpp/build/`; R0.4 add root workspace and core crate with a failing-then-passing trivial test; R0.5 add CLI, app and testhelper workspace members; R0.6 add the marked AGENTS migration instructions and build-output ignore rule; R0.7 create `MIGRATION_PROGRESS.md` and `MAPPING.md`.
 - **Legacy inputs:** root `CMakeLists.txt`, `core/tests/CMakeLists.txt`, `tests/helpers/check-scaffold.ps1`, root `AGENTS.md`/`PLAN.md`, existing directory inventory.
-- **Rust outputs:** root `Cargo.toml`, `Cargo.lock`, `crates/stackpad-core/`, `crates/stackpad-cli/`, `app/`, `tests/helpers/testhelper/`, `docs/migration/` structure.
-- **Gate:** none. **Accept:** fresh legacy CMake/CTest green using shared root fixtures; Cargo workspace tests/lints; marker delimiters exact; no old build directory reused.
+- **Rust outputs:** root `Cargo.toml`, `Cargo.lock`, `crates/stackpad-core/`, `crates/stackpad-cli/`, `app/`, `tests/helpers/testhelper/`, `docs/migration/MIGRATION_PROGRESS.md`, and `docs/migration/MAPPING.md`.
+- **Gate:** none. **Accept:** fresh legacy CMake/CTest green using shared root fixtures; Cargo workspace tests/lints; marker delimiters exact; mapping matches the moves; progress records Red/Green/build evidence; no old build directory reused.
 
 ### R1 — Rust foundation and core contracts (PLAN Phase 1)
 
@@ -183,7 +184,7 @@ Task labels below are migration-only. Each numbered task targets 30–60 minutes
 - **Tasks:** R10.1 Architect proposes app command/event/view contracts; R10.2 maintainer approves; R10.3 Tauri window/core integration; R10.4 theme/shared controls; R10.5 shell/search/status bar; R10.6 Projects model and empty/populated screen; R10.7 visual check.
 - **Legacy inputs:** `app/main.cpp`, `app/viewmodels/project_list_view_model.{hpp,cpp}`, `app/qml/{Main,Projects,Theme}.qml`, `app/qml/components/`, matching app tests, `docs/migration` design references.
 - **Rust outputs:** `app/{Cargo.toml,build.rs,src/main.rs,tauri.conf.json,ui/index.html,ui/src/main.ts,ui/src/theme.css}`, app Rust tests and UI assets.
-- **Gate:** interface gate covers Phases 10–13. Resolve a browser UI test runner at the gate; no new test dependency before approval. **Accept:** core builds without Tauri; Tauri UI opens; screen facts/search/actions match current app; manual visual evidence recorded.
+- **Gate:** original Phase 10 interface gate. It may define later app/view contracts, but no Phase 13 implementation occurs in the migration. Resolve a browser UI test runner at the gate; no new test dependency before approval. **Accept:** core builds without Tauri; Tauri UI opens; screen facts/search/actions match current app; manual visual evidence recorded.
 
 ### R11 — Add project flow (PLAN Phase 11)
 
@@ -206,57 +207,22 @@ Task labels below are migration-only. Each numbered task targets 30–60 minutes
 - **Rust outputs:** `app/ui/src/{theme.css,main.ts}` and screen components; UI tests only if approved, otherwise manual captures/checklist.
 - **Gate:** none. **Accept:** Rust UI matches the current C++ 12A behavior and visual rules; this is the parity checkpoint before new Phase 13 work.
 
-### R13 — Settings, environment, browser and Expo (PLAN Phase 13)
-
-- **Tasks:** R13.1 instance settings/edit/save/discard; R13.2a vault unlock/masking/lock; R13.2b environment edit/remove and launch gating; R13.3 browser opener; R13.4 QR display after a separate dependency approval; R13.5 add a custom/duplicate-folder instance; R13.6 quit confirmation and stop-all.
-- **Legacy inputs:** `PLAN.md` Phase 13, core store/session/process contracts, `docs/proposals/004-qt-view-model-contracts.md` after R0 relocation.
-- **Rust outputs:** app commands/state tests and `app/ui/src/` settings/environment/Expo/dialog views.
-- **Gate:** R10 app contract gate; QR dependency approval at R13.4. **Accept:** settings persist, secrets stay masked/locked, browser/Expo actions are correct, quitting leaves no process tree.
-
-### R13A — Pre-MVP cleanup (PLAN Phase 13A)
-
-- **Tasks:** R13A.1 folder drop plus browse fallback; R13A.2 accessible custom window controls; R13A.3 saved browse folder/log-folder action; R13A.4 responsive sizing at three window sizes; R13A.5 maintainer MVP dogfood check.
-- **Legacy inputs:** `PLAN.md` Phase 13A, `PROJECT_BRIEF.md`, existing app shell/theme/screen behavior.
-- **Rust outputs:** Tauri config and app UI assets/tests; `docs/migration/review-notes/` manual evidence.
-- **Gate:** none. **Accept:** all MVP screens remain readable and usable at minimum, normal and maximized sizes; dogfood issues recorded.
-
-### R14 — Packaging and polish (PLAN Phase 14)
-
-- **Tasks:** R14.1 Tauri Windows bundle configuration; R14.2 portable package and installer choice/verification; R14.3 crash/close Job Object test; R14.4 icon/About/version; R14.5 README quick start and screenshots.
-- **Legacy inputs:** `PLAN.md` Phase 14, moved CMake packaging/runtime assumptions for comparison, R6 process tests.
-- **Rust outputs:** app Tauri bundle/config/assets, packaging scripts/config, root `README.md`.
-- **Gate:** maintainer approves installer technology and any new dependency/tool before R14.2. **Accept:** install/run/uninstall on clean Windows without developer tools; no orphan after crash/close.
-
-### R15 — Named environment profiles (PLAN Phase 15)
-
-- **Tasks:** R15.1 encrypted named profiles/default; R15.2 per-instance profile selection and next-launch/restart behavior.
-- **Legacy inputs:** `PLAN.md` Phase 15, store/session contracts, R7 vault vectors/tests.
-- **Rust outputs:** store/session profile types/tests and app profile UI/state.
-- **Gate:** store contract proposal/approval if schema or public contract changes. **Accept:** different same-folder instances launch with isolated profiles; plaintext never reaches disk/logs.
-
-### R16 — `.env` onboarding (PLAN Phase 16)
-
-- **Tasks:** R16.1 discover `.env.example` as data/placeholders only; R16.2 consent-based import from existing `.env` and Git-tracking warning; R16.3 explicit create-only-if-absent plaintext `.env` warning.
-- **Legacy inputs:** `PLAN.md` Phase 16, `PROJECT_BRIEF.md` secrets section, store/vault tests.
-- **Rust outputs:** core template/import validation and tests; app onboarding UI/state tests.
-- **Gate:** store contract approval if persistence semantics change. **Accept:** existing `.env` is never changed/overwritten; examples never auto-apply; import/create require explicit action.
-
 ### R-final — Cutover
 
-- **Tasks:** R-final.1 verify R1–R16 acceptance/review notes and promote notes to ordinary Rust phase names; R-final.2 rewrite `AGENTS.md`, `PLAN.md`, `PROJECT_BRIEF.md`, and `README.md` for the Rust workspace and remove all migration markers/task labels; R-final.3 rewrite ADR-008’s dependency wording and ADR-009 for Rust/MSVC/Tauri, retain ADR-010, and retain ADR-011 only if R6 evidence supports it and maintainer accepts it; R-final.4 remove `legacy-cpp/` and `docs/migration/`; R-final.5 remove temporary ignore rules and references; R-final.6 run clean Cargo tests/build/lints and the repository-wide text/path scan.
+- **Tasks:** R-final.1 verify R1–R12A parity/review notes and promote notes to ordinary Rust phase names; R-final.2 rewrite `AGENTS.md`, `PLAN.md`, `PROJECT_BRIEF.md`, and `README.md` for the Rust workspace, remove migration markers/task labels, and leave Phase 13 as the next uncompleted Rust phase; R-final.3 rewrite ADR-008’s dependency wording and ADR-009 for Rust/MSVC/Tauri, retain ADR-010, and retain ADR-011 only if R6 evidence supports it and maintainer accepts it; R-final.4 remove `legacy-cpp/` and `docs/migration/`; R-final.5 remove temporary ignore rules and references; R-final.6 run clean Cargo tests/build/lints and the repository-wide text/path scan.
 - **Legacy inputs:** all of `legacy-cpp/`, root docs, `docs/adr/{008-mit-license,009-windows-toolchain,010-log-file-cap,011-windows-graceful-stop}.md`, migration review notes.
 - **Rust outputs:** final Rust-only root documentation and `docs/review-notes/` phase history; no migration-only outputs remain.
-- **Gate:** cutover is a separately approved phase; do not delete either tree before its approved R-final task. **Accept:** Rust workspace builds/tests cleanly; legacy source and migration directory are gone; maintainer workflow and future post-MVP roadmap remain intact.
+- **Gate:** cutover is a separately approved phase; do not delete either tree before its approved R-final task. **Accept:** Rust matches the current app through Phase 12A; Rust workspace builds/tests cleanly; legacy source and migration directory are gone; Phase 13 is the next normal Rust phase; maintainer workflow and later roadmap remain intact.
 
-After R-final, retain the remaining Post-MVP roadmap as Rust work for later approved phases; Linux backend, additional stacks, public sharing, theme, keyboard and tray work are not prerequisites for cutover.
+After R-final, continue with Phase 13 and later tasks as normal Rust work from `PLAN.md`, each under its own approved phase request and existing workflow. Do not treat those tasks as migration or delay cutover until they are implemented. Post-MVP work remains later Rust work.
 
 ## R-final cleanup checklist
 
-- [ ] R1–R16 complete, reviewed and green; promote migration review notes to ordinary Rust phase notes without references to the move.
+- [ ] R1–R12A complete, reviewed and green; promote migration review notes to ordinary Rust phase notes without references to the move.
 - [ ] Delete `legacy-cpp/` and `docs/migration/`, including temporary proposals/progress/map/build notes.
 - [ ] Remove the exact `<!-- MIGRATION:START -->` … `<!-- MIGRATION:END -->` block from `AGENTS.md`.
 - [ ] Rewrite `AGENTS.md` stack/layout/commands/idioms for Cargo, Rust, Tauri and the approved crates; retain the existing workflow, TDD, roles, gates and maintainer-only staging/commits.
-- [ ] Rewrite `PLAN.md` stack, workspace, commands and completed Phases 1–12A as Rust history; retain Phase 13 onward and Post-MVP as Rust tasks. Remove C++/Qt/migration task text.
+- [ ] Rewrite `PLAN.md` stack, workspace, commands and completed Phases 1–12A as Rust history. Keep Phase 13 as the next uncompleted phase and rewrite Phase 13 onward/Post-MVP technical details for Rust/Tauri without implementing those tasks. Remove C++/Qt/migration task text.
 - [ ] Rewrite `PROJECT_BRIEF.md` technical direction and `README.md` setup/build instructions for Rust/Tauri.
 - [ ] Apply ADR decisions: ADR-008 no longer names Qt; ADR-009 describes Rust/MSVC/Tauri; ADR-010 remains; ADR-011 is retained only with matching Rust evidence and maintainer acceptance, otherwise replace it.
 - [ ] Check all paths/file names and source text, excluding `.git` and generated build/target directories: zero `C++`, `Qt`, `legacy`, or `migrat` matches. For `port`, reject migration-context terms (`porting`, `ported from`, `port to Rust`) but allow actual network-port terminology.
@@ -270,13 +236,12 @@ After R-final, retain the remaining Post-MVP roadmap as Rust work for later appr
 | Thread/channel shutdown, ordering, backpressure and Tauri/UI lifetime | High-rate and slow-output helper cases; assert per-instance order, bounded queues/scrollback, explicit shutdown/drain, no UI callback after owner teardown. No sleep-based guesses. |
 | Log throughput and truncation | Flood helper with stdout/stderr; assert no mid-line split or cross-instance mix, final partial flush, live delivery, 20 MB disk cap/marker and bounded UI memory. |
 | Vault compatibility and secret lifetime | Fixed synthetic C++ vectors for key derivation, verifier, AAD and ciphertext; Rust→C++ and C++→Rust round trips; wrong-pass/tamper/no-rewrite tests; assert secrets absent from logs/errors and zeroize buffers on all exits. |
-| Tauri/webview packaging and platform dependencies | Build on clean Windows with approved MSRV; exercise folder dialog, opener, quit confirmation and bundle on a machine without Rust/Node developer tools. |
+| Tauri command/webview boundary and platform dependencies | Build on clean Windows with approved MSRV; exercise the folder dialog, opener and quit flow; verify core remains independent of Tauri. |
 
 ## Open questions to resolve at the named gates
 
 - R7: exact compatible releases/features for `windows-sys`, `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; crypto vector parity is a hard stop, not a format-change invitation.
 - R10: whether to approve a TypeScript/browser UI test dependency (for example Vitest or Playwright); until then use Rust app-state tests and a manual visual checklist.
-- R13.4: QR generator crate/package and license; obtain approval before adding it.
-- R14: installer technology and any external build/signing tools; decide before packaging work.
 - R6/R-final: maintainer accepts ADR-011 only if Rust spike evidence supports the same safe behavior.
+- Phase 13 onward: resolve feature-specific dependencies and packaging choices in the normal phase grilling/approval gates; they are not migration blockers.
 - Post-MVP: Linux backend and public sharing each need their own ADR/security review as already required by the product plan.

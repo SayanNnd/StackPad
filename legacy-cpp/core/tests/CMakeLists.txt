@@ -11,7 +11,7 @@ add_executable(stackpad_core_tests foundation_test.cpp detect_test.cpp urlscan_t
 target_link_libraries(stackpad_core_tests PRIVATE
     stackpad_core Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
 target_compile_definitions(stackpad_core_tests PRIVATE
-    "STACKPAD_FIXTURE_DIR=\"${PROJECT_SOURCE_DIR}/tests/fixtures\"")
+    "STACKPAD_FIXTURE_DIR=\"${PROJECT_SOURCE_DIR}/../tests/fixtures\"")
 stackpad_target_defaults(stackpad_core_tests)
 
 add_library(stackpad_header_checks OBJECT
@@ -64,7 +64,7 @@ foreach(detect_case IN ITEMS vite monorepo unicode invalid missing)
     add_test(NAME CliDetect_${detect_case}
         COMMAND "${CMAKE_COMMAND}"
             "-DCLI=$<TARGET_FILE:stackpad-cli>"
-            "-DFIXTURES=${PROJECT_SOURCE_DIR}/tests/fixtures"
+            "-DFIXTURES=${PROJECT_SOURCE_DIR}/../tests/fixtures"
             "-DCASE=${detect_case}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cli_detect_test.cmake")
 endforeach()

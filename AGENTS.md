@@ -5,6 +5,10 @@ Read this file fully before touching anything. `PROJECT_BRIEF.md` says *what* th
 
 Load the `chisle` skill and use the Chisle plugin when available. Apply both to concise communication and minimal code without cutting tests, validation, or review evidence. If neither is available, follow the same principles manually; do not install tooling without approval.
 
+<!-- MIGRATION:START -->
+Migration scope stops at R12A. After approved cutover, Phase 13 onward remains normal Rust work, unimplemented until cutover. Direct active migration work to `docs/migration/MIGRATION_PLAN.md`. Treat `legacy-cpp/` as frozen reference, except approved build-preservation fixes; keep `tests/fixtures/` shared. Verify Rust with `cargo test --workspace`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings`. Use a fresh `legacy-cpp/build`; never reuse root build directories. Remove these migration markers only at approved R-final cutover.
+<!-- MIGRATION:END -->
+
 ## 1. How work is split
 
 **AI agents write nearly all of the code**: production code, tests, fixtures, build files, and documentation drafts. **The maintainer** sets direction, approves interfaces, and reviews. The maintainer's time is the scarce resource, so:

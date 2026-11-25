@@ -1,6 +1,8 @@
 # CMake build output and local IDE settings
 /build/
 /build-*/
+/legacy-cpp/build/
+/target/
 /cmake-build-*/
 /out/
 /Testing/

@@ -8,7 +8,7 @@ if(WIN32)
     FetchContent_Declare(
         libsodium
         URL https://download.libsodium.org/libsodium/releases/libsodium-1.0.22-stable-msvc.zip
-        URL_HASH SHA256=e5c4112f60cf993d1dab5216e5bed5e20dc1e561041be98c57a260d6e67521d1
+        URL_HASH SHA256=db8ba71746f1e68d41dc314d9a435640527ad42ac681adca18a02477c1a402f9
     )
     FetchContent_MakeAvailable(libsodium)
     set(SODIUM_DIR "${libsodium_SOURCE_DIR}")
@@ -156,7 +156,7 @@ if(STACKPAD_BUILD_APP)
         endif()
         add_executable(qt_add_project_view_model_test app/tests/tst_add_project_view_model.cpp)
         target_compile_definitions(qt_add_project_view_model_test PRIVATE
-            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+            TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/../tests/fixtures")
         target_link_libraries(qt_add_project_view_model_test PRIVATE stackpad_add_project_view_model Qt6::Test)
         stackpad_target_defaults(qt_add_project_view_model_test)
         add_test(NAME qt_add_project_view_model COMMAND qt_add_project_view_model_test)
@@ -164,7 +164,7 @@ if(STACKPAD_BUILD_APP)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:qt_add_project_view_model_test>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         add_executable(qt_add_project_edit_bridge_test app/tests/tst_add_project_edit_bridge.cpp)
         target_compile_definitions(qt_add_project_edit_bridge_test PRIVATE
-            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/../tests/fixtures"
             STACKPAD_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}"
             STACKPAD_QML_FILE="${CMAKE_CURRENT_BINARY_DIR}/StackPad/app/qml/AddProject.qml")
         target_link_libraries(qt_add_project_edit_bridge_test PRIVATE
