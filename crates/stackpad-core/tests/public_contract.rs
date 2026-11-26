@@ -195,8 +195,10 @@ fn public_error_variants() {
         store::StoreError::NotFound,
         store::StoreError::AlreadyExists,
         store::StoreError::InvalidProject,
-        store::StoreError::CorruptFile,
-        store::StoreError::UnsupportedVersion,
+        store::StoreError::CorruptFile { backup: None },
+        store::StoreError::UnsupportedVersion {
+            backup: PathBuf::new(),
+        },
         store::StoreError::VaultAuthenticationFailed,
         store::StoreError::CryptoFailure,
     );

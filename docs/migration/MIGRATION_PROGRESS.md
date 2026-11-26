@@ -94,6 +94,46 @@ R5 is complete. The 20,000,000-byte cap reserves space for one marker on each ap
 | R6.5 | Stop-all/destruction moved to R3.2; see its Red evidence above. | Re-ran the stop-all first-error and unlocked-registry checks and the token-drop termination/drain regression. All passed. |
 | R6.6 | Repeating a successful stop returned `InvalidRunToken`. A second regression observed one termination call from `stop_all` for an already-stopped run (expected zero). | Successful stops retain token identity and skip repeat termination, including through `stop_all`. Foreign-token rejection and natural-exit reporting still pass. Review approved after `stop_all` skipped completed entries. Workspace: 105 passed; formatting, strict Clippy, and diff checks passed. |
 | R6 exit-order follow-up | With no inherited pipe writers, the root-first regression failed: `terminal event must wait for the entire job`. A wrong-kind job handle also left the completion worker running past the two-second test deadline. | The completion worker now waits for the job to empty before sending `Exited`. Persistent job-query failures trigger an owned-job cleanup attempt and suppress unverified exit events; explicit stops surface the error. Re-review approved. Workspace: 106 passed, none ignored; formatting, strict Clippy, locked offline release build and diff checks passed. |
-| R6.7 | Manual check; no Red test required. | Agent smoke check: a dependency-free `npm run dev` server responded over HTTP and the same loopback port could be rebound after stop (`code=1`, `forced=true`, `RequestedStop`). Maintainer confirmation is pending. |
+| R6.7 | Manual check; no Red test required. | Agent smoke check: a dependency-free `npm run dev` server responded over HTTP and the same loopback port could be rebound after stop (`code=1`, `forced=true`, `RequestedStop`). The maintainer deferred their real-project check and authorized starting R7. |
 
-R6 automated work is complete and reviewed. Phase closure remains pending the maintainer's R6.7 check.
+R6 automated work is complete and reviewed. At R9.5, after the R9.4 CLI lifecycle is verified, notify the maintainer to run a real multi-instance project and confirm that each instance's port is free after stopping all. R6.7 remains unverified by the maintainer.
+
+## R7 progress: Project store and encrypted vault
+
+R7.1 drafted the [store/vault contract](proposals/R7-store-vault-contract.md), exact dependency pins, and the bidirectional schema-1 compatibility gate. At R7.2 the maintainer approved the existing method signatures, two backup-related error changes, and the four proposed dependency pins and features. The locked Rust 1.90 build and synthetic vectors remain implementation gates.
+
+R7.3 Red: `cargo test -p stackpad-core --test store_schema1` passed the missing-file test and failed both round-trip tests: listing returned 0 projects instead of 1, and `add_metadata` returned `VaultLocked`.
+
+R7.3 checkpoint: the maintainer approved correcting the synthetic fixtures to use project-level `lastRun` and the legacy stack mapping `Unknown=0, Node=1, Vite=2, Expo=3`. The corrected write test failed with Vite serialized as `1` instead of `2`. After the writer fix, workspace tests, formatting, strict Clippy, and diff checks passed. Review requested tighter envelope validation and rejection of out-of-range timestamps.
+
+R7.3 review follow-up: the maintainer approved correcting the ciphertext-preservation fixture to use a synthetic vault and adding a separate null-vault rejection test. Verified Red: seven focused tests passed; `null_vault_with_valid_cipher_record_is_rejected_without_rewrite` failed because `list` accepted the invalid file.
+
+R7.3 re-review follow-up Red: 10 focused tests passed and 2 failed. `ciphertext_record_with_extra_field_is_rejected_without_rewrite_or_diagnostic_leak` observed a successful metadata write on a record with an unexpected field. `fractional_timestamps_serialize_to_floor_epoch_seconds` received `InvalidProject`. The corrected synthetic size-limit fixtures pass at 32 MiB ciphertext hex and reject one decoded byte over; an oversized store read is rejected without rewriting.
+
+R7.3 Green: environment records now require exactly `nonce` and `ciphertext`. Fractional timestamps are floored to signed epoch seconds with checked conversion. All 12 schema tests and 118 workspace tests passed; formatting, strict Clippy, and `git diff --check` passed. Final fresh review approved.
+
+R7.4 Red: both `store_vault_vectors` tests failed against the unlock stub: the fixed synthetic fixture could not unlock, and a wrong passphrase did not produce `VaultAuthenticationFailed`. The fixture was generated using the legacy build's pinned libsodium DLL. A temporary reader linked to `legacy-cpp/build/stackpad_core.lib` opened that fixture and verified the locked indicator and both decrypted synthetic values (exit 0, no value output). Rust read support and reverse compatibility are pending.
+
+R7.4 read-path checkpoint: Rust passed both original vector tests, and `cargo +1.90.0 check --workspace --locked` passed with the approved crypto dependencies. Review follow-up Red: changing only the stored salt, or replacing the initialized vault with a valid null vault, did not return `VaultAuthenticationFailed` from `list_unlocked`. Review also identified plaintext cleanup gaps on partial read failures. Reverse compatibility is not yet verified.
+
+R7.4 reverse-vector checkpoint: Rust reproduced the fixed libsodium key, AAD, verifier, and ciphertext, then encrypted a second synthetic schema-1 document using distinct fixed test nonces. The temporary C++ reader opened that Rust-generated file and verified both synthetic values (exit 0). This exercises test-only encryption; production encrypted writes remain deferred until the read-path review is resolved.
+
+R7.4 review checkpoint: both stored-vault replacement regressions pass. Failed unlocks no longer commit derived key or salt. All 123 workspace tests passed, as did formatting, strict Clippy, diff checks, and the locked Rust 1.90 build. Re-review found that a partial `list_unlocked` failure could still drop previously decrypted strings without wiping them; that cleanup remains open.
+
+R7.4 Green: guards now wipe owned parsed strings and environments accumulated before an unsuccessful read. The final reviewer approved. All 123 workspace tests, formatting, strict Clippy, `git diff --check`, and the locked Rust 1.90 check passed. Both synthetic compatibility directions passed; R7.5 can implement production encrypted writes.
+
+R7.5 Red: after the maintainer approved correcting the repeat-backup assertion, all four `store_r75` tests failed. Three CRUD tests received `VaultLocked` from `add` after successful unlock; the recovery test found zero backups. The corrected recovery test requires two distinct byte-for-byte backups and unchanged source after repeated invalid loads, matching the legacy read path.
+
+R7.5 follow-up Red: three CRUD tests pass with the partial implementation, and the public-contract test compiles with the approved error shapes. Three store regressions remain red: structural corruption returned no backup path; an unlocked writer accepted a changed salt; full add accepted duplicate instance IDs.
+
+R7.5 checkpoint: the maintainer approved the order-independent assertion for two returned backup paths. After that correction, verified focused Red: six tests passed; invalid schema-1 structure returned no backup path, a negative schema version was not classified as unsupported, and the oversized backup was truncated to 67,108,865 of 67,108,896 bytes.
+
+R7.5 recovery Green: all three recovery corrections passed and the workspace reached 132 passing tests with clean formatting, strict Clippy, diff check, and locked Rust 1.90 check. Review identified missing write-side limits. Verified follow-up Red: 9 focused tests passed and 4 failed because full add and metadata add accepted an over-limit project count, and full add and update accepted ciphertext that the reader would reject.
+
+R7.5 final Green: writes now enforce the legacy 10,000-project limit and 32 MiB ciphertext-hex limit before saving. All 13 focused tests and 136 workspace tests passed; formatting, strict Clippy, diff check, and locked Rust 1.90 check passed. Reviewer approved.
+
+R7.6 Green: two instances in one folder retain independent settings and encrypted overrides after reopen. A blocked Windows replacement preserves original bytes, removes the temporary file, and succeeds on retry after restoring permissions. Both tests passed against the existing R7.5 implementation, so there is no behavioral Red or production change for this task. Review approved.
+
+R7 is complete. Final verification: 138 workspace tests passed, plus formatting, strict Clippy, `git diff --check`, and a locked Rust 1.90 check for all workspace targets. See the [R7 phase review note](review-notes/R7-project-store-vault.md). R8 requires separate approval.
+
+Rust 1.90.0 baseline: `cargo +1.90.0 check --workspace --locked` passed before adding the crypto dependencies.

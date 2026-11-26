@@ -1,11 +1,11 @@
 # StackPad Rust migration plan
 
-Planning only. No source moves or implementation changes are authorized by this file. Migration scope ends at R12A, matching the current completed `PLAN.md`; R-final cuts over there. Phase 13 and later remain ordinary, unimplemented Rust work in `PLAN.md` after cutover. Each R phase still needs its own approved request, grilling round, Red/Green/Refactor cycle, review, and phase-end note.
+Planning only. No source moves or implementation changes are authorized by this file. Migration scope ends at R12A, matching the current completed `PLAN.md`; R-final cuts over there. Phase 12B onward remains ordinary, unimplemented Rust work in `PLAN.md` after cutover. Each R phase still needs its own approved request, grilling round, Red/Green/Refactor cycle, review, and phase-end note.
 
 ## Settled decisions
 
 - Rebuild in Rust, Windows x64 first. Rust 2024, stable, MSRV 1.90. Core is a UI-free library; Linux remains later work behind the process trait.
-- Replay only current completed work: PLAN Phases 1–12A. Do not implement or replay Phases 13 onward as migration phases.
+- Replay only current completed work: PLAN Phases 1–12A. Do not implement or replay Phase 12B onward as migration phases.
 - GUI: Tauri v2 with plain TypeScript/HTML/CSS and Vite; no React. The app depends on core, never the reverse.
 - Preserve full read/write compatibility with `%APPDATA%\stackpad\projects.json` and the current encrypted vault. Rust and C++ must interoperate during coexistence.
 - Core process I/O uses `std::thread` and `std::sync::mpsc`; no async runtime in core. Tauri forwards core events to the web UI.
@@ -215,16 +215,16 @@ R3 initially force-stops the Job Object and reports `forced = true`; it does not
 - **Tasks:** R12A.1 shared fixed-size controls; R12A.2 Projects populated/empty states; R12A.3 Add Project reference alignment; R12A.4 detail/log layout and one selected-instance viewer; R12A.5 minimum/normal/reference-window verification.
 - **Legacy inputs:** current `app/qml/` screens/components, `app/tests/` QML tests, `PROJECT_BRIEF.md` visual direction and existing design references.
 - **Rust outputs:** `app/ui/src/{theme.css,main.ts}` and screen components; UI tests only if approved, otherwise manual captures/checklist.
-- **Gate:** none. **Accept:** Rust UI matches the current C++ 12A behavior and visual rules; this is the parity checkpoint before new Phase 13 work.
+- **Gate:** none. **Accept:** Rust UI matches the current C++ 12A behavior and visual rules; this is the parity checkpoint before cutover.
 
 ### R-final — Cutover
 
-- **Tasks:** R-final.1 verify R1–R12A parity/review notes and promote notes to ordinary Rust phase names; R-final.2 rewrite `AGENTS.md`, `PLAN.md`, `PROJECT_BRIEF.md`, and `README.md` for the Rust workspace, remove migration markers/task labels, and leave Phase 13 as the next uncompleted Rust phase; R-final.3 rewrite ADR-008’s dependency wording and ADR-009 for Rust/MSVC/Tauri, retain ADR-010, and retain ADR-011 only if R6 evidence supports it and maintainer accepts it; R-final.4 remove `legacy-cpp/` and `docs/migration/`; R-final.5 remove temporary ignore rules and references; R-final.6 run clean Cargo tests/build/lints and the repository-wide text/path scan.
+- **Tasks:** R-final.1 verify R1–R12A parity/review notes and promote notes to ordinary Rust phase names; R-final.2 rewrite `AGENTS.md`, `PLAN.md`, `PROJECT_BRIEF.md`, and `README.md` for the Rust workspace, remove migration markers/task labels, and leave Phase 12B as the next uncompleted Rust phase; R-final.3 rewrite ADR-008’s dependency wording and ADR-009 for Rust/MSVC/Tauri, retain ADR-010, and retain ADR-011 only if R6 evidence supports it and maintainer accepts it; R-final.4 remove `legacy-cpp/` and `docs/migration/`; R-final.5 remove temporary ignore rules and references; R-final.6 run clean Cargo tests/build/lints and the repository-wide text/path scan.
 - **Legacy inputs:** all of `legacy-cpp/`, root docs, `docs/adr/{008-mit-license,009-windows-toolchain,010-log-file-cap,011-windows-graceful-stop}.md`, migration review notes.
 - **Rust outputs:** final Rust-only root documentation and `docs/review-notes/` phase history; no migration-only outputs remain.
-- **Gate:** cutover is a separately approved phase; do not delete either tree before its approved R-final task. **Accept:** Rust matches the current app through Phase 12A; Rust workspace builds/tests cleanly; legacy source and migration directory are gone; Phase 13 is the next normal Rust phase; maintainer workflow and later roadmap remain intact.
+- **Gate:** cutover is a separately approved phase; do not delete either tree before its approved R-final task. **Accept:** Rust matches the current app through Phase 12A; Rust workspace builds/tests cleanly; legacy source and migration directory are gone; Phase 12B is the next normal Rust phase; maintainer workflow and later roadmap remain intact.
 
-After R-final, continue with Phase 13 and later tasks as normal Rust work from `PLAN.md`, each under its own approved phase request and existing workflow. Do not treat those tasks as migration or delay cutover until they are implemented. Post-MVP work remains later Rust work.
+After R-final, continue with Phase 12B and later tasks as normal Rust work from `PLAN.md`, each under its own approved phase request and existing workflow. Do not treat those tasks as migration or delay cutover until they are implemented. Post-MVP work remains later Rust work.
 
 ## R-final cleanup checklist
 
@@ -232,7 +232,7 @@ After R-final, continue with Phase 13 and later tasks as normal Rust work from `
 - [ ] Delete `legacy-cpp/` and `docs/migration/`, including temporary proposals/progress/map/build notes.
 - [ ] Remove the exact `<!-- MIGRATION:START -->` … `<!-- MIGRATION:END -->` block from `AGENTS.md`.
 - [ ] Rewrite `AGENTS.md` stack/layout/commands/idioms for Cargo, Rust, Tauri and the approved crates; retain the existing workflow, TDD, roles, gates and maintainer-only staging/commits.
-- [ ] Rewrite `PLAN.md` stack, workspace, commands and completed Phases 1–12A as Rust history. Keep Phase 13 as the next uncompleted phase and rewrite Phase 13 onward/Post-MVP technical details for Rust/Tauri without implementing those tasks. Remove C++/Qt/migration task text.
+- [ ] Rewrite `PLAN.md` stack, workspace, commands and completed Phases 1–12A as Rust history. Keep Phase 12B as the next uncompleted phase and rewrite later technical details for Rust/Tauri without implementing those tasks. Remove C++/Qt/migration task text.
 - [ ] Rewrite `PROJECT_BRIEF.md` technical direction and `README.md` setup/build instructions for Rust/Tauri.
 - [ ] Apply ADR decisions: ADR-008 no longer names Qt; ADR-009 describes Rust/MSVC/Tauri; ADR-010 remains; ADR-011 is retained only with matching Rust evidence and maintainer acceptance, otherwise replace it.
 - [ ] Check all paths/file names and source text, excluding `.git` and generated build/target directories: zero `C++`, `Qt`, `legacy`, or `migrat` matches. For `port`, reject migration-context terms (`porting`, `ported from`, `port to Rust`) but allow actual network-port terminology.
@@ -253,5 +253,5 @@ After R-final, continue with Phase 13 and later tasks as normal Rust work from `
 - R7: exact compatible releases/features for `argon2`, `chacha20poly1305`, `getrandom`, and `zeroize`; crypto vector parity is a hard stop, not a format-change invitation.
 - R10: whether to approve a TypeScript/browser UI test dependency (for example Vitest or Playwright); until then use Rust app-state tests and a manual visual checklist.
 - R6/R-final: maintainer accepts ADR-011 only if Rust spike evidence supports the same safe behavior.
-- Phase 13 onward: resolve feature-specific dependencies and packaging choices in the normal phase grilling/approval gates; they are not migration blockers.
+- Phase 12B onward: resolve feature-specific dependencies and packaging choices in the normal phase grilling/approval gates; they are not migration blockers.
 - Post-MVP: Linux backend and public sharing each need their own ADR/security review as already required by the product plan.

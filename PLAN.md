@@ -210,6 +210,19 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 
 ---
 
+## Phase 12B: Extensible stack detection (Rust, after cutover)
+
+Goal: add new toolchains without changing how StackPad starts, stops, or monitors processes. Keep custom commands working for projects that have no built-in detector.
+
+- [ ] **12B.1 [A] Propose the detector and storage contracts.** Define what each toolchain rule receives and returns, how multiple matches are resolved, and how new stack IDs are stored. Preserve existing saved IDs and encrypted records. Stop for maintainer approval before changing public contracts or adding a dependency.
+- [ ] **12B.2 [A] Separate directory scanning from toolchain rules.** Keep traversal, exclusions, ordering, and error handling shared. Move Node, Vite, and Expo detection and command selection behind the same detector interface. Existing fixtures and CLI/UI suggestions must remain equivalent.
+- [ ] **12B.3 [A] Add Cargo as the first non-Node rule.** Use `Cargo.toml` to identify runnable packages and suggest `cargo run` with package or binary arguments where needed. Cover a single binary, a workspace, multiple binaries, a library-only package, and a folder that also matches a Node rule. When a target is ambiguous, preserve the choice for the user rather than guessing. Detection does not run builds or require installed toolchains.
+- [ ] **12B.4 [A] Verify the normal flow.** Check that a Cargo suggestion appears in Add Project, survives save and reload, and reaches the existing process backend as an executable, arguments, and working directory. Verify mixed-toolchain projects, existing saved projects, and manual commands. Use fixtures and the compiled helper for automated tests; smoke-test a real Cargo binary on Windows.
+
+CMake can follow under “More stacks”: selecting a configure/build preset and resolving a built target is separate work. No plugin system is needed for Phase 12B.
+
+---
+
 ## Phase 13: Instance settings, browser button, Expo QR
 
 - [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.
@@ -258,7 +271,14 @@ Interface gate first: the Architect proposes the view-model contracts for Phases
 - **Active Runs:** sidebar view of running instances across projects, with status, CPU, memory, and shortcuts to instance logs. No pre-MVP mockup.
 - **App Settings extensions:** saved-log retention, language, theme, and build notifications. GitHub integrations are a separate, longer-term item.
 - **Linux backend** (POSIX: `setsid`, `killpg`, `SIGTERM` then `SIGKILL`) behind `ProcessBackend`; the same core tests pass unchanged.
-- **More stacks:** Next.js, Python (`requirements.txt`), Go, Rust, workspaces.
+- **More stacks** (build on Phase 12B; Cargo is covered there):
+  - **Package managers and JS fallback:** Extend existing npm, pnpm, Yarn, and `bun.lockb` detection to `bun.lock`. Resolve package managers at the workspace root and handle conflicting declarations/lockfiles deterministically. Use manager-appropriate commands for scripts that exist. For otherwise unrecognized JS projects, try `dev`, `start:dev`, `develop`, then `start`.
+  - **JS/TS frameworks:** Detect Next.js, Nuxt, SvelteKit, Astro, Remix, React Router v7, Angular, and NestJS from manifest dependencies and framework config files. Prefer project scripts and locally installed tools; don't download a runner during detection.
+  - **Monorepos:** Detect Turborepo, Nx, and npm/Yarn/pnpm workspaces. Use declared workspace packages and configured tasks to suggest either a root orchestration command or independently runnable apps. Avoid starting the same app both ways.
+  - **Web backends:** Detect Django, FastAPI, Flask, Laravel, Ruby on Rails, and runnable Go projects, including Gin, Echo, and Fiber. Keep ambiguous entry points editable. Support Laravel plus its Vite asset runner, and optional Air for projects that configure it.
+  - **Local infrastructure and web-adjacent tools:** Detect Docker Compose manifests, Wrangler/Cloudflare Workers, Supabase local projects, Firebase Emulators, and Plasmo/WXT browser extensions. Define start/stop behavior for services whose lifetimes can outlive the launcher, and only stop services StackPad started.
+  - **Mobile and desktop toolchains:** Detect bare React Native, Flutter, Ionic/Capacitor, NativeScript, Kotlin Multiplatform/Compose, and .NET MAUI, plus Tauri, Electron, Wails, Neutralinojs, and Qt/PySide6. Offer target selection where supported (web, desktop, device, or emulator); show host/toolchain constraints before launch. For CMake, resolve configure/build presets and runnable targets explicitly.
+  - **Game and creative tools:** Detect Godot, Bevy, and LÖVE projects and suggest their local run commands.
 - **Public sharing** through a tunnel tool: clear warning, one-click stop, off by default. Needs a security review task before any code.
 - **Light theme, keyboard shortcuts, system tray.**
 
