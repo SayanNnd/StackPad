@@ -395,6 +395,75 @@ fn concurrent_instances_keep_event_attribution_and_per_instance_order() {
 }
 
 #[test]
+fn concurrent_log_events_classify_errors_per_instance() {
+    let first = instance("error-instance", "error-instance", "5173");
+    let second = instance("benign-instance", "benign-instance", "6006");
+    let first_id = first.id.clone();
+    let second_id = second.id.clone();
+    let project = Project {
+        id: ProjectId::new("classification-project".into()).unwrap(),
+        name: "Classification project".into(),
+        root: PathBuf::from("fixtures/classification-project"),
+        instances: vec![first, second],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let (_temp_logs, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    session.start(&first_id).unwrap();
+    session.start(&second_id).unwrap();
+
+    let error_text = "ERROR: compiler failed";
+    let benign_text = "Build complete";
+    for (id, text) in [(&first_id, error_text), (&second_id, benign_text)] {
+        backend.emit(
+            id.as_str(),
+            ProcessEvent::Line {
+                instance_id: id.clone(),
+                line: LogLine {
+                    stream: OutputStream::Stderr,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = BTreeMap::new();
+    while received.len() < 2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = receiver
+            .recv_timeout(remaining)
+            .expect("expected both session log events before timeout");
+        if let SessionEventData::Log(log) = event.data {
+            received.insert(
+                event.instance_id.as_str().to_owned(),
+                (log.line.text, log.error_looking),
+            );
+        }
+    }
+
+    assert_eq!(
+        received.get(first_id.as_str()),
+        Some(&(error_text.to_owned(), true))
+    );
+    assert_eq!(
+        received.get(second_id.as_str()),
+        Some(&(benign_text.to_owned(), false))
+    );
+    assert_eq!(
+        session.status(&first_id).unwrap().state(),
+        InstanceState::Running
+    );
+    assert_eq!(
+        session.status(&second_id).unwrap().state(),
+        InstanceState::Running
+    );
+}
+
+#[test]
 fn asynchronous_exit_updates_only_its_instance_status() {
     let first = instance("frontend", "frontend", "5173");
     let second = instance("storybook", "storybook", "6006");

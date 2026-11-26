@@ -137,3 +137,16 @@ R7.6 Green: two instances in one folder retain independent settings and encrypte
 R7 is complete. Final verification: 138 workspace tests passed, plus formatting, strict Clippy, `git diff --check`, and a locked Rust 1.90 check for all workspace targets. See the [R7 phase review note](review-notes/R7-project-store-vault.md). R8 requires separate approval.
 
 Rust 1.90.0 baseline: `cargo +1.90.0 check --workspace --locked` passed before adding the crypto dependencies.
+
+## R8 progress: URL scanning and line classification
+
+| Task | Red evidence | Green evidence / result |
+|---|---|---|
+| R8.1 | All four captured-log tests failed against the stub: Vite, Next.js, Expo, and Node produced no selection. | All four tests pass after R8.4 using unchanged shared fixtures. |
+| R8.2 | Four of six local URL tests failed: valid HTTP, nested path, ANSI CSI, and HTTPS with trailing punctuation. A direct C++ probe confirmed that `éhttp://localhost:3000/` is accepted; the maintainer approved correcting that test expectation. | Six focused tests pass. Workspace: 147 passed, with only the captured Expo test still failing before R8.4. Fresh review approved. |
+| R8.3 | Three of twelve focused tests failed: Local did not replace Network on the same line, an unlabeled URL did not upgrade Network, and the scanner did not initialize the manual browser URL. | Twelve focused tests pass. Workspace: 153 passed, with only captured Expo still failing. Re-review approved after strengthening the equal-priority and label-reset assertions. |
+| R8.4 | Four Expo behavior tests and the captured Expo test failed because Expo selections were missing. | Seventeen scanner behavior tests and all four captured logs pass. Workspace: 159 passed. Review approved; the same-line test also verifies both returned URL fields. |
+| R8.5 | Three of five classifier tests failed against the stub: recognized tokens, ASCII boundaries, and real errors following benign summaries. | Five focused tests pass. Workspace: 164 passed. A direct C++/Rust comparison matched URL selections, change notifications, and classifier decisions on 4,634 synthetic probe lines. Fresh review approved. |
+| R8.6 | The new two-instance Session test failed against a clean pre-R8 archive: the emitting instance's `error_looking` was `false`, expected `true`. | Both log events retain their instance IDs and expected classification. Both runs remain `Running`. The existing Session path uses the R8.5 classifier, so no additional production change was needed. Fresh review approved. |
+
+R8 is complete. Final verification: 165 workspace tests passed, none failed or ignored; formatting, strict Clippy, `git diff --check`, and a locked Rust 1.90 check for all workspace targets passed. The 18 focused legacy CTests also passed. See the [R8 phase review note](review-notes/R8-url-scanning-and-classification.md). Session URL events remain in R9.1; R9 requires separate approval.
