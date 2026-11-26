@@ -1,14 +1,488 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stackpad_core::{model, process};
 
+static CONSOLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetConsoleProcessList(process_ids: *mut u32, process_count: u32) -> u32;
+    fn GetStdHandle(handle_type: u32) -> *mut std::ffi::c_void;
+    fn AllocConsole() -> i32;
+    fn FreeConsole() -> i32;
+    fn SetStdHandle(handle_type: u32, handle: *mut std::ffi::c_void) -> i32;
+}
+
+const STD_HANDLES: [u32; 3] = [(-10_i32) as u32, (-11_i32) as u32, (-12_i32) as u32];
+
+fn standard_handles() -> [*mut std::ffi::c_void; 3] {
+    STD_HANDLES.map(|kind| {
+        // SAFETY: GetStdHandle accepts one of the documented standard-handle constants.
+        unsafe { GetStdHandle(kind) }
+    })
+}
+
+fn assert_consoleless_host() {
+    let mut process_ids = [0];
+    // SAFETY: process_ids is writable for the one-element capacity.
+    assert_eq!(
+        unsafe { GetConsoleProcessList(process_ids.as_mut_ptr(), process_ids.len() as u32) },
+        0,
+        "Windows GUI test host must not be attached to a console"
+    );
+}
+
+fn wait_for_file(path: &std::path::Path, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{message}");
+        std::thread::yield_now();
+    }
+}
+
+fn helper_exe() -> std::path::PathBuf {
+    std::env::current_exe()
+        .expect("test executable path")
+        .parent()
+        .expect("deps directory")
+        .parent()
+        .expect("profile directory")
+        .join("stackpad-testhelper.exe")
+}
+
+fn receive_exit(
+    received: &mpsc::Receiver<process::ProcessEvent>,
+    instance_id: &model::InstanceId,
+) -> model::ProcessExit {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::Exited {
+                instance_id: received_id,
+                exit,
+            }) => {
+                assert_eq!(&received_id, instance_id);
+                return exit;
+            }
+            Ok(process::ProcessEvent::Line { .. }) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("process exit event not received before deadline")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("event channel closed before process exit event")
+            }
+        }
+    }
+}
+
+struct HostConsole([*mut std::ffi::c_void; 3]);
+
+impl HostConsole {
+    fn new() -> Self {
+        let std_handles = standard_handles();
+        // SAFETY: AllocConsole has no pointer arguments or preconditions beyond process state.
+        assert_ne!(unsafe { AllocConsole() }, 0, "allocate host console");
+        Self(std_handles)
+    }
+}
+
+impl Drop for HostConsole {
+    fn drop(&mut self) {
+        // SAFETY: this guard allocated and owns the host's console attachment.
+        unsafe { FreeConsole() };
+        for (kind, handle) in STD_HANDLES.into_iter().zip(self.0) {
+            // SAFETY: restore the exact standard handle previously returned by GetStdHandle.
+            unsafe { SetStdHandle(kind, handle) };
+        }
+    }
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[test]
 fn windows_backend_factory_returns_public_trait_object() {
     let _: Box<dyn process::ProcessBackend> = process::make_windows_backend();
+}
+
+#[test]
+fn windows_backend_gracefully_stops_from_consoleless_host_and_restores_standard_handles() {
+    let _console_lock = CONSOLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_consoleless_host();
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let cwd =
+        std::env::temp_dir().join(format!("stackpad-gui-stop-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+    let ready = cwd.join("ready");
+    let ack = cwd.join("ack");
+    let instance_id = model::InstanceId::new("gui-graceful-stop".into()).unwrap();
+    let instance = model::Instance {
+        id: instance_id.clone(),
+        name: "GUI graceful stop".into(),
+        working_dir: cwd.clone(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper,
+            args: vec![
+                "console-cooperative-stop".into(),
+                ready.to_string_lossy().into_owned(),
+                ack.to_string_lossy().into_owned(),
+            ],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    };
+    let backend = process::make_windows_backend();
+    let (events, received) = mpsc::channel();
+    let run = backend
+        .start(&instance, events)
+        .expect("start console-cooperative helper");
+    wait_for_file(&ready, "helper did not attach to a console before deadline");
+    let process_id = std::fs::read_to_string(&ready)
+        .expect("read helper PID")
+        .parse::<u32>()
+        .expect("helper PID");
+    assert_ne!(process_id, 0, "target process ID must be nonzero");
+    let handles_before_stop = standard_handles();
+
+    backend
+        .stop(&*run)
+        .expect("stop console-cooperative helper");
+
+    assert_eq!(
+        standard_handles(),
+        handles_before_stop,
+        "standard handles must be restored after console attach/detach"
+    );
+    assert!(
+        ack.is_file(),
+        "console-less GUI host Ctrl+Break was not acknowledged"
+    );
+    let exit = receive_exit(&received, &instance_id);
+    assert_eq!(exit.code, 37);
+    assert!(
+        !exit.forced,
+        "cooperative target must not need job termination"
+    );
+    assert_eq!(exit.cause, model::ProcessExitCause::RequestedStop);
+    std::fs::remove_dir_all(cwd).expect("remove working directory");
+}
+
+#[cfg(windows)]
+fn open_process_for_test(pid: u32) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::{
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: called with a PID reported by a live test-owned helper; access is query/wait only.
+    unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }
+}
+
+#[test]
+fn windows_backend_force_stops_ctrl_break_resistant_process_after_grace_without_stopping_sibling() {
+    use std::sync::Arc;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject},
+    };
+
+    struct OwnedProcess(*mut std::ffi::c_void);
+    impl Drop for OwnedProcess {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            // SAFETY: this is a retained handle to a test-owned helper process, never a PID lookup.
+            unsafe {
+                if WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT {
+                    TerminateProcess(self.0, 1);
+                    WaitForSingleObject(self.0, 5_000);
+                }
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let _console_lock = CONSOLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_consoleless_host();
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let cwd =
+        std::env::temp_dir().join(format!("stackpad-stubborn-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+    let make_instance = |id: &str| model::Instance {
+        id: model::InstanceId::new(id.into()).unwrap(),
+        name: id.into(),
+        working_dir: cwd.clone(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper.clone(),
+            args: vec!["ignore-term-private".into()],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    };
+    let backend: Arc<dyn process::ProcessBackend> = Arc::from(process::make_windows_backend());
+    let (events, received) = mpsc::channel();
+    let target_id = model::InstanceId::new("stubborn-target".into()).unwrap();
+    let target = backend
+        .start(&make_instance("stubborn-target"), events)
+        .expect("start stubborn target");
+    let (sibling_events, sibling_received) = mpsc::channel();
+    let sibling_id = model::InstanceId::new("stubborn-sibling".into()).unwrap();
+    let sibling = backend
+        .start(&make_instance("stubborn-sibling"), sibling_events)
+        .expect("start stubborn sibling");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut processes = Vec::new();
+    for (id, events) in [(&target_id, &received), (&sibling_id, &sibling_received)] {
+        let mut pid = None;
+        let mut ready = false;
+        let mut lines = Vec::new();
+        while pid.is_none() {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(process::ProcessEvent::Line { instance_id, line }) if &instance_id == id => {
+                    lines.push(line.text.clone());
+                    if line.text == "ready" {
+                        ready = true;
+                    } else if let Some(value) = line.text.strip_prefix("pid=") {
+                        pid = Some(value.parse::<u32>().expect("helper PID"));
+                    }
+                }
+                Ok(process::ProcessEvent::Line { instance_id, line }) => {
+                    panic!(
+                        "helper {instance_id:?} emitted unexpected line {:?}",
+                        line.text
+                    )
+                }
+                Ok(process::ProcessEvent::Exited { instance_id, exit }) => {
+                    panic!(
+                        "helper {instance_id:?} exited before ready: {exit:?}; output: {lines:?}"
+                    )
+                }
+                Err(error) => panic!("helper {id:?} did not become ready with a PID: {error}"),
+            }
+        }
+        assert!(ready, "helper {id:?} must report ready before its PID");
+        let process = OwnedProcess(open_process_for_test(pid.unwrap()));
+        assert!(!process.0.is_null(), "open test-owned helper handle");
+        // SAFETY: retained handle remains valid; zero timeout checks actual process liveness.
+        assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, WAIT_TIMEOUT);
+        processes.push(process);
+    }
+
+    let started = Instant::now();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let target_backend = Arc::clone(&backend);
+    std::thread::spawn(move || {
+        let _ = stop_tx.send(target_backend.stop(&*target));
+    });
+    let elapsed = match stop_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => {
+            result.expect("stop stubborn target");
+            started.elapsed()
+        }
+        Err(error) => panic!("target stop did not complete before deadline: {error}"),
+    };
+    assert!(
+        elapsed >= Duration::from_millis(400),
+        "stop returned before grace: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stop exceeded bounded grace: {elapsed:?}"
+    );
+
+    let mut saw_ack = false;
+    let mut exit = None;
+    while exit.is_none() {
+        match received.recv_timeout(Duration::from_secs(5)) {
+            Ok(process::ProcessEvent::Line { instance_id, line }) => {
+                assert_eq!(instance_id, target_id);
+                saw_ack |= line.text == "ack";
+            }
+            Ok(process::ProcessEvent::Exited {
+                instance_id,
+                exit: result,
+            }) => {
+                assert_eq!(instance_id, target_id);
+                exit = Some(result);
+            }
+            Err(error) => panic!("target output did not drain: {error}"),
+        }
+    }
+    assert!(saw_ack, "target did not acknowledge Ctrl+Break");
+    let exit = exit.unwrap();
+    assert!(exit.forced, "stubborn target must be force-terminated");
+    assert_eq!(exit.cause, model::ProcessExitCause::RequestedStop);
+    assert_eq!(
+        exit.code, 1,
+        "target exit code must come from Job termination"
+    );
+    let mut actual_code = 0;
+    // SAFETY: retained target handle is signaled and has query access.
+    assert_ne!(
+        unsafe { GetExitCodeProcess(processes[0].0, &mut actual_code) },
+        0
+    );
+    assert_eq!(
+        actual_code, exit.code,
+        "report actual root process exit code"
+    );
+    assert!(
+        unsafe { WaitForSingleObject(processes[1].0, 0) } == WAIT_TIMEOUT,
+        "stopping target must leave sibling alive"
+    );
+    let (sibling_tx, sibling_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sibling_tx.send(backend.stop(&*sibling));
+    });
+    sibling_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sibling stop deadline")
+        .expect("stop sibling");
+    std::fs::remove_dir_all(cwd).expect("remove working directory");
+}
+
+#[test]
+fn windows_backend_skips_ctrl_break_when_host_is_already_attached_and_falls_back_to_own_job() {
+    use std::{os::windows::process::CommandExt, process::Stdio};
+
+    let _console_lock = CONSOLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_consoleless_host();
+    let _host_console = HostConsole::new();
+    let handles_before_stop = standard_handles();
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let cwd = std::env::temp_dir().join(format!(
+        "stackpad-attached-host-stop-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+
+    let sentinel_ready = cwd.join("sentinel-ready");
+    let sentinel_ack = cwd.join("sentinel-ack");
+    let mut sentinel = ChildGuard(
+        std::process::Command::new(&helper)
+            .args([
+                "console-cooperative-stop",
+                sentinel_ready.to_str().expect("sentinel ready path"),
+                sentinel_ack.to_str().expect("sentinel ack path"),
+            ])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start unrelated console process"),
+    );
+    wait_for_file(
+        &sentinel_ready,
+        "unrelated console process did not become ready",
+    );
+
+    let target_ready = cwd.join("target-ready");
+    let target_ack = cwd.join("target-ack");
+    let instance_id = model::InstanceId::new("attached-host-stop".into()).unwrap();
+    let instance = model::Instance {
+        id: instance_id.clone(),
+        name: "attached host stop".into(),
+        working_dir: cwd.clone(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper,
+            args: vec![
+                "console-cooperative-stop".into(),
+                target_ready.to_string_lossy().into_owned(),
+                target_ack.to_string_lossy().into_owned(),
+            ],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    };
+    let backend = process::make_windows_backend();
+    let (events, received) = mpsc::channel();
+    let run = backend
+        .start(&instance, events)
+        .expect("start target helper in attached host console");
+    wait_for_file(&target_ready, "target helper did not become ready");
+
+    backend.stop(&*run).expect("fall back to target Job Object");
+
+    assert_eq!(
+        standard_handles(),
+        handles_before_stop,
+        "unsafe console path must not change host standard handles"
+    );
+    assert!(
+        !target_ack.exists(),
+        "attached host must skip Ctrl+Break and terminate only the target job"
+    );
+    assert!(
+        !sentinel_ack.exists(),
+        "unrelated process in the shared console must not receive Ctrl+Break"
+    );
+    assert!(
+        sentinel
+            .0
+            .try_wait()
+            .expect("poll unrelated process")
+            .is_none(),
+        "fallback must leave unrelated process running"
+    );
+    let exit = receive_exit(&received, &instance_id);
+    assert!(
+        exit.forced,
+        "unsafe console must use the owned-job fallback"
+    );
+    assert_eq!(exit.cause, model::ProcessExitCause::RequestedStop);
+    drop(sentinel);
+    std::fs::remove_dir_all(cwd).expect("remove working directory");
 }
 
 #[test]
@@ -501,6 +975,225 @@ fn force_stop_terminates_grandchild_and_reports_requested_exit() {
             }
         }
     }
+}
+
+#[test]
+fn successful_stop_is_idempotent_even_after_stop_all() {
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let instance = model::Instance {
+        id: model::InstanceId::new("repeat-stop".into()).unwrap(),
+        name: "repeat stop".into(),
+        working_dir: std::env::temp_dir(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper,
+            args: vec!["ignore-term-private".into()],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    };
+    let backend = process::make_windows_backend();
+    let (events, received) = mpsc::channel();
+    let run = backend.start(&instance, events).expect("start held helper");
+
+    backend.stop(&*run).expect("first stop");
+    backend.stop(&*run).expect("repeat successful stop");
+    backend.stop_all().expect("stop_all after successful stop");
+    backend.stop(&*run).expect("repeat stop after stop_all");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exits = 0;
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::Exited { .. }) => exits += 1,
+            Ok(process::ProcessEvent::Line { .. }) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert_eq!(exits, 1, "one process exit event expected");
+}
+
+#[test]
+fn windows_backend_waits_for_graceful_descendant_after_root_exits() {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{
+            EVENT_MODIFY_STATE, GetExitCodeProcess, OpenEventW, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForSingleObject,
+        },
+    };
+
+    struct HandleGuard(*mut std::ffi::c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this guard owns the handle and closes it exactly once.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    let _console_lock = CONSOLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let instance_id = model::InstanceId::new("root-first-stop".into()).unwrap();
+    let instance = model::Instance {
+        id: instance_id.clone(),
+        name: "root first stop".into(),
+        working_dir: std::env::temp_dir(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper,
+            args: vec!["root-first-stop-grandchild".into()],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    };
+    let backend = process::make_windows_backend();
+    let (events, received) = mpsc::channel();
+    let run = backend
+        .start(&instance, events)
+        .expect("start root-first helper");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pids = Vec::new();
+    while pids.len() < 2 {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::Line {
+                instance_id: received_id,
+                line,
+            }) => {
+                assert_eq!(received_id, instance_id);
+                pids.push(line.text.parse::<u32>().expect("root/descendant PID"));
+            }
+            Ok(process::ProcessEvent::Exited { .. }) => {
+                panic!("root-first helper exited before reporting both PIDs")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("root-first helper did not report both PIDs before deadline")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("event channel closed before root-first helper reported both PIDs")
+            }
+        }
+    }
+    let root_pid = pids[0];
+    let descendant_pid = pids[1];
+    let root = HandleGuard(unsafe {
+        OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, root_pid)
+    });
+    let descendant = HandleGuard(unsafe {
+        OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            descendant_pid,
+        )
+    });
+    assert!(!root.0.is_null(), "open root process");
+    assert!(!descendant.0.is_null(), "open descendant process");
+
+    let release_name = format!("Local\\StackPad-6-3-release-{root_pid}\0")
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let release = HandleGuard(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, release_name.as_ptr()) });
+    assert!(!release.0.is_null(), "open descendant release event");
+
+    let (stop_tx, stop_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stop_tx.send(backend.stop(&*run));
+    });
+    // SAFETY: root remains open; bounded wait verifies it exits before its descendant.
+    assert_eq!(
+        unsafe { WaitForSingleObject(root.0, 5_000) },
+        WAIT_OBJECT_0,
+        "root must exit after the descendant acknowledges Ctrl+Break"
+    );
+    // SAFETY: zero timeout checks descendant liveness without blocking.
+    assert_eq!(
+        unsafe { WaitForSingleObject(descendant.0, 0) },
+        WAIT_TIMEOUT,
+        "descendant must remain live after root exit until the test releases it"
+    );
+    // Observe terminal delivery independently of stop completion while the descendant is gated.
+    let terminal = received.recv_timeout(Duration::from_millis(150));
+    // SAFETY: release is the named manual-reset event owned by this test.
+    assert_ne!(
+        unsafe { SetEvent(release.0) },
+        0,
+        "release descendant even if terminal arrived prematurely"
+    );
+    match terminal {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Ok(process::ProcessEvent::Exited { .. }) => {
+            panic!("terminal event must wait for the entire job")
+        }
+        Ok(process::ProcessEvent::Line { .. }) => {
+            panic!("unexpected output after root and descendant PIDs")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("event channel closed before descendant release")
+        }
+    }
+    // SAFETY: release is the named manual-reset event owned by this test.
+    match stop_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result.expect("stop waits for graceful job completion"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // SAFETY: repeat the manual-reset signal before reporting a stop timeout.
+            unsafe { SetEvent(release.0) };
+            panic!("stop worker did not return within 5s after descendant release")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            // SAFETY: release is the named manual-reset event owned by this test.
+            unsafe { SetEvent(release.0) };
+            panic!("stop worker disconnected before returning")
+        }
+    }
+
+    // SAFETY: both process handles remain open; bounded waits verify full job completion.
+    assert_eq!(
+        unsafe { WaitForSingleObject(descendant.0, 5_000) },
+        WAIT_OBJECT_0,
+        "stop must leave no descendant alive"
+    );
+    let mut root_exit_code = 0;
+    // SAFETY: root is signaled and the handle has query access.
+    assert_ne!(
+        unsafe { GetExitCodeProcess(root.0, &mut root_exit_code) },
+        0,
+        "read root exit code"
+    );
+    assert_eq!(root_exit_code, 37);
+    let exit = receive_exit(&received, &instance_id);
+    assert_eq!(exit.code, root_exit_code);
+    assert!(
+        !exit.forced,
+        "cooperative root and descendant must not need job termination"
+    );
+    assert_eq!(exit.cause, model::ProcessExitCause::RequestedStop);
+    let mut descendant_exit_code = 0;
+    // SAFETY: descendant is signaled and its process handle remains open.
+    assert_ne!(
+        unsafe { GetExitCodeProcess(descendant.0, &mut descendant_exit_code) },
+        0,
+        "read descendant exit code"
+    );
+    assert_eq!(
+        descendant_exit_code, 49,
+        "descendant must finish gracefully"
+    );
 }
 
 #[test]

@@ -28,11 +28,24 @@ within 15 ms; the second remained unaffected during a 500 ms observation.
 Signaling the second then produced its own acknowledgement. Standard handles
 changed during console attachment and were restored afterward.
 
-This proves targeted Ctrl+Break works in the tested detached-host case; it
-does not establish that attaching to a console shared with unrelated processes
-is safe. Existing job-isolation tests prove separate jobs and kill-on-close,
-not graceful signaling. The current 500 ms observation is spike evidence, not
-the production stop grace period.
+The Rust R6.2 Windows integration test repeated the console-less-host case:
+targeted Ctrl+Break was acknowledged, the helper exited with code 37 without
+forced termination, and the host's standard handles were restored. A companion
+test attached the host to a shared console; stop skipped Ctrl+Break, terminated
+only the target job, preserved the unrelated process, and left standard handles
+unchanged. The console-less-host test passed 15 consecutive runs.
+
+For Rust, select a 500 ms monotonic grace period after a successful signal.
+Poll whole-job activity during that interval; terminate only the owned Job
+Object if activity remains or the signal cannot be safely sent. Query errors
+after a successful signal do not shorten the grace period. R6.3/R6.4 still add
+the adversarial tree and stubborn-process coverage.
+
+This evidence proves targeted Ctrl+Break works in the tested detached-host
+case; it does not establish that attaching to a console shared with unrelated
+processes is safe. The implementation skips signaling in that case. R6.7 still
+requires a real dev-server port-release check. ADR-011 remains a draft pending
+maintainer acceptance.
 
 ## Consequences
 

@@ -155,6 +155,9 @@ static QUICK_STOP_CALLBACKS: std::sync::atomic::AtomicUsize =
 static DESCENDANT_ACK_EVENT: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 #[cfg(windows)]
+static DESCENDANT_RELEASE_EVENT: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
 static DESCENDANT_DONE_EVENT: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 #[cfg(windows)]
@@ -191,7 +194,23 @@ unsafe extern "system" fn on_graceful_descendant_stop(event: u32) -> i32 {
         DESCENDANT_CALLBACKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return 0;
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let release =
+        DESCENDANT_RELEASE_EVENT.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void;
+    if release.is_null() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    } else {
+        // SAFETY: release remains owned by the descendant until its handler is unregistered.
+        if unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                release,
+                windows_sys::Win32::System::Threading::INFINITE,
+            )
+        } != windows_sys::Win32::Foundation::WAIT_OBJECT_0
+        {
+            DESCENDANT_CALLBACKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return 0;
+        }
+    }
     // SAFETY: done remains owned until the handler is unregistered.
     let result = unsafe { windows_sys::Win32::System::Threading::SetEvent(done) };
     DESCENDANT_CALLBACKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -210,15 +229,41 @@ fn wait_for_callbacks(callbacks: &std::sync::atomic::AtomicUsize) {
 }
 
 #[cfg(windows)]
-fn quick_stop_with_grandchild() -> std::io::Result<i32> {
+fn quick_stop_with_grandchild(root_first: bool) -> std::io::Result<i32> {
     use std::io::Write;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::process::Stdio;
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleCtrlHandler,
+    };
     use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
     let pid = process::id();
+    if root_first {
+        for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: these are the inherited stdout/stderr handles supplied by the process host.
+            let handle = unsafe { GetStdHandle(std_handle) };
+            if handle.is_null() {
+                continue;
+            }
+            // SAFETY: modifies only the inherit flag on a valid standard pipe handle.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let mut console_processes = [0];
+        // SAFETY: console_processes is writable for its one-element capacity.
+        if unsafe { GetConsoleProcessList(console_processes.as_mut_ptr(), 1) } == 0 {
+            // SAFETY: AllocConsole has no pointer arguments or preconditions beyond process state.
+            if unsafe { AllocConsole() } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
     let event_name = |kind: &str| {
         format!("Local\\StackPad-6-3-{kind}-{pid}\0")
             .encode_utf16()
@@ -236,6 +281,9 @@ fn quick_stop_with_grandchild() -> std::io::Result<i32> {
     let ready = create(&event_name("ready"))?;
     let ack = create(&event_name("ack"))?;
     let _done = create(&event_name("done"))?;
+    let _release = root_first
+        .then(|| create(&event_name("release")))
+        .transpose()?;
     let stop = create(&[0])?;
     QUICK_STOP_EVENT.store(
         std::os::windows::io::AsRawHandle::as_raw_handle(&stop) as isize,
@@ -246,9 +294,12 @@ fn quick_stop_with_grandchild() -> std::io::Result<i32> {
         return Err(std::io::Error::last_os_error());
     }
     let spawned = (|| -> std::io::Result<process::Child> {
-        process::Command::new(std::env::current_exe()?)
-            .arg("--graceful-descendant")
-            .arg(pid.to_string())
+        let mut command = process::Command::new(std::env::current_exe()?);
+        command.arg("--graceful-descendant").arg(pid.to_string());
+        if root_first {
+            command.arg("root-first");
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -281,8 +332,12 @@ fn quick_stop_with_grandchild() -> std::io::Result<i32> {
                 "descendant did not become ready",
             ));
         }
-        writeln!(std::io::stdout().lock(), "{}", child.id())?;
-        std::io::stdout().flush()?;
+        let mut stdout = std::io::stdout().lock();
+        if root_first {
+            writeln!(stdout, "{pid}")?;
+        }
+        writeln!(stdout, "{}", child.id())?;
+        stdout.flush()?;
         // Keep ack alive alongside ready/done through targeted stop.
         let _ = &ack;
         // SAFETY: stop is live and waits until Ctrl+Break callback signals it.
@@ -323,18 +378,32 @@ fn quick_stop_with_grandchild() -> std::io::Result<i32> {
     }
     wait_for_callbacks(&QUICK_STOP_CALLBACKS);
     QUICK_STOP_EVENT.store(0, std::sync::atomic::Ordering::SeqCst);
-    let _ = child.wait()?;
+    if root_first {
+        // Wait for the descendant to acknowledge Ctrl+Break, then exit while it remains gated.
+        if unsafe {
+            WaitForSingleObject(
+                std::os::windows::io::AsRawHandle::as_raw_handle(&ack) as _,
+                INFINITE,
+            )
+        } != WAIT_OBJECT_0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    } else {
+        let _ = child.wait()?;
+    }
     Ok(37)
 }
 
 #[cfg(windows)]
-fn graceful_descendant(parent_pid: &str) -> std::io::Result<i32> {
+fn graceful_descendant(parent_pid: &str, root_first: bool) -> std::io::Result<i32> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, WaitForSingleObject,
     };
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000; // Win32 SYNCHRONIZE event access right.
     let pid = parent_pid
         .parse::<u32>()
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid parent pid"))?;
@@ -343,16 +412,19 @@ fn graceful_descendant(parent_pid: &str) -> std::io::Result<i32> {
             .encode_utf16()
             .collect::<Vec<_>>()
     };
-    let open = |kind: &str| -> std::io::Result<OwnedHandle> {
-        // SAFETY: name is nul-terminated and requests only event modification rights.
-        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name(kind).as_ptr()) };
+    let open = |kind: &str, access| -> std::io::Result<OwnedHandle> {
+        // SAFETY: name is nul-terminated and access requests only the rights used by the caller.
+        let handle = unsafe { OpenEventW(access, 0, name(kind).as_ptr()) };
         if handle.is_null() {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: OpenEventW returned an owned kernel handle.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
     };
-    let ack = open("ack")?;
+    let ack = open("ack", EVENT_MODIFY_STATE)?;
+    let release = root_first
+        .then(|| open("release", SYNCHRONIZE_ACCESS))
+        .transpose()?;
     // SAFETY: name is nul-terminated; creates/opens a manual-reset event.
     let done_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, name("done").as_ptr()) };
     if done_raw.is_null() {
@@ -364,6 +436,13 @@ fn graceful_descendant(parent_pid: &str) -> std::io::Result<i32> {
         std::os::windows::io::AsRawHandle::as_raw_handle(&ack) as isize,
         std::sync::atomic::Ordering::SeqCst,
     );
+    DESCENDANT_RELEASE_EVENT.store(
+        release
+            .as_ref()
+            .map(|handle| std::os::windows::io::AsRawHandle::as_raw_handle(handle) as isize)
+            .unwrap_or(0),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     DESCENDANT_DONE_EVENT.store(
         std::os::windows::io::AsRawHandle::as_raw_handle(&done) as isize,
         std::sync::atomic::Ordering::SeqCst,
@@ -373,7 +452,7 @@ fn graceful_descendant(parent_pid: &str) -> std::io::Result<i32> {
         return Err(std::io::Error::last_os_error());
     }
     let result = (|| -> std::io::Result<()> {
-        let ready = open("ready")?;
+        let ready = open("ready", EVENT_MODIFY_STATE)?;
         // SAFETY: ready is a live event handle.
         if unsafe {
             windows_sys::Win32::System::Threading::SetEvent(
@@ -401,9 +480,57 @@ fn graceful_descendant(parent_pid: &str) -> std::io::Result<i32> {
     }
     wait_for_callbacks(&DESCENDANT_CALLBACKS);
     DESCENDANT_ACK_EVENT.store(0, std::sync::atomic::Ordering::SeqCst);
+    DESCENDANT_RELEASE_EVENT.store(0, std::sync::atomic::Ordering::SeqCst);
     DESCENDANT_DONE_EVENT.store(0, std::sync::atomic::Ordering::SeqCst);
     result?;
     Ok(49)
+}
+
+#[cfg(windows)]
+fn console_cooperative_stop(ready_path: &str, ack_path: &str) -> std::io::Result<i32> {
+    use std::{
+        sync::atomic::Ordering,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, GetConsoleProcessList, SetConsoleCtrlHandler,
+    };
+
+    let mut process_ids = [0];
+    // SAFETY: process_ids is writable for the one-element capacity.
+    if unsafe { GetConsoleProcessList(process_ids.as_mut_ptr(), process_ids.len() as u32) } == 0 {
+        // SAFETY: AllocConsole has no pointer arguments or preconditions beyond process state.
+        if unsafe { AllocConsole() } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    COOPERATIVE_STOP.store(false, Ordering::SeqCst);
+    // SAFETY: callback has the required system ABI and static lifetime.
+    if unsafe { SetConsoleCtrlHandler(Some(on_cooperative_stop), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| -> std::io::Result<i32> {
+        std::fs::write(ready_path, process::id().to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !COOPERATIVE_STOP.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "console stop was not received",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(ack_path, "ack")?;
+        Ok(37)
+    })();
+    // SAFETY: removes the callback registered above.
+    let removed = unsafe { SetConsoleCtrlHandler(Some(on_cooperative_stop), 0) } != 0;
+    if !removed {
+        return Err(std::io::Error::last_os_error());
+    }
+    result
 }
 
 #[cfg(windows)]
@@ -721,11 +848,33 @@ fn main() {
             process::exit(37);
         }
         #[cfg(windows)]
-        [_, command] if command == "ignore-term" => {
+        [_, command] if command == "ignore-term" || command == "ignore-term-private" => {
             use std::io::Write;
-            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            use windows_sys::Win32::System::Console::{
+                AllocConsole, GetConsoleProcessList, SetConsoleCtrlHandler,
+            };
             use windows_sys::Win32::System::Threading::{INFINITE, Sleep};
 
+            let mut clients = [0_u32; 64];
+            let client_count =
+                unsafe { GetConsoleProcessList(clients.as_mut_ptr(), clients.len() as u32) };
+            if command == "ignore-term-private" && client_count > 1 {
+                eprintln!("private console mode found shared console clients");
+                process::exit(1);
+            }
+            // Create a console when detached; otherwise require this helper to be its sole client.
+            if command == "ignore-term-private"
+                && client_count == 0
+                && unsafe { AllocConsole() } == 0
+            {
+                process::exit(1);
+            }
+            if command == "ignore-term-private"
+                && unsafe { GetConsoleProcessList(clients.as_mut_ptr(), clients.len() as u32) } != 1
+            {
+                eprintln!("private console mode could not verify an isolated console");
+                process::exit(1);
+            }
             // The callback has the required Windows system ABI and remains valid for the process lifetime.
             if unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
                 process::exit(1);
@@ -733,6 +882,11 @@ fn main() {
             let stdout = std::io::stdout();
             let mut stdout = stdout.lock();
             if writeln!(stdout, "ready").is_err() || stdout.flush().is_err() {
+                process::exit(1);
+            }
+            if command == "ignore-term-private"
+                && (writeln!(stdout, "pid={}", process::id()).is_err() || stdout.flush().is_err())
+            {
                 process::exit(1);
             }
             drop(stdout);
@@ -779,13 +933,38 @@ fn main() {
             }
         }
         #[cfg(windows)]
-        [_, command] if command == "quick-stop-grandchild" => match quick_stop_with_grandchild() {
-            Ok(code) => process::exit(code),
-            Err(_) => process::exit(1),
-        },
+        [_, command] if command == "quick-stop-grandchild" => {
+            match quick_stop_with_grandchild(false) {
+                Ok(code) => process::exit(code),
+                Err(_) => process::exit(1),
+            }
+        }
+        #[cfg(windows)]
+        [_, command] if command == "root-first-stop-grandchild" => {
+            match quick_stop_with_grandchild(true) {
+                Ok(code) => process::exit(code),
+                Err(_) => process::exit(1),
+            }
+        }
         #[cfg(windows)]
         [_, command, parent_pid] if command == "--graceful-descendant" => {
-            match graceful_descendant(parent_pid) {
+            match graceful_descendant(parent_pid, false) {
+                Ok(code) => process::exit(code),
+                Err(_) => process::exit(1),
+            }
+        }
+        #[cfg(windows)]
+        [_, command, parent_pid, mode]
+            if command == "--graceful-descendant" && mode == "root-first" =>
+        {
+            match graceful_descendant(parent_pid, true) {
+                Ok(code) => process::exit(code),
+                Err(_) => process::exit(1),
+            }
+        }
+        #[cfg(windows)]
+        [_, command, ready_path, ack_path] if command == "console-cooperative-stop" => {
+            match console_cooperative_stop(ready_path, ack_path) {
                 Ok(code) => process::exit(code),
                 Err(_) => process::exit(1),
             }
