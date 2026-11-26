@@ -7,7 +7,7 @@
 /out/
 /Testing/
 /CMakeUserPresets.json
-/.vs/
+/.vs*/
 /.qtcreator/
 /CMakeLists.txt.user*
 /figma-images
