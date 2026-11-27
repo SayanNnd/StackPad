@@ -33,41 +33,42 @@
           <div>
             <p class="eyebrow">WORKSPACE</p>
             <h1 id="page-title">Projects</h1>
-            <p class="page-description">Your local projects, together in one place.</p>
+            <p class="page-description">Start and stop your local development projects.</p>
           </div>
-          <button class="button button-primary button-add" type="button" disabled aria-describedby="add-unavailable">
+          <button id="add-project" class="button button-primary button-add" type="button">
             <span aria-hidden="true">+</span> Add project
           </button>
         </div>
-        <p class="visually-hidden" id="add-unavailable">Adding projects will be available in a later update.</p>
         <section class="panel empty-panel" id="projects-region" aria-label="Projects" aria-live="polite">
-          <div class="empty-content">
-            <div class="empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z" /></svg>
-            </div>
-            <h2>No projects yet</h2>
-            <p>Your saved local projects will appear here.</p>
-            <div class="empty-action">
-              <button class="button button-primary button-empty" type="button" disabled aria-describedby="empty-add-unavailable">
-                Add your first project
-              </button>
-              <span id="empty-add-unavailable">Project setup is coming soon.</span>
-            </div>
-          </div>
+          <p>Loading projects…</p>
         </section>
         <p id="list-error" role="alert" hidden></p>
         <button id="retry-load" class="button button-primary button-add" type="button" hidden>Retry</button>
         <p id="action-error" role="alert" hidden></p>
         <p id="shutdown-error" role="alert" hidden>Some projects could not be stopped. Close StackPad again to retry.</p>
         <p class="privacy-note">Projects stay on your machine.</p>
+        <section id="add-project-page" class="add-page" aria-labelledby="add-title" hidden>
+          <div class="add-breadcrumb"><button id="add-back" class="text-button" type="button">Projects</button><span aria-hidden="true">/</span><span>Add project</span></div>
+          <div class="add-heading"><div><h1 id="add-title">Add project</h1><p class="page-description">Choose a folder to detect runnable instances.</p></div><button id="add-cancel" class="button button-secondary button-cancel" type="button">Cancel</button></div>
+          <div class="folder-card">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z"/></svg>
+            <div id="folder-summary"></div>
+            <button id="browse-folder" class="button button-secondary button-browse" type="button">Browse folder</button>
+          </div>
+          <p id="draft-error" role="alert" hidden></p>
+          <div class="setup-heading"><div><h2>Detected setup</h2><p>Select the instances to add to this project.</p></div><span id="selected-count">0 selected</span></div>
+          <div id="setup-cards" class="setup-cards" aria-live="polite"></div>
+          <button id="add-custom-instance" class="button button-secondary button-custom" type="button"><span aria-hidden="true">+</span> Add custom instance</button>
+          <div class="add-footer"><button id="save-project" class="button button-primary button-save" type="button" disabled>Save project</button></div>
+        </section>
       </section>
         </main>
-        <footer class="status-bar" aria-label="Workspace status">
+      </div>
+      <footer class="status-bar" aria-label="Workspace status">
           <span class="status-count"><i aria-hidden="true"></i><span id="running-total">— instances running</span></span>
           <span id="cpu-total">CPU&nbsp; —</span><span id="memory-total">Memory&nbsp; —</span>
           <span class="status-workspace">Local workspace</span>
-        </footer>
-      </div>
+      </footer>
     </div>
     <script type="module" src="./src/main.ts"></script>
   </body>

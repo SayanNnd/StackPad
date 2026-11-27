@@ -1,15 +1,24 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stackpad_core::{
+    detect::{DetectError, Detector},
     logstore::LogStore,
-    model::{DetectedStack, InstanceState, ProcessMetrics, Project, ProjectId},
+    model::{
+        Command, DetectedStack, Instance, InstanceId, InstanceState, ProcessMetrics, Project,
+        ProjectId,
+    },
     process::{ProcessBackend, ProcessEvent},
     session::{Session, SessionEventData},
     store::{ProjectStore, StoreError},
 };
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    sync::{Arc, Mutex, mpsc, mpsc::Receiver},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+        mpsc::Receiver,
+    },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -83,6 +92,129 @@ impl CommandError {
             .to_owned(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDraft {
+    pub folder: PathBuf,
+    pub instances: Vec<InstanceDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceDraft {
+    pub name: String,
+    pub working_dir: PathBuf,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub stack: DraftStack,
+    pub selected: bool,
+    #[serde(default)]
+    pub edited_command: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DraftStack {
+    Unknown,
+    Node,
+    Vite,
+    Expo,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProjectError {
+    pub code: String,
+    pub message: String,
+    pub fields: BTreeMap<String, String>,
+}
+
+impl AddProjectError {
+    fn invalid(fields: BTreeMap<String, String>) -> Self {
+        Self {
+            code: "invalid_project".into(),
+            message: "Review the highlighted fields.".into(),
+            fields,
+        }
+    }
+}
+
+static NEXT_PROJECT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn split_command(command: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if chars.peek() == Some(&'"') && chars.clone().nth(1) == Some('"') {
+                chars.next();
+                chars.next();
+                part.push('"');
+                started = true;
+            } else {
+                quoted = !quoted;
+                started = true;
+            }
+        } else if ch.is_whitespace() && !quoted {
+            if started {
+                parts.push(std::mem::take(&mut part));
+                started = false;
+            }
+        } else {
+            part.push(ch);
+            started = true;
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if started {
+        parts.push(part);
+    }
+    Some(parts)
+}
+
+pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
+    let metadata = std::fs::metadata(folder).map_err(|_| CommandError {
+        code: "folder_required".to_owned(),
+        message: "Choose an existing project folder.".to_owned(),
+    })?;
+    if !metadata.is_dir() {
+        return Err(CommandError::new("invalid_request"));
+    }
+
+    let instances = Detector
+        .suggest_instances(folder)
+        .map_err(|DetectError::Io { .. }| CommandError {
+            code: "detection_failed".to_owned(),
+            message: "Could not read project metadata. Check folder permissions and try again."
+                .to_owned(),
+        })?
+        .into_iter()
+        .map(|draft| InstanceDraft {
+            name: draft.name,
+            working_dir: draft.working_dir,
+            executable: draft.command.executable,
+            args: draft.command.args,
+            stack: match draft.stack {
+                DetectedStack::Node => DraftStack::Node,
+                DetectedStack::Vite => DraftStack::Vite,
+                DetectedStack::Expo => DraftStack::Expo,
+                DetectedStack::Unknown => DraftStack::Unknown,
+            },
+            selected: true,
+            edited_command: None,
+        })
+        .collect();
+    Ok(ProjectDraft {
+        folder: folder.to_path_buf(),
+        instances,
+    })
 }
 
 enum WorkerCommand {
@@ -217,6 +349,177 @@ impl AppState {
             cpu_percent: cpu,
             memory_bytes: memory,
         })
+    }
+
+    pub fn project_add(&self, draft: &ProjectDraft) -> Result<String, AddProjectError> {
+        let mut fields = BTreeMap::new();
+        if !draft.folder.is_dir() {
+            fields.insert("folder".into(), "Choose an existing project folder.".into());
+        }
+        if !draft.instances.iter().any(|instance| instance.selected) {
+            fields.insert("instances".into(), "Select at least one instance.".into());
+        }
+        let mut names = BTreeMap::<String, Vec<usize>>::new();
+        let mut parsed_commands = vec![None; draft.instances.len()];
+        for (index, instance) in draft
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.selected)
+        {
+            if instance.name.trim().is_empty() {
+                fields.insert(format!("{index}.name"), "Enter an instance name.".into());
+            } else {
+                names
+                    .entry(instance.name.trim().to_lowercase())
+                    .or_default()
+                    .push(index);
+            }
+            if instance.working_dir.as_os_str().is_empty() {
+                fields.insert(format!("{index}.folder"), "Enter a working folder.".into());
+            }
+            if instance
+                .edited_command
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+                && instance.executable.as_os_str().is_empty()
+            {
+                fields.insert(format!("{index}.command"), "Enter a command.".into());
+            }
+            if let Some(command) = &instance.edited_command {
+                match split_command(command) {
+                    Some(parts) if parts.first().is_some_and(|part| !part.is_empty()) => {
+                        parsed_commands[index] = Some(parts);
+                    }
+                    _ => {
+                        fields.insert(format!("{index}.command"), "Enter a valid command.".into());
+                    }
+                }
+            }
+        }
+        for indexes in names.values().filter(|indexes| indexes.len() > 1) {
+            for index in indexes {
+                fields.insert(
+                    format!("{index}.name"),
+                    "Instance names must be unique.".into(),
+                );
+            }
+        }
+        if !fields.is_empty() {
+            return Err(AddProjectError::invalid(fields));
+        }
+        let _operation = self.operation_guard().map_err(|_| AddProjectError {
+            code: "store_unavailable".into(),
+            message: "Projects are temporarily unavailable.".into(),
+            fields: BTreeMap::new(),
+        })?;
+        let mut store = self.store.lock().map_err(|_| AddProjectError {
+            code: "store_unavailable".into(),
+            message: "Projects are temporarily unavailable.".into(),
+            fields: BTreeMap::new(),
+        })?;
+        let existing = store.list().map_err(|_| AddProjectError {
+            code: "store_unavailable".into(),
+            message: "Projects are temporarily unavailable.".into(),
+            fields: BTreeMap::new(),
+        })?;
+        let mut id = String::new();
+        for _ in 0..100 {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = format!(
+                "app-{}-{stamp}-{}",
+                std::process::id(),
+                NEXT_PROJECT_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            if !existing
+                .iter()
+                .any(|row| row.project.id.as_str() == candidate)
+            {
+                id = candidate;
+                break;
+            }
+        }
+        if id.is_empty() {
+            return Err(AddProjectError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+                fields: BTreeMap::new(),
+            });
+        }
+        let instances = draft
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.selected)
+            .enumerate()
+            .map(|(n, (index, instance))| {
+                let (executable, args) = match &instance.edited_command {
+                    Some(_) => {
+                        let Some(parts) = parsed_commands[index].as_deref() else {
+                            return Err(AddProjectError::invalid(BTreeMap::from([(
+                                format!("{index}.command"),
+                                "Enter a valid command.".into(),
+                            )])));
+                        };
+                        parts
+                            .split_first()
+                            .map_or((PathBuf::new(), Vec::new()), |(exe, args)| {
+                                (PathBuf::from(exe), args.to_vec())
+                            })
+                    }
+                    None => (instance.executable.clone(), instance.args.clone()),
+                };
+                let instance_id =
+                    InstanceId::new(format!("{id}-{n}")).map_err(|_| AddProjectError {
+                        code: "store_unavailable".into(),
+                        message: "Projects are temporarily unavailable.".into(),
+                        fields: BTreeMap::new(),
+                    })?;
+                Ok(Instance {
+                    id: instance_id,
+                    name: instance.name.trim().to_owned(),
+                    working_dir: instance.working_dir.clone(),
+                    stack: match instance.stack {
+                        DraftStack::Unknown => DetectedStack::Unknown,
+                        DraftStack::Node => DetectedStack::Node,
+                        DraftStack::Vite => DetectedStack::Vite,
+                        DraftStack::Expo => DetectedStack::Expo,
+                    },
+                    command: Command { executable, args },
+                    flags: Vec::new(),
+                    environment: BTreeMap::new(),
+                    manual_url: None,
+                })
+            })
+            .collect::<Result<Vec<_>, AddProjectError>>()?;
+        let project = Project {
+            id: ProjectId::new(id.clone()).map_err(|_| AddProjectError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+                fields: BTreeMap::new(),
+            })?,
+            name: draft
+                .folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Project")
+                .to_owned(),
+            root: draft.folder.clone(),
+            instances,
+            last_run: None,
+        };
+        store.add_metadata(&project).map_err(|_| AddProjectError {
+            code: "store_unavailable".into(),
+            message: "Projects are temporarily unavailable.".into(),
+            fields: BTreeMap::new(),
+        })?;
+        drop(store);
+        self.invalidate();
+        Ok(id)
     }
 
     pub fn subscribe_invalidations(&self) -> Receiver<()> {

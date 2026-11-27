@@ -1,0 +1,259 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use stackpad_app::{AppState, DraftStack, InstanceDraft, ProjectDraft, detect_project};
+use stackpad_core::store::ProjectStore;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..100 {
+            let path = std::env::temp_dir().join(format!(
+                "stackpad-add-project-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create test directory: {error}"),
+            }
+        }
+        panic!("could not allocate test directory")
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tests/fixtures")
+        .join(path)
+}
+
+fn app(temp: &TempDir) -> AppState {
+    AppState::open(temp.path().join("projects.json"))
+}
+
+fn draft(folder: PathBuf, instances: Vec<InstanceDraft>) -> ProjectDraft {
+    ProjectDraft { folder, instances }
+}
+
+fn instance(name: &str, working_dir: PathBuf, selected: bool) -> InstanceDraft {
+    InstanceDraft {
+        name: name.into(),
+        working_dir,
+        executable: "node".into(),
+        args: vec!["server.js".into()],
+        stack: DraftStack::Node,
+        selected,
+        edited_command: None,
+    }
+}
+
+#[test]
+fn missing_folder_and_no_selected_instances_are_reported_together() {
+    let temp = TempDir::new();
+    let error = app(&temp)
+        .project_add(&draft(PathBuf::new(), vec![]))
+        .unwrap_err();
+
+    assert!(error.fields.contains_key("folder"));
+    assert!(error.fields.contains_key("instances"));
+}
+
+#[test]
+fn duplicate_trimmed_case_insensitive_names_report_both_rows_and_deselection_corrects() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let mut rows = detect_project(&folder).unwrap().instances;
+    rows[0].name = "  Web ".into();
+    rows[1].name = "web  ".into();
+    let state = app(&temp);
+
+    let error = state.project_add(&draft(folder.clone(), rows)).unwrap_err();
+    assert!(error.fields.contains_key("0.name"));
+    assert!(error.fields.contains_key("1.name"));
+
+    let mut rows = detect_project(&folder).unwrap().instances;
+    rows[0].name = "  Web ".into();
+    rows[1].name = "web  ".into();
+    rows[1].selected = false;
+    state.project_add(&draft(folder, rows)).unwrap();
+}
+
+#[test]
+fn blank_selected_row_fields_are_reported_by_row_and_field() {
+    let temp = TempDir::new();
+    let mut row = instance(" ", PathBuf::new(), true);
+    row.executable.clear();
+    let error = app(&temp)
+        .project_add(&draft(fixture("monorepo-front-back"), vec![row]))
+        .unwrap_err();
+
+    assert!(error.fields.contains_key("0.name"));
+    assert!(error.fields.contains_key("0.folder"));
+    assert!(error.fields.contains_key("0.command"));
+}
+
+#[test]
+fn distinct_names_can_share_folder_and_saved_project_has_distinct_ids() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let first = instance(" frontend ", folder.clone(), true);
+    let second = instance("backend", folder.clone(), true);
+    let state = app(&temp);
+
+    let id1 = state
+        .project_add(&draft(folder.clone(), vec![first, second]))
+        .unwrap();
+    let id2 = state
+        .project_add(&draft(
+            folder,
+            vec![instance("worker", fixture("unknown"), true)],
+        ))
+        .unwrap();
+
+    assert!(!id1.is_empty());
+    assert!(!id2.is_empty());
+    assert_ne!(id1, id2);
+    let snapshot = state.projects_list().unwrap();
+    assert_eq!(snapshot.total_count, 2);
+    let store = ProjectStore::open(temp.path().join("projects.json"));
+    let saved = store.list().unwrap();
+    let project = saved
+        .iter()
+        .find(|row| row.project.id.to_string() == id1)
+        .unwrap();
+    assert_eq!(project.project.instances[0].name, "frontend");
+    assert_ne!(
+        project.project.instances[0].id,
+        project.project.instances[1].id
+    );
+    assert_eq!(
+        project.project.instances[0].working_dir,
+        project.project.instances[1].working_dir
+    );
+}
+
+#[test]
+fn selected_detected_rows_save_with_structured_edited_command_without_environment() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let mut rows = detect_project(&folder).unwrap().instances;
+    let original_args = rows[1].args.clone();
+    rows[0].selected = false;
+    rows[1].edited_command = Some(r#"node "scripts/dev server.js" --watch"#.into());
+
+    let state = app(&temp);
+    let id = state.project_add(&draft(folder, rows)).unwrap();
+    let listed = ProjectStore::open(temp.path().join("projects.json"))
+        .list()
+        .unwrap();
+    let project = listed
+        .iter()
+        .find(|row| row.project.id.to_string() == id)
+        .unwrap();
+
+    assert_eq!(project.project.instances.len(), 1);
+    let saved = &project.project.instances[0];
+    assert_eq!(saved.name, "frontend");
+    assert_eq!(saved.command.executable, PathBuf::from("node"));
+    assert_eq!(saved.command.args, ["scripts/dev server.js", "--watch"]);
+    assert_ne!(saved.command.args, original_args);
+    assert!(saved.environment.is_empty());
+    assert!(
+        project
+            .has_saved_overrides
+            .values()
+            .all(|overrides| !overrides)
+    );
+}
+
+#[test]
+fn edited_command_preserves_empty_argument_and_escaped_quotes() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let mut row = instance("server", folder.clone(), true);
+    row.edited_command =
+        Some(r#""C:\Program Files\node.exe" "" "say """hello""" today" --watch"#.into());
+
+    let state = app(&temp);
+    let id = state
+        .project_add(&draft(folder, vec![row]))
+        .expect("Qt-compatible quoted command should parse");
+    let listed = ProjectStore::open(temp.path().join("projects.json"))
+        .list()
+        .unwrap();
+    let project = listed
+        .iter()
+        .find(|row| row.project.id.to_string() == id)
+        .unwrap();
+    let saved = &project.project.instances[0].command;
+
+    assert_eq!(
+        saved.executable,
+        PathBuf::from(r"C:\Program Files\node.exe")
+    );
+    assert_eq!(saved.args, ["", r#"say "hello" today"#, "--watch"]);
+}
+
+#[test]
+fn unedited_detected_command_arguments_are_preserved() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let rows = detect_project(&folder).unwrap().instances;
+    let expected = rows[0].args.clone();
+
+    let id = app(&temp).project_add(&draft(folder, rows)).unwrap();
+    let listed = ProjectStore::open(temp.path().join("projects.json"))
+        .list()
+        .unwrap();
+    let project = listed
+        .iter()
+        .find(|row| row.project.id.to_string() == id)
+        .unwrap();
+
+    assert_eq!(project.project.instances[0].command.args, expected);
+}
+
+#[test]
+fn failed_validation_and_store_write_preserve_draft_and_existing_bytes() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let mut rows = detect_project(&folder).unwrap().instances;
+    rows.iter_mut().for_each(|row| row.selected = false);
+    let before = rows[1].args.clone();
+    let store_path = temp.path().join("projects.json");
+    let error = AppState::open(store_path.clone())
+        .project_add(&draft(folder.clone(), rows))
+        .unwrap_err();
+    assert!(error.fields.contains_key("instances"));
+    assert!(!store_path.exists());
+
+    let original = b"unsupported existing store";
+    fs::write(&store_path, original).unwrap();
+    let valid = detect_project(&folder).unwrap();
+    let args_before = valid.instances[0].args.clone();
+    let error = AppState::open(store_path.clone())
+        .project_add(&valid)
+        .unwrap_err();
+    assert!(!error.code.is_empty());
+    assert_eq!(valid.instances[0].args, args_before);
+    assert_eq!(fs::read(store_path).unwrap(), original);
+    assert_eq!(before, detect_project(&folder).unwrap().instances[1].args);
+}

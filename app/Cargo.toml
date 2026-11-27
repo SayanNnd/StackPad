@@ -16,3 +16,4 @@ stackpad-core = { path = "../crates/stackpad-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "=2.12.7", default-features = false, features = ["wry", "common-controls-v6"] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false }

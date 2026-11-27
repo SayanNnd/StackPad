@@ -9,6 +9,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 struct InvalidationForwarder {
     stop: std::sync::mpsc::Sender<()>,
@@ -46,6 +47,52 @@ async fn projects_list(
             Err(stackpad_app::CommandError {
                 code: "store_unavailable".into(),
                 message: "Projects are temporarily unavailable.".into(),
+            })
+        })
+}
+
+#[tauri::command]
+async fn add_project_pick_folder(
+    window: tauri::WebviewWindow,
+) -> Result<Option<stackpad_app::ProjectDraft>, stackpad_app::CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let folder = folder.into_path().map_err(|_| stackpad_app::CommandError {
+            code: "folder_required".into(),
+            message: "Choose an existing project folder.".into(),
+        })?;
+        stackpad_app::detect_project(&folder).map(Some)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(stackpad_app::CommandError {
+            code: "detection_failed".into(),
+            message: "Could not read project metadata. Check folder permissions and try again."
+                .into(),
+        })
+    })
+}
+
+#[tauri::command]
+async fn project_add(
+    draft: stackpad_app::ProjectDraft,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, stackpad_app::AddProjectError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.project_add(&draft))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::AddProjectError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+                fields: std::collections::BTreeMap::new(),
             })
         })
 }
@@ -152,8 +199,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
             Ok(())
         })
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             projects_list,
+            add_project_pick_folder,
+            project_add,
             project_run,
             project_stop,
             project_remove
