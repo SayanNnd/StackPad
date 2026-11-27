@@ -1,0 +1,665 @@
+use serde::Serialize;
+use stackpad_core::{
+    logstore::LogStore,
+    model::{DetectedStack, InstanceState, ProcessMetrics, Project, ProjectId},
+    process::{ProcessBackend, ProcessEvent},
+    session::{Session, SessionEventData},
+    store::{ProjectStore, StoreError},
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc, mpsc::Receiver},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectsSnapshot {
+    pub projects: Vec<ProjectRow>,
+    pub total_count: usize,
+    pub running_count: usize,
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub stack_badges: Vec<String>,
+    pub instance_names: Vec<String>,
+    pub instance_count: usize,
+    pub running_count: usize,
+    pub status: ProjectStatus,
+    pub last_run_unix_seconds: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectStatus {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<StoreError> for CommandError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => Self::new("project_not_found"),
+            _ => Self::new("store_unavailable"),
+        }
+    }
+}
+
+impl CommandError {
+    fn new(code: &'static str) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: match code {
+                "project_not_found" => "Project was not found.",
+                "invalid_request" => "Request is invalid.",
+                "project_active" => "Stop the project before removing it.",
+                "action_in_progress" => "Another project action is in progress.",
+                "no_instances" => "Project has no runnable instances.",
+                "vault_locked" => "Unlock saved project settings before running this project.",
+                "run_failed" => "The project could not be started.",
+                "stop_failed" => "The project could not be stopped. Retry the operation.",
+                "shutdown_failed" => "Some projects could not be stopped. Retry shutdown.",
+                _ => "Projects are temporarily unavailable.",
+            }
+            .to_owned(),
+        }
+    }
+}
+
+enum WorkerCommand {
+    Run(mpsc::Sender<Result<(), bool>>),
+    Stop(mpsc::Sender<Result<(), ()>>),
+    Shutdown(mpsc::Sender<Result<(), ()>>),
+    Active(mpsc::Sender<bool>),
+    Metrics(mpsc::Sender<BTreeMap<String, ProcessMetrics>>),
+}
+
+struct Worker {
+    tx: mpsc::Sender<WorkerCommand>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+struct WorkerView {
+    states: BTreeMap<String, InstanceState>,
+    metrics: BTreeMap<String, ProcessMetrics>,
+    stopping: bool,
+}
+
+pub struct AppState {
+    store: Mutex<ProjectStore>,
+    store_path: PathBuf,
+    logs: Arc<LogStore>,
+    backend: Arc<dyn ProcessBackend>,
+    workers: Mutex<BTreeMap<String, Worker>>,
+    views: Arc<Mutex<BTreeMap<String, WorkerView>>>,
+    operations: Mutex<()>,
+    shutting_down: Mutex<bool>,
+    invalidations: Arc<Mutex<Vec<mpsc::SyncSender<()>>>>,
+}
+
+impl AppState {
+    pub fn open(path: PathBuf) -> Self {
+        Self::with_backend(
+            path.clone(),
+            path.with_extension("logs"),
+            Arc::new(NullBackend),
+        )
+    }
+
+    pub fn with_backend(path: PathBuf, logs: PathBuf, backend: Arc<dyn ProcessBackend>) -> Self {
+        Self {
+            store: Mutex::new(ProjectStore::open(path.clone())),
+            store_path: path,
+            logs: Arc::new(LogStore::new(logs)),
+            backend,
+            workers: Mutex::new(BTreeMap::new()),
+            views: Arc::new(Mutex::new(BTreeMap::new())),
+            operations: Mutex::new(()),
+            shutting_down: Mutex::new(false),
+            invalidations: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn projects_list(&self) -> Result<ProjectsSnapshot, CommandError> {
+        self.refresh_metrics();
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let projects = store.list().map_err(CommandError::from)?;
+        let views = self
+            .views
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let mut rows = Vec::with_capacity(projects.len());
+        let mut total_running = 0;
+        let mut cpu = 0.0;
+        let mut memory = 0_u64;
+        for summary in projects {
+            let project = summary.project;
+            let id = project.id.to_string();
+            let view = views.get(&id);
+            let mut stack_badges = Vec::new();
+            for instance in &project.instances {
+                if let Some(badge) = stack_label(instance.stack)
+                    && !stack_badges.iter().any(|existing| existing == badge)
+                {
+                    stack_badges.push(badge.to_owned());
+                }
+            }
+            let mut running = 0;
+            let mut starting = false;
+            let mut failed = false;
+            for instance in &project.instances {
+                let state = view.and_then(|v| v.states.get(instance.id.as_str()));
+                match state.copied().unwrap_or(InstanceState::Idle) {
+                    InstanceState::Running => {
+                        running += 1;
+                        if let Some(metrics) =
+                            view.and_then(|v| v.metrics.get(instance.id.as_str()))
+                        {
+                            cpu += metrics.cpu_percent.unwrap_or(0.0);
+                            memory = memory.saturating_add(metrics.working_set_bytes);
+                        }
+                    }
+                    InstanceState::Starting => starting = true,
+                    InstanceState::Failed => failed = true,
+                    _ => {}
+                }
+            }
+            total_running += running;
+            let status = if view.is_some_and(|v| v.stopping) {
+                ProjectStatus::Stopping
+            } else if running > 0 {
+                ProjectStatus::Running
+            } else if starting {
+                ProjectStatus::Starting
+            } else if failed {
+                ProjectStatus::Failed
+            } else {
+                ProjectStatus::Stopped
+            };
+            rows.push(ProjectRow {
+                id,
+                name: project.name,
+                path: project.root.to_string_lossy().into_owned(),
+                stack_badges,
+                instance_names: project.instances.iter().map(|i| i.name.clone()).collect(),
+                instance_count: project.instances.len(),
+                running_count: running,
+                status,
+                last_run_unix_seconds: project.last_run.and_then(unix_seconds),
+            });
+        }
+        Ok(ProjectsSnapshot {
+            total_count: rows.len(),
+            projects: rows,
+            running_count: total_running,
+            cpu_percent: cpu,
+            memory_bytes: memory,
+        })
+    }
+
+    pub fn subscribe_invalidations(&self) -> Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Ok(mut listeners) = self.invalidations.lock() {
+            listeners.push(tx);
+        }
+        rx
+    }
+
+    pub fn project_run(&self, id: &str) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let project_id =
+            ProjectId::new(id.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&project_id)?;
+        if project.instances.is_empty() {
+            return Err(CommandError::new("no_instances"));
+        }
+        let tx = self.worker(id, project)?;
+        let (reply, result) = mpsc::channel();
+        tx.send(WorkerCommand::Run(reply))
+            .map_err(|_| CommandError::new("run_failed"))?;
+        let outcome = result.recv().map_err(|_| CommandError::new("run_failed"))?;
+        outcome
+            .map_err(|locked| CommandError::new(if locked { "vault_locked" } else { "run_failed" }))
+    }
+
+    pub fn project_stop(&self, id: &str) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        self.validate_saved(id)?;
+        let tx = self.worker_tx(id)?;
+        self.set_stopping(id, true)?;
+        let (reply, result) = mpsc::channel();
+        let outcome = match tx.send(WorkerCommand::Stop(reply)) {
+            Ok(()) => match result.recv() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(())) | Err(_) => Err(CommandError::new("stop_failed")),
+            },
+            Err(_) => Err(CommandError::new("stop_failed")),
+        };
+        self.set_stopping(id, false)?;
+        outcome
+    }
+
+    pub fn project_remove(&self, id: &str) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let active = if let Ok(tx) = self.worker_tx(id) {
+            let (reply, result) = mpsc::channel();
+            tx.send(WorkerCommand::Active(reply))
+                .map_err(|_| CommandError::new("store_unavailable"))?;
+            result.recv().unwrap_or(true)
+        } else {
+            false
+        };
+        if active {
+            return Err(CommandError::new("project_active"));
+        }
+        let project_id =
+            ProjectId::new(id.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .remove(&project_id)
+            .map_err(CommandError::from)?;
+        if let Ok(mut workers) = self.workers.lock()
+            && let Some(mut worker) = workers.remove(id)
+        {
+            drop(worker.tx);
+            if let Some(join) = worker.join.take() {
+                let _ = join.join();
+            }
+        }
+        if let Ok(mut views) = self.views.lock() {
+            views.remove(id);
+        }
+        self.invalidate();
+        Ok(())
+    }
+
+    pub fn shutdown(&self) -> Result<(), CommandError> {
+        *self
+            .shutting_down
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))? = true;
+        let _operation = self
+            .operations
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))?;
+        let mut workers = self
+            .workers
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))?;
+        let mut replies = Vec::new();
+        let mut disconnected = Vec::new();
+        for (id, worker) in workers.iter() {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(WorkerCommand::Shutdown(tx)).is_ok() {
+                replies.push((id.clone(), rx));
+            } else {
+                disconnected.push(id.clone());
+            }
+        }
+        let mut failed = !disconnected.is_empty();
+        let mut complete = Vec::new();
+        for (id, reply) in replies {
+            if reply.recv().map_or(true, |result| result.is_err()) {
+                failed = true;
+            } else {
+                complete.push(id);
+            }
+        }
+        complete.extend(disconnected);
+        for id in complete {
+            if let Some(mut worker) = workers.remove(&id) {
+                drop(worker.tx);
+                if let Some(join) = worker.join.take() {
+                    failed |= join.join().is_err();
+                }
+            }
+        }
+        if failed {
+            Err(CommandError::new("shutdown_failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn operation_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, CommandError> {
+        let operation = self
+            .operations
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        if *self
+            .shutting_down
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+        {
+            return Err(CommandError::new("shutdown_failed"));
+        }
+        Ok(operation)
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut listeners) = self.invalidations.lock() {
+            listeners.retain(|listener| match listener.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => true,
+                Err(mpsc::TrySendError::Disconnected(())) => false,
+            });
+        }
+    }
+
+    fn set_stopping(&self, id: &str, stopping: bool) -> Result<(), CommandError> {
+        let mut views = self
+            .views
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let changed = if let Some(view) = views.get_mut(id) {
+            let changed = view.stopping != stopping;
+            view.stopping = stopping;
+            changed
+        } else if stopping {
+            views.insert(
+                id.to_owned(),
+                WorkerView {
+                    states: BTreeMap::new(),
+                    metrics: BTreeMap::new(),
+                    stopping: true,
+                },
+            );
+            true
+        } else {
+            false
+        };
+        drop(views);
+        if changed {
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    fn refresh_metrics(&self) {
+        let projects = match self.store.lock() {
+            Ok(store) => store.list().unwrap_or_default(),
+            Err(_) => return,
+        };
+        let workers = match self.workers.lock() {
+            Ok(workers) => workers,
+            Err(_) => return,
+        };
+        for summary in projects {
+            if let Some(worker) = workers.get(summary.project.id.as_str()) {
+                let (tx, rx) = mpsc::channel();
+                if worker.tx.send(WorkerCommand::Metrics(tx)).is_ok()
+                    && let Ok(metrics) = rx.recv_timeout(std::time::Duration::from_millis(100))
+                    && let Ok(mut views) = self.views.lock()
+                    && let Some(view) = views.get_mut(summary.project.id.as_str())
+                {
+                    view.metrics = metrics;
+                }
+            }
+        }
+    }
+
+    fn validate_saved(&self, id: &str) -> Result<(), CommandError> {
+        let id = ProjectId::new(id.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        if self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .list()
+            .map_err(CommandError::from)?
+            .iter()
+            .any(|p| p.project.id == id)
+        {
+            Ok(())
+        } else {
+            Err(CommandError::new("project_not_found"))
+        }
+    }
+
+    fn load_project(&self, id: &ProjectId) -> Result<Project, CommandError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        store
+            .list()
+            .map_err(CommandError::from)?
+            .into_iter()
+            .find(|summary| &summary.project.id == id)
+            .map(|summary| summary.project)
+            .ok_or_else(|| CommandError::new("project_not_found"))
+    }
+
+    fn worker_tx(&self, id: &str) -> Result<mpsc::Sender<WorkerCommand>, CommandError> {
+        self.workers
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .get(id)
+            .map(|worker| worker.tx.clone())
+            .ok_or_else(|| CommandError::new("project_not_found"))
+    }
+
+    fn worker(
+        &self,
+        id: &str,
+        project: Project,
+    ) -> Result<mpsc::Sender<WorkerCommand>, CommandError> {
+        let mut workers = self
+            .workers
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        if let Some(worker) = workers.get(id) {
+            return Ok(worker.tx.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let mut store = ProjectStore::open(self.store_path.clone());
+        let backend = self.backend.clone();
+        let logs = self.logs.clone();
+        let views = self.views.clone();
+        let invalidations = self.invalidations.clone();
+        let worker_id = id.to_owned();
+        let instances = project
+            .instances
+            .iter()
+            .map(|i| i.id.clone())
+            .collect::<Vec<_>>();
+        let locked_instances = store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.project.id.as_str() == worker_id)
+            .map(|p| {
+                p.has_saved_overrides
+                    .into_iter()
+                    .filter_map(|(id, encrypted)| encrypted.then_some(id))
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let join = thread::spawn(move || {
+            let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+            let mut session = Session::new(
+                project,
+                backend.as_ref(),
+                logs.as_ref(),
+                &mut store,
+                events_tx,
+            );
+            let event_invalidations = invalidations.clone();
+            let event_thread = thread::spawn(move || {
+                while let Ok(event) = events_rx.recv() {
+                    if matches!(event.data, SessionEventData::Status(_)) {
+                        let _ = wake_tx.try_send(());
+                    }
+                }
+            });
+            loop {
+                let command = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let woken = wake_rx.try_recv().is_ok();
+                update_projection(&session, &views, &worker_id, &instances);
+                if woken {
+                    publish_invalidation(&event_invalidations);
+                }
+                let Some(command) = command else { continue };
+                match command {
+                    WorkerCommand::Run(reply) => {
+                        let result = session.run_all().map_err(|_| {
+                            locked_instances.iter().any(|id| {
+                                session
+                                    .status(id)
+                                    .is_some_and(|s| s.state() == InstanceState::Failed)
+                            })
+                        });
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::Stop(reply) => {
+                        let result = session.stop_all().map_err(|_| ());
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::Shutdown(reply) => {
+                        let result = session.stop_all().map_err(|_| ());
+                        let _ = reply.send(result);
+                        if result.is_ok() {
+                            break;
+                        }
+                    }
+                    WorkerCommand::Active(reply) => {
+                        let active = instances.iter().any(|id| {
+                            session.status(id).is_some_and(|s| {
+                                matches!(
+                                    s.state(),
+                                    InstanceState::Starting | InstanceState::Running
+                                )
+                            })
+                        });
+                        let _ = reply.send(active);
+                    }
+                    WorkerCommand::Metrics(reply) => {
+                        let metrics = instances
+                            .iter()
+                            .filter_map(|id| session.metrics(id).map(|m| (id.to_string(), m)))
+                            .collect();
+                        let _ = reply.send(metrics);
+                    }
+                }
+            }
+            drop(session);
+            let _ = event_thread.join();
+        });
+        workers.insert(
+            id.to_owned(),
+            Worker {
+                tx: tx.clone(),
+                join: Some(join),
+            },
+        );
+        Ok(tx)
+    }
+}
+
+struct NullBackend;
+
+fn publish_invalidation(listeners: &Arc<Mutex<Vec<mpsc::SyncSender<()>>>>) {
+    if let Ok(mut listeners) = listeners.lock() {
+        listeners.retain(|listener| match listener.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => true,
+            Err(mpsc::TrySendError::Disconnected(())) => false,
+        });
+    }
+}
+
+fn update_projection(
+    session: &Session<'_>,
+    views: &Arc<Mutex<BTreeMap<String, WorkerView>>>,
+    project_id: &str,
+    instances: &[stackpad_core::model::InstanceId],
+) {
+    if let Ok(mut all) = views.lock() {
+        let view = all
+            .entry(project_id.to_owned())
+            .or_insert_with(|| WorkerView {
+                states: BTreeMap::new(),
+                metrics: BTreeMap::new(),
+                stopping: false,
+            });
+        for id in instances {
+            if let Some(status) = session.status(id) {
+                view.states.insert(id.to_string(), status.state());
+                if status.state() != InstanceState::Running {
+                    view.metrics.remove(id.as_str());
+                }
+            }
+        }
+    }
+}
+
+impl ProcessBackend for NullBackend {
+    fn start(
+        &self,
+        _: &stackpad_core::model::Instance,
+        _: mpsc::Sender<ProcessEvent>,
+    ) -> Result<Box<dyn stackpad_core::process::ProcessHandle>, stackpad_core::process::ProcessError>
+    {
+        Err(stackpad_core::process::ProcessError::RunEnded)
+    }
+    fn stop(
+        &self,
+        _: &dyn stackpad_core::process::ProcessHandle,
+    ) -> Result<(), stackpad_core::process::ProcessError> {
+        Err(stackpad_core::process::ProcessError::RunEnded)
+    }
+    fn stop_all(&self) -> Result<(), stackpad_core::process::ProcessError> {
+        Ok(())
+    }
+    fn sample_metrics(
+        &self,
+        _: &dyn stackpad_core::process::ProcessHandle,
+    ) -> Result<ProcessMetrics, stackpad_core::process::ProcessError> {
+        Err(stackpad_core::process::ProcessError::RunEnded)
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => i64::try_from(error.duration().as_secs())
+            .ok()
+            .map(|seconds| -seconds),
+    }
+}
+
+fn stack_label(stack: DetectedStack) -> Option<&'static str> {
+    match stack {
+        DetectedStack::Unknown => None,
+        DetectedStack::Node => Some("Node"),
+        DetectedStack::Vite => Some("Vite"),
+        DetectedStack::Expo => Some("Expo"),
+    }
+}

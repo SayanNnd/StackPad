@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>StackPad</title>
+    <link rel="stylesheet" href="./src/theme.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Primary navigation">
+        <a class="brand" href="#" aria-label="StackPad home"><span aria-hidden="true">›_</span></a>
+        <nav class="side-nav" aria-label="Pages">
+          <button class="nav-item is-active" type="button" aria-current="page" aria-label="Projects">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>
+          </button>
+        </nav>
+        <span class="sidebar-user" aria-label="Local workspace">DL</span>
+      </aside>
+      <div class="workspace">
+        <header class="topbar">
+          <span class="product-name">StackPad</span>
+          <label class="search-box">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 4.2 4.2"/></svg>
+            <input id="project-search" type="search" aria-label="Search projects or instances" placeholder="Search projects or instances..." />
+            <kbd>Ctrl K</kbd>
+          </label>
+        </header>
+        <main class="app">
+      <section class="page" aria-labelledby="page-title">
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">WORKSPACE</p>
+            <h1 id="page-title">Projects</h1>
+            <p class="page-description">Your local projects, together in one place.</p>
+          </div>
+          <button class="button button-primary button-add" type="button" disabled aria-describedby="add-unavailable">
+            <span aria-hidden="true">+</span> Add project
+          </button>
+        </div>
+        <p class="visually-hidden" id="add-unavailable">Adding projects will be available in a later update.</p>
+        <section class="panel empty-panel" id="projects-region" aria-label="Projects" aria-live="polite">
+          <div class="empty-content">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z" /></svg>
+            </div>
+            <h2>No projects yet</h2>
+            <p>Your saved local projects will appear here.</p>
+            <div class="empty-action">
+              <button class="button button-primary button-empty" type="button" disabled aria-describedby="empty-add-unavailable">
+                Add your first project
+              </button>
+              <span id="empty-add-unavailable">Project setup is coming soon.</span>
+            </div>
+          </div>
+        </section>
+        <p id="list-error" role="alert" hidden></p>
+        <button id="retry-load" class="button button-primary button-add" type="button" hidden>Retry</button>
+        <p id="action-error" role="alert" hidden></p>
+        <p id="shutdown-error" role="alert" hidden>Some projects could not be stopped. Close StackPad again to retry.</p>
+        <p class="privacy-note">Projects stay on your machine.</p>
+      </section>
+        </main>
+        <footer class="status-bar" aria-label="Workspace status">
+          <span class="status-count"><i aria-hidden="true"></i><span id="running-total">— instances running</span></span>
+          <span id="cpu-total">CPU&nbsp; —</span><span id="memory-total">Memory&nbsp; —</span>
+          <span class="status-workspace">Local workspace</span>
+        </footer>
+      </div>
+    </div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

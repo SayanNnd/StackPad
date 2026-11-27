@@ -1,21 +1,7 @@
-# CMake build output and local IDE settings
-/build/
-/build-*/
-/legacy-cpp/build/
 /target/
-/cmake-build-*/
-/out/
-/Testing/
-/CMakeUserPresets.json
-/.vs*/
-/.qtcreator/
-/CMakeLists.txt.user*
-/figma-images
-
-# Runtime logs; keep captured test fixtures
-*.log
-!/tests/fixtures/logs/**/*.log
-
-# Local environment files
-.env
-.env.*
+/legacy-cpp/build/
+/figma-images/
+/.vscode/
+/app/node_modules/
+/app/ui/dist/
+/app/gen/
