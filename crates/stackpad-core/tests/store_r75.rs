@@ -1,18 +1,27 @@
 use stackpad_core::model::{Command, DetectedStack, Instance, InstanceId, Project, ProjectId};
 use stackpad_core::store::{ProjectStore, StoreError};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+
+static TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "stackpad-r75-{}-{}",
+            "stackpad-r75-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&path).unwrap();
         Self(path)

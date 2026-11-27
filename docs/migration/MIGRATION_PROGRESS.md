@@ -184,3 +184,21 @@ R10.6 UI slice: Manual Red: the shipped entry had no IPC commands, saved rows, s
 R10.7: Native WebView2 captures first showed clipped project actions at 720×480 and Retry visible after a successful load. Fixed the hidden rule and aligned the populated table to the five-column Figma layout. Rebuilt and captured empty and populated states at 720×480, 1100×720, and 1440×900; actions and timestamps stayed visible, and Retry was absent. A long path was ellipsized at minimum size and a timestamp wrapped at normal size. Windows UI Automation verified instance-name search, cancelling Delete, Run/Stop with the compiled helper, and closing the app while the helper was active. Both processes exited. Ctrl+K focus and selection were checked in the frontend browser preview in R10.5; no native keystroke was sent during R10.7.
 
 R10 is complete and reviewed. See the [R10 phase review note](review-notes/R10-tauri-shell-projects.md). R11 requires separate approval.
+
+## R11 progress: Add project flow
+
+The maintainer approved R11 scope and a test-only baseline fix. Parallel `store_r75` runs failed in different tests while all 15 passed serially. A scratch reproduction confirmed that callers sharing a PID and timestamp generated the same directory name. The test helper now adds a process-local counter; all 192 baseline workspace tests passed with default parallelism.
+
+R11.1 Red: `cargo test -p stackpad-app --test add_project_draft --locked` failed with `E0432` because `detect_project` and `DraftStack` were missing.
+
+R11.1 Green: the app exposes editable detection drafts using the core detector, preserves command arguments, and returns an empty draft for a readable folder without runnable instances. Review follow-ups removed the panic on an unknown stack and verified safe error handling when Windows denies access to package metadata. Re-review approved. All 4 focused tests and 196 workspace tests passed, with formatting, strict Clippy, and `git diff --check` passing.
+
+R11.2 Red: native WebView2 showed the Add project button disabled and no route to a picker. Review follow-up reproduced a folder-required error incorrectly shown as a metadata-read failure in the frontend.
+
+R11.2 Green: added the approved Rust-only dialog pin, picker and editable setup screen. Native Windows UI Automation selected the monorepo, edited and deselected a row, verified the draft survived a locked metadata file, added a custom row, and returned to Projects. Picker cancellation and both frontend error messages passed. Re-review approved; workspace: 196 passed. Formatting, strict Clippy, locked Rust 1.90 all-target check, diff check, frontend and desktop release builds passed.
+
+R11.3 Red: the focused save tests failed to compile because `AppState::project_add` and `InstanceDraft::edited_command` were missing. The maintainer approved deselecting both rows in the no-selection test so its original assertion exercises the intended input. Review follow-ups reproduced a successful write that left the Add Project screen open, and a valid edited command with an empty argument that failed validation.
+
+R11.3 Green: validates selected rows inline and saves only those rows as metadata. Native WebView2 verified duplicate names blocked saving, a corrected draft saved and appeared in Projects, and a failed save preserved the draft and source file. Command tests preserve quoted paths, literal quotes, empty arguments and unedited detected arguments. All 8 focused tests passed. Final re-review approved.
+
+R11 is complete on `phase-r11-add-project`. Final verification: 204 workspace tests passed, none failed or ignored; formatting, strict Clippy, locked Rust 1.90 all-target check, diff check, and the release Tauri build passed. See the [R11 review note](review-notes/R11-add-project.md). R12 requires separate approval.
