@@ -123,108 +123,270 @@ fn run_project(path: PathBuf) -> i32 {
     #[cfg(windows)]
     {
         use stackpad_core::{
-            model::{Instance, InstanceId},
-            process::{self, ProcessEvent},
+            logstore::LogStore,
+            model::{InstanceId, InstanceState, Project, ProjectId},
+            process,
+            session::{Session, SessionEventData},
+            store::ProjectStore,
         };
-        use std::{collections::HashMap, io::Write, sync::mpsc};
+        use std::{
+            collections::{HashMap, HashSet},
+            io::Write,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
 
-        let drafts = match Detector.suggest_instances(&root) {
-            Ok(drafts) => drafts,
-            Err(error) => {
-                eprintln!("Detection failed: {error}");
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn console_handler(signal: u32) -> i32 {
+            if signal == 0 || signal == 1 {
+                INTERRUPTED.store(true, Ordering::Relaxed);
+                1
+            } else {
+                0
+            }
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        struct HandlerRegistration;
+        impl Drop for HandlerRegistration {
+            fn drop(&mut self) {
+                // SAFETY: unregister the same static callback installed by this command.
+                unsafe { SetConsoleCtrlHandler(Some(console_handler), 0) };
+            }
+        }
+
+        let appdata = match env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => {
+                eprintln!("APPDATA is required");
                 return 1;
             }
         };
-        if drafts.is_empty() {
-            eprintln!("No runnable project drafts found");
-            return 1;
-        }
-
-        let mut counts = HashMap::new();
-        for draft in &drafts {
-            *counts.entry(draft.name.clone()).or_insert(0usize) += 1;
-        }
-        let mut instances = Vec::with_capacity(drafts.len());
-        let mut labels = HashMap::new();
-        for (index, draft) in drafts.into_iter().enumerate() {
-            let label = if counts.get(&draft.name).copied().unwrap_or(1) == 1 {
-                draft.name.clone()
-            } else {
-                let relative = draft
-                    .working_dir
-                    .strip_prefix(&root)
-                    .unwrap_or(&draft.working_dir);
-                format!("{} ({})", draft.name, path_text(relative))
-            };
-            let id = match InstanceId::new(format!("cli-run-project-{index}")) {
-                Ok(id) => id,
+        let mut store = ProjectStore::open(appdata.join("stackpad").join("projects.json"));
+        let saved = match store.list() {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("Could not read saved projects: {error}");
+                return 1;
+            }
+        };
+        let identity = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let saved_ids = saved
+            .iter()
+            .map(|summary| summary.project.id.clone())
+            .collect::<Vec<_>>();
+        let mut project = saved.into_iter().find_map(|summary| {
+            let saved_root = summary.project.root.canonicalize().ok()?;
+            (saved_root == identity).then_some(summary.project)
+        });
+        if project.is_none() {
+            let drafts = match Detector.suggest_instances(&root) {
+                Ok(drafts) => drafts,
                 Err(error) => {
-                    eprintln!("Cannot create run instance: {error}");
+                    eprintln!("Detection failed: {error}");
                     return 1;
                 }
             };
-            labels.insert(id.clone(), label);
-            instances.push(Instance {
-                id,
-                name: draft.name,
-                working_dir: draft.working_dir,
-                stack: draft.stack,
-                command: draft.command,
-                flags: Vec::new(),
-                environment: Default::default(),
-                manual_url: None,
-            });
-        }
-
-        let backend = process::make_windows_backend();
-        let (events, received) = mpsc::channel();
-        let mut handles = Vec::new();
-        let mut failed = false;
-        for instance in &instances {
-            match backend.start(instance, events.clone()) {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    failed = true;
-                    let label = labels.get(&instance.id).map_or("unknown", String::as_str);
-                    eprintln!("[{label}] Could not start command: {error}");
-                }
+            if drafts.is_empty() {
+                eprintln!("No runnable project drafts found");
+                return 1;
             }
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let unique_id = || {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                format!("cli-{now:x}-{:x}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
+            };
+            let project_id = loop {
+                let id = match ProjectId::new(unique_id()) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        eprintln!("Cannot create project ID: {error}");
+                        return 1;
+                    }
+                };
+                if !saved_ids.iter().any(|saved_id| saved_id == &id) {
+                    break id;
+                }
+            };
+            let mut instances = Vec::with_capacity(drafts.len());
+            for draft in drafts {
+                let id = match InstanceId::new(unique_id()) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        eprintln!("Cannot create instance ID: {error}");
+                        return 1;
+                    }
+                };
+                instances.push(stackpad_core::model::Instance {
+                    id,
+                    name: draft.name,
+                    working_dir: draft.working_dir,
+                    stack: draft.stack,
+                    command: draft.command,
+                    flags: Vec::new(),
+                    environment: Default::default(),
+                    manual_url: None,
+                });
+            }
+            let fresh = Project {
+                id: project_id,
+                name: root
+                    .file_name()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_text(&root)),
+                root: identity.clone(),
+                instances,
+                last_run: None,
+            };
+            if let Err(error) = store.add_metadata(&fresh) {
+                eprintln!("Could not save project metadata: {error}");
+                return 1;
+            }
+            project = Some(fresh);
         }
-        drop(events);
-        let mut completed = 0;
-        while completed < handles.len() {
-            match received.recv() {
-                Ok(ProcessEvent::Line { instance_id, line }) => {
-                    let label = labels.get(&instance_id).map_or("unknown", String::as_str);
-                    let result = match line.stream {
+        let Some(project) = project else {
+            eprintln!("Could not load or create project");
+            return 1;
+        };
+        if project.instances.is_empty() {
+            eprintln!("No runnable project drafts found");
+            return 1;
+        }
+        let mut counts = HashMap::new();
+        for instance in &project.instances {
+            *counts.entry(instance.name.clone()).or_insert(0usize) += 1;
+        }
+        let labels = project
+            .instances
+            .iter()
+            .map(|instance| {
+                let label = if counts.get(&instance.name).copied().unwrap_or(1) == 1 {
+                    instance.name.clone()
+                } else {
+                    let canonical_working_dir = instance
+                        .working_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| instance.working_dir.clone());
+                    let relative = canonical_working_dir
+                        .strip_prefix(&identity)
+                        .unwrap_or(&canonical_working_dir);
+                    format!("{} ({})", instance.name, path_text(relative))
+                };
+                (instance.id.clone(), label)
+            })
+            .collect::<HashMap<_, _>>();
+        let logs = LogStore::new(appdata.join("stackpad").join("logs"));
+        let backend = process::make_windows_backend();
+        let (sender, receiver) = mpsc::channel();
+        let mut session = Session::new(project, backend.as_ref(), &logs, &mut store, sender);
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        // SAFETY: callback is static, thread-safe, and only sets an atomic flag.
+        // CREATE_NEW_PROCESS_GROUP can inherit Ctrl+C disabled; explicitly re-enable it.
+        if !unsafe {
+            SetConsoleCtrlHandler(None, 0) != 0
+                && SetConsoleCtrlHandler(Some(console_handler), 1) != 0
+        } {
+            eprintln!("Could not register console control handler");
+            return 1;
+        }
+        let _handler = HandlerRegistration;
+        let mut failed = session.run_all().is_err();
+        let mut terminal = HashSet::new();
+        fn forward_event(
+            event: stackpad_core::session::SessionEvent,
+            labels: &HashMap<InstanceId, String>,
+            terminal: &mut HashSet<InstanceId>,
+            failed: &mut bool,
+        ) {
+            let Some(label) = labels.get(&event.instance_id) else {
+                return;
+            };
+            match event.data {
+                SessionEventData::Log(line) => {
+                    let result = match line.line.stream {
                         stackpad_core::model::OutputStream::Stdout => {
-                            write!(std::io::stdout(), "[{label}] {}\r\n", line.text)
+                            write!(std::io::stdout(), "[{label}] {}\r\n", line.line.text)
                                 .and_then(|()| std::io::stdout().flush())
                         }
                         stackpad_core::model::OutputStream::Stderr => {
-                            write!(std::io::stderr(), "[{label}] {}\r\n", line.text)
+                            write!(std::io::stderr(), "[{label}] {}\r\n", line.line.text)
                                 .and_then(|()| std::io::stderr().flush())
                         }
                     };
-                    if let Err(error) = result {
-                        failed = true;
-                        eprintln!("Output forwarding failed: {error}");
+                    if result.is_err() {
+                        *failed = true;
+                        eprintln!("Output forwarding failed");
+                    }
+                    if line.save_error.is_some() {
+                        eprintln!("[{label}] Warning: could not save log");
                     }
                 }
-                Ok(ProcessEvent::Exited { exit, .. }) => {
-                    completed += 1;
-                    if exit.code != 0 {
-                        failed = true;
+                SessionEventData::LogOpenWarning(_) => {
+                    eprintln!("[{label}] Warning: could not open log");
+                }
+                SessionEventData::Status(status) => {
+                    let state = status.state();
+                    if matches!(
+                        state,
+                        InstanceState::Exited | InstanceState::Failed | InstanceState::Stopped
+                    ) {
+                        terminal.insert(event.instance_id);
+                    }
+                    if state == InstanceState::Failed {
+                        *failed = true;
+                        if status.exit().is_none() {
+                            eprintln!("[{label}] Could not start command: launch failed");
+                        }
                     }
                 }
-                Err(error) => {
-                    failed = true;
-                    eprintln!("Process event channel failed before exit: {error}");
-                    break;
-                }
+                SessionEventData::Urls(_) => {}
             }
         }
-        if failed { 1 } else { 0 }
+
+        loop {
+            if INTERRUPTED.load(Ordering::Relaxed) {
+                let stop_failed = session.stop_all().is_err();
+                drop(session);
+                while let Ok(event) = receiver.recv() {
+                    forward_event(event, &labels, &mut terminal, &mut failed);
+                }
+                return if stop_failed { 1 } else { 130 };
+            }
+            if terminal.len() == labels.len() {
+                break;
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => forward_event(event, &labels, &mut terminal, &mut failed),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    failed = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        drop(session);
+        while let Ok(event) = receiver.recv() {
+            forward_event(event, &labels, &mut terminal, &mut failed);
+        }
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            130
+        } else if failed {
+            1
+        } else {
+            0
+        }
     }
 }
 

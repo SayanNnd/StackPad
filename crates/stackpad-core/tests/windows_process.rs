@@ -80,6 +80,84 @@ fn receive_exit(
     }
 }
 
+fn metrics_instance(
+    id: &str,
+    helper: std::path::PathBuf,
+    mode: &str,
+    cwd: &std::path::Path,
+) -> model::Instance {
+    model::Instance {
+        id: model::InstanceId::new(id.into()).unwrap(),
+        name: id.into(),
+        working_dir: cwd.to_owned(),
+        stack: model::DetectedStack::Unknown,
+        command: model::Command {
+            executable: helper,
+            args: vec![mode.into()],
+        },
+        flags: Vec::new(),
+        environment: BTreeMap::new(),
+        manual_url: None,
+    }
+}
+
+fn receive_child_pid(
+    received: &mpsc::Receiver<process::ProcessEvent>,
+    instance_id: &model::InstanceId,
+) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::Line {
+                instance_id: received_id,
+                line,
+            }) => {
+                assert_eq!(&received_id, instance_id);
+                if let Ok(pid) = line.text.parse::<u32>() {
+                    return pid;
+                }
+            }
+            Ok(process::ProcessEvent::Exited { exit, .. }) => {
+                panic!("helper exited before reporting child PID: {exit:?}")
+            }
+            Err(error) => panic!("helper did not report child PID before deadline: {error}"),
+        }
+    }
+}
+
+fn receive_child_pids(
+    received: &mpsc::Receiver<process::ProcessEvent>,
+    instance_id: &model::InstanceId,
+    expected: usize,
+) -> Vec<u32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pids = Vec::with_capacity(expected);
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::Line {
+                instance_id: received_id,
+                line,
+            }) => {
+                assert_eq!(&received_id, instance_id);
+                if let Some(count) = line.text.strip_prefix("ready=") {
+                    assert_eq!(count.parse::<usize>().unwrap(), expected);
+                    assert_eq!(pids.len(), expected, "helper readiness follows all PIDs");
+                    return pids;
+                }
+                pids.push(
+                    line.text
+                        .parse()
+                        .unwrap_or_else(|_| panic!("expected child PID line, got {:?}", line.text)),
+                );
+            }
+            Ok(process::ProcessEvent::Exited { exit, .. }) => {
+                panic!("helper exited before reporting all child PIDs: {exit:?}")
+            }
+            Err(error) => panic!("helper did not report child PIDs before deadline: {error}"),
+        }
+    }
+}
+
 struct HostConsole([*mut std::ffi::c_void; 3]);
 
 impl HostConsole {
@@ -116,6 +194,173 @@ impl Drop for ChildGuard {
 #[test]
 fn windows_backend_factory_returns_public_trait_object() {
     let _: Box<dyn process::ProcessBackend> = process::make_windows_backend();
+}
+
+#[test]
+fn windows_backend_samples_job_working_set_and_cpu_including_child() {
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let cwd = std::env::temp_dir().join(format!("stackpad-metrics-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+    let backend = process::make_windows_backend();
+    let (events, received) = mpsc::channel();
+    let memory_run = backend
+        .start(
+            &metrics_instance(
+                "metrics-memory",
+                helper.clone(),
+                "spawn-memory-grandchild",
+                &cwd,
+            ),
+            events,
+        )
+        .expect("start memory child");
+    let memory_id = model::InstanceId::new("metrics-memory".into()).unwrap();
+    let _memory_child_pid = receive_child_pid(&received, &memory_id);
+    let first = backend
+        .sample_metrics(&*memory_run)
+        .expect("first metrics sample");
+    assert_eq!(first.cpu_percent, None, "first CPU sample has no interval");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut memory_sample = first;
+    while memory_sample.working_set_bytes < 48 * 1024 * 1024 && Instant::now() < deadline {
+        memory_sample = backend
+            .sample_metrics(&*memory_run)
+            .expect("sample live memory child");
+        std::thread::yield_now();
+    }
+    assert!(
+        memory_sample.working_set_bytes >= 48 * 1024 * 1024,
+        "job working set must include committed child memory, got {} bytes",
+        memory_sample.working_set_bytes
+    );
+    let mut next = None;
+    while next.is_none() && Instant::now() < deadline {
+        let sample = backend
+            .sample_metrics(&*memory_run)
+            .expect("sample live job CPU");
+        next = sample
+            .cpu_percent
+            .map(|cpu| (cpu, sample.working_set_bytes));
+        std::thread::yield_now();
+    }
+    let (cpu, working_set) = next.expect("next CPU sample before deadline");
+    assert!((0.0..=100.0).contains(&cpu), "CPU percentage {cpu}");
+    assert!(working_set >= 48 * 1024 * 1024);
+    backend.stop(&*memory_run).expect("stop memory child");
+    assert!(matches!(
+        backend.sample_metrics(&*memory_run),
+        Err(process::ProcessError::RunEnded)
+    ));
+
+    let foreign_backend = process::make_windows_backend();
+    let (foreign_events, foreign_received) = mpsc::channel();
+    let foreign = foreign_backend
+        .start(
+            &metrics_instance("metrics-foreign", helper, "spawn-memory-grandchild", &cwd),
+            foreign_events,
+        )
+        .expect("start foreign run");
+    let foreign_id = model::InstanceId::new("metrics-foreign".into()).unwrap();
+    receive_child_pid(&foreign_received, &foreign_id);
+    assert!(matches!(
+        backend.sample_metrics(&*foreign),
+        Err(process::ProcessError::InvalidRunToken)
+    ));
+    foreign_backend.stop(&*foreign).expect("stop foreign run");
+    std::fs::remove_dir_all(cwd).expect("remove working directory");
+}
+
+#[test]
+fn windows_backend_lists_and_samples_jobs_with_more_than_64_processes() {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
+        },
+    };
+
+    struct ChildHandles(Vec<*mut std::ffi::c_void>);
+    impl Drop for ChildHandles {
+        fn drop(&mut self) {
+            for handle in self.0.drain(..) {
+                // SAFETY: each handle was returned by OpenProcess in this test and is closed once.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+    }
+
+    let helper = helper_exe();
+    assert!(
+        helper.is_file(),
+        "build stackpad-testhelper before this test"
+    );
+    let cwd = std::env::temp_dir().join(format!("stackpad-many-metrics-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).expect("create working directory");
+    let backend = process::make_windows_backend();
+    let id = model::InstanceId::new("metrics-many".into()).unwrap();
+    let (events, received) = mpsc::channel();
+    let run = backend
+        .start(
+            &metrics_instance("metrics-many", helper, "spawn-many-memory-children", &cwd),
+            events,
+        )
+        .expect("start helper with more than 64 children");
+    let pids = receive_child_pids(&received, &id, 70);
+    assert!(pids.len() > 64);
+
+    let handles = ChildHandles(
+        pids.iter()
+            .map(|&pid| {
+                // SAFETY: helper reported a live child PID; request only memory-query access.
+                let handle =
+                    unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+                assert!(!handle.is_null(), "open helper child {pid}");
+                handle
+            })
+            .collect(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut child_working_set = vec![0_u64; handles.0.len()];
+    while Instant::now() < deadline && child_working_set.contains(&0) {
+        for (working_set, &handle) in child_working_set.iter_mut().zip(&handles.0) {
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: handle is live and counters is writable with its size declared.
+            if unsafe {
+                GetProcessMemoryInfo(
+                    handle,
+                    &mut counters,
+                    std::mem::size_of_val(&counters) as u32,
+                )
+            } != 0
+            {
+                *working_set = counters.WorkingSetSize as u64;
+            }
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        child_working_set.iter().all(|&bytes| bytes > 0),
+        "all 70 children must become queryable before deadline"
+    );
+    let expected_child_bytes: u64 = child_working_set.iter().sum();
+    let metrics = backend
+        .sample_metrics(&*run)
+        .expect("metrics query must handle a job containing more than 64 processes");
+    assert!(
+        metrics.working_set_bytes >= expected_child_bytes,
+        "job working set {} omits child memory; measured child sum is {expected_child_bytes}",
+        metrics.working_set_bytes
+    );
+    backend.stop(&*run).expect("stop job with 70 children");
+    std::fs::remove_dir_all(cwd).expect("remove working directory");
 }
 
 #[test]

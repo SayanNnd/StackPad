@@ -22,8 +22,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_HANDLE,
-        ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-        SetHandleInformation, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
     System::{
@@ -35,17 +35,19 @@ use windows_sys::Win32::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject,
         },
         Pipes::CreatePipe,
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
             GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
-            WaitForSingleObject,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+            ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -101,6 +103,7 @@ struct WindowsRun {
     forced_stop: Arc<AtomicBool>,
     report_exit: Arc<AtomicBool>,
     completion_error: Arc<Mutex<Option<i32>>>,
+    metrics_sample: Mutex<Option<(Instant, i64)>>,
 }
 
 struct ReaderGroup(Mutex<Vec<JoinHandle<()>>>);
@@ -227,8 +230,27 @@ impl ProcessBackend for WindowsBackend {
     fn stop_all(&self) -> Result<(), ProcessError> {
         self.stop_all_with(terminate_run)
     }
-    fn sample_metrics(&self, _run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
-        Err(ProcessError::MetricsUnavailable)
+    fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
+        let key = (run as *const dyn ProcessHandle as *const ()) as usize;
+        let owned = {
+            let registry = self
+                .runs
+                .lock()
+                .map_err(|_| ProcessError::MetricsUnavailable)?;
+            let Some((weak, stopped)) = registry.get(&key) else {
+                return Err(ProcessError::InvalidRunToken);
+            };
+            if *stopped {
+                return Err(ProcessError::RunEnded);
+            }
+            weak.upgrade().ok_or(ProcessError::RunEnded)?
+        };
+        if matches!(root_running(&owned), Ok(false))
+            || matches!(job_active_processes(&owned), Ok(0))
+        {
+            return Err(ProcessError::RunEnded);
+        }
+        sample_job_metrics(&owned)
     }
 }
 
@@ -360,6 +382,182 @@ fn job_active_processes_handle(job: HANDLE) -> Result<u32, ProcessError> {
         )));
     }
     Ok(info.ActiveProcesses)
+}
+
+fn sample_job_metrics(run: &WindowsRun) -> Result<ProcessMetrics, ProcessError> {
+    let job = run.job.as_raw_handle() as HANDLE;
+    let accounting = query_job_accounting(job)?;
+    let working_set_bytes = job_working_set(job)?;
+    let now = Instant::now();
+    let cpu_percent = match run.metrics_sample.lock() {
+        Ok(mut previous) => {
+            let value = previous.as_ref().and_then(|(at, cpu_100ns)| {
+                let elapsed = now.duration_since(*at).as_secs_f64();
+                let cpu_delta = accounting
+                    .TotalUserTime
+                    .saturating_add(accounting.TotalKernelTime)
+                    .saturating_sub(*cpu_100ns)
+                    .max(0);
+                (elapsed > 0.0).then(|| {
+                    ((cpu_delta as f64 / 10_000_000.0)
+                        / elapsed
+                        / std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1) as f64
+                        * 100.0)
+                        .clamp(0.0, 100.0)
+                })
+            });
+            *previous = Some((
+                now,
+                accounting
+                    .TotalUserTime
+                    .saturating_add(accounting.TotalKernelTime),
+            ));
+            value
+        }
+        Err(_) => return Err(ProcessError::MetricsUnavailable),
+    };
+    Ok(ProcessMetrics {
+        cpu_percent,
+        working_set_bytes,
+    })
+}
+
+fn query_job_accounting(
+    job: HANDLE,
+) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, ProcessError> {
+    // SAFETY: zero is a valid initial state for this output structure.
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: caller owns a live job handle and info is writable, correctly sized output storage.
+    if unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as _,
+            std::mem::size_of_val(&info) as u32,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(ProcessError::MetricsUnavailable);
+    }
+    Ok(info)
+}
+
+fn job_working_set(job: HANDLE) -> Result<u64, ProcessError> {
+    let mut capacity = 64_usize;
+    loop {
+        let slots = capacity
+            .checked_add(2)
+            .ok_or(ProcessError::MetricsUnavailable)?;
+        let bytes = slots
+            .checked_mul(std::mem::size_of::<usize>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(ProcessError::MetricsUnavailable)?;
+        // usize storage provides the alignment required by the variable-length PID-list structure.
+        let mut storage = vec![0_usize; slots];
+        // SAFETY: storage is suitably aligned, writable, and large enough for its header and PID slots.
+        let list = unsafe { &mut *(storage.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+        list.NumberOfAssignedProcesses =
+            u32::try_from(capacity).map_err(|_| ProcessError::MetricsUnavailable)?;
+        // SAFETY: job is live; list points to writable storage with its declared byte size.
+        if unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                list as *mut _ as _,
+                bytes,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            // SAFETY: capture GetLastError immediately after the failed query.
+            let error = unsafe { GetLastError() };
+            if error != ERROR_MORE_DATA {
+                return Err(ProcessError::MetricsUnavailable);
+            }
+            capacity = (capacity
+                .checked_mul(2)
+                .ok_or(ProcessError::MetricsUnavailable)?)
+            .max(list.NumberOfAssignedProcesses as usize);
+            continue;
+        }
+        let assigned = list.NumberOfAssignedProcesses as usize;
+        if assigned > capacity {
+            capacity = assigned;
+            continue;
+        }
+
+        let list_count = list.NumberOfProcessIdsInList as usize;
+        if list_count > capacity {
+            capacity = list_count;
+            continue;
+        }
+        // SAFETY: the queried count is bounded by the allocated PID slots in storage.
+        let process_ids =
+            unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), list_count) };
+        let mut total = 0_u64;
+        for &pid in process_ids {
+            // SAFETY: pid came from the live job's process list; this requests read/query access only.
+            let process =
+                unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid as u32) };
+            if process.is_null() {
+                // INVALID_PARAMETER means the listed process exited before it could be opened.
+                // Other failures (including access denied) make this total incomplete.
+                // SAFETY: capture GetLastError immediately after OpenProcess failed.
+                if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                    continue;
+                }
+                return Err(ProcessError::MetricsUnavailable);
+            }
+            // SAFETY: OpenProcess returned a uniquely owned live handle.
+            let process = unsafe { OwnedHandle::from_raw_handle(process as _) };
+            let mut in_job = 0;
+            // SAFETY: both handles are live and in_job is writable output storage.
+            if unsafe { IsProcessInJob(process.as_raw_handle() as HANDLE, job, &mut in_job) } == 0 {
+                // The process may have exited after the PID list was queried.
+                // SAFETY: capture GetLastError immediately after IsProcessInJob failed.
+                if matches!(
+                    unsafe { GetLastError() },
+                    ERROR_INVALID_HANDLE | ERROR_INVALID_PARAMETER
+                ) {
+                    continue;
+                }
+                return Err(ProcessError::MetricsUnavailable);
+            }
+            if in_job == 0 {
+                // The PID may have been reused after the listed process exited.
+                continue;
+            }
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: process is live; counters is writable and its cb declares its size.
+            if unsafe {
+                GetProcessMemoryInfo(
+                    process.as_raw_handle() as HANDLE,
+                    &mut counters,
+                    std::mem::size_of_val(&counters) as u32,
+                )
+            } != 0
+            {
+                total = total.saturating_add(counters.WorkingSetSize as u64);
+            } else {
+                // An exited process can disappear between membership validation and sampling.
+                // Other failures mean the whole-job working set cannot be reported accurately.
+                // SAFETY: capture GetLastError immediately after GetProcessMemoryInfo failed.
+                if !matches!(
+                    unsafe { GetLastError() },
+                    ERROR_INVALID_HANDLE | ERROR_INVALID_PARAMETER
+                ) {
+                    return Err(ProcessError::MetricsUnavailable);
+                }
+            }
+        }
+        return Ok(total);
+    }
 }
 
 static CONSOLE_OPERATION_LOCK: Mutex<()> = Mutex::new(());
@@ -930,6 +1128,7 @@ where
         forced_stop,
         report_exit,
         completion_error,
+        metrics_sample: Mutex::new(None),
     })
 }
 

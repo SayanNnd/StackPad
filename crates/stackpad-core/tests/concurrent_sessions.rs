@@ -88,6 +88,7 @@ fn receive_log_lines(
 struct FakeBackend {
     events: RunRegistry,
     active: Mutex<BTreeSet<String>>,
+    started_instances: Mutex<Vec<Instance>>,
     fail_start: Mutex<BTreeSet<String>>,
     fail_stop: Mutex<BTreeSet<String>>,
     stop_exit: Mutex<BTreeMap<String, ProcessExit>>,
@@ -100,6 +101,10 @@ impl ProcessBackend for FakeBackend {
         events: mpsc::Sender<ProcessEvent>,
     ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
         let id = instance.id.as_str().to_owned();
+        self.started_instances
+            .lock()
+            .unwrap()
+            .push(instance.clone());
         if self.fail_start.lock().unwrap().remove(&id) {
             return Err(ProcessError::Launch(std::io::Error::other(
                 "injected failure",
@@ -189,12 +194,227 @@ impl ProcessBackend for FakeBackend {
     }
 }
 
+fn saved_session_store(directory: &TemporaryLogDirectory, project: &Project) -> ProjectStore {
+    let mut store = ProjectStore::open(directory.0.join("projects.json"));
+    store.unlock("synthetic-session-passphrase").unwrap();
+    store.add(project).unwrap();
+    store
+}
+
+fn stored_instance(store: &ProjectStore, id: &InstanceId) -> Instance {
+    store
+        .list_unlocked()
+        .unwrap()
+        .into_iter()
+        .find(|project| project.id.as_str() == "status-project")
+        .unwrap()
+        .instances
+        .into_iter()
+        .find(|instance| &instance.id == id)
+        .unwrap()
+}
+
+#[test]
+fn instance_edits_persist_and_apply_to_the_next_start_only() {
+    let temp = TemporaryLogDirectory::new();
+    let mut original = instance("server", "server", "5173");
+    original.flags = vec!["--first".into()];
+    original.environment.insert("MODE".into(), "first".into());
+    let id = original.id.clone();
+    let project = session_project("server");
+    let persisted_project = session_project_with_instances(vec![original.clone()]);
+    let mut store = saved_session_store(&temp, &persisted_project);
+    let backend = FakeBackend::default();
+    let logs = LogStore::new(temp.0.join("logs"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+
+    session.start(&id).unwrap();
+    receive_status_sequence(
+        &receiver,
+        &id,
+        &[InstanceState::Starting, InstanceState::Running],
+    );
+    assert_eq!(
+        backend.started_instances.lock().unwrap()[0].flags,
+        ["--first"]
+    );
+    assert!(backend.started_instances.lock().unwrap()[0].environment["MODE"] == "first");
+
+    let mut changed = original;
+    changed.flags = vec!["--second".into(), "--strict".into()];
+    changed.environment.insert("MODE".into(), "second".into());
+    session.update_instance(changed).unwrap();
+    assert_eq!(
+        backend.started_instances.lock().unwrap()[0].flags,
+        ["--first"]
+    );
+    assert!(backend.started_instances.lock().unwrap()[0].environment["MODE"] == "first");
+
+    session.restart(&id).unwrap();
+    receive_status_sequence(
+        &receiver,
+        &id,
+        &[
+            InstanceState::Stopped,
+            InstanceState::Starting,
+            InstanceState::Running,
+        ],
+    );
+    {
+        let started = backend.started_instances.lock().unwrap();
+        assert_eq!(started[1].flags, ["--second", "--strict"]);
+        assert!(started[1].environment["MODE"] == "second");
+    }
+    drop(session);
+
+    let mut reopened = ProjectStore::open(temp.0.join("projects.json"));
+    reopened.unlock("synthetic-session-passphrase").unwrap();
+    assert_eq!(
+        stored_instance(&reopened, &id).flags,
+        ["--second", "--strict"]
+    );
+    assert!(stored_instance(&reopened, &id).environment["MODE"] == "second");
+
+    let mut reloaded_project = session_project("server");
+    reloaded_project.instances[0] = stored_instance(&reopened, &id);
+    let (sender, _receiver) = mpsc::channel();
+    let mut reloaded = Session::new(reloaded_project, &backend, &logs, &mut reopened, sender);
+    reloaded.start(&id).unwrap();
+    let started = backend.started_instances.lock().unwrap();
+    assert_eq!(started[2].flags, ["--second", "--strict"]);
+    assert!(started[2].environment["MODE"] == "second");
+}
+
+#[test]
+fn locked_vault_blocks_only_instances_with_saved_overrides() {
+    let temp = TemporaryLogDirectory::new();
+    let mut secret = instance("secret", "secret", "5173");
+    secret
+        .environment
+        .insert("TOKEN".into(), "synthetic-value".into());
+    let plain = instance("plain", "plain", "6006");
+    let project = Project {
+        id: ProjectId::new("status-project".into()).unwrap(),
+        name: "Status project".into(),
+        root: PathBuf::from("fixtures/status-project"),
+        instances: vec![secret, plain],
+        last_run: None,
+    };
+    let mut store = saved_session_store(&temp, &project);
+    store.lock();
+    let backend = FakeBackend::default();
+    let logs = LogStore::new(temp.0.join("logs"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+
+    assert!(session.run_all().is_err());
+    let started = backend.started_instances.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].id.as_str(), "plain");
+    drop(started);
+    assert_eq!(
+        session
+            .status(&InstanceId::new("secret".into()).unwrap())
+            .unwrap()
+            .state(),
+        InstanceState::Failed
+    );
+    assert_eq!(
+        session
+            .status(&InstanceId::new("plain".into()).unwrap())
+            .unwrap()
+            .state(),
+        InstanceState::Running
+    );
+    let _ = receiver;
+}
+
+#[test]
+fn failed_instance_edit_keeps_session_and_store_settings_consistent() {
+    let temp = TemporaryLogDirectory::new();
+    let mut original = instance("server", "server", "5173");
+    original.flags = vec!["--original".into()];
+    original
+        .environment
+        .insert("MODE".into(), "original".into());
+    let id = original.id.clone();
+    let project = session_project("server");
+    let persisted_project = session_project_with_instances(vec![original.clone()]);
+    let mut store = saved_session_store(&temp, &persisted_project);
+    let backend = FakeBackend::default();
+    let logs = LogStore::new(temp.0.join("logs"));
+    let (sender, _receiver) = mpsc::channel();
+    store.lock();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+
+    let mut changed = original.clone();
+    changed.flags = vec!["--rejected".into()];
+    changed.environment.insert("MODE".into(), "rejected".into());
+    assert!(session.update_instance(changed).is_err());
+
+    drop(session);
+    store.unlock("synthetic-session-passphrase").unwrap();
+    let persisted_project = store.list_unlocked().unwrap().remove(0);
+    let (sender, _receiver) = mpsc::channel();
+    let mut session = Session::new(persisted_project, &backend, &logs, &mut store, sender);
+    session.start(&id).unwrap();
+    let started = backend.started_instances.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].flags, ["--original"]);
+    assert!(started[0].environment["MODE"] == "original");
+    drop(started);
+    drop(session);
+    assert_eq!(stored_instance(&store, &id).flags, ["--original"]);
+    assert!(stored_instance(&store, &id).environment["MODE"] == "original");
+}
+
+#[test]
+fn store_read_failure_fails_start_without_launching_process() {
+    let temp = TemporaryLogDirectory::new();
+    let project = session_project("server");
+    let mut store = saved_session_store(&temp, &project);
+    let backend = FakeBackend::default();
+    let logs = LogStore::new(temp.0.join("logs"));
+    let (sender, _receiver) = mpsc::channel();
+    let id = project.instances[0].id.clone();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+
+    fs::write(temp.0.join("projects.json"), b"{").unwrap();
+
+    assert!(session.start(&id).is_err());
+    assert_eq!(session.status(&id).unwrap().state(), InstanceState::Failed);
+    assert!(backend.started_instances.lock().unwrap().is_empty());
+}
+
+#[test]
+fn add_instance_is_persisted_before_it_is_exposed_as_idle() {
+    let temp = TemporaryLogDirectory::new();
+    let project = session_project("server");
+    let mut store = saved_session_store(&temp, &session_project_with_instances(Vec::new()));
+    let backend = FakeBackend::default();
+    let logs = LogStore::new(temp.0.join("logs"));
+    let (sender, _receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    let added = instance("added", "added", "6006");
+    let id = added.id.clone();
+
+    session.add_instance(added).unwrap();
+    assert_eq!(session.status(&id).unwrap().state(), InstanceState::Idle);
+    drop(session);
+    assert_eq!(stored_instance(&store, &id).id, id);
+}
+
 fn session_project(id: &str) -> Project {
+    session_project_with_instances(vec![instance(id, id, "5173")])
+}
+
+fn session_project_with_instances(instances: Vec<Instance>) -> Project {
     Project {
         id: ProjectId::new("status-project".into()).unwrap(),
         name: "Status project".into(),
         root: PathBuf::from("fixtures/status-project"),
-        instances: vec![instance(id, id, "5173")],
+        instances,
         last_run: None,
     }
 }
@@ -391,6 +611,49 @@ fn concurrent_instances_keep_event_attribution_and_per_instance_order() {
         logs_by_instance.get("storybook"),
         Some(&vec!["storybook dev server".to_owned()]),
         "storybook output remains attributed to storybook"
+    );
+}
+
+#[test]
+fn session_metrics_are_sampled_while_running_and_absent_after_exit() {
+    let instance = instance("metrics", "metrics", "5173");
+    let id = instance.id.clone();
+    let project = Project {
+        id: ProjectId::new("metrics-project".into()).unwrap(),
+        name: "Metrics".into(),
+        root: PathBuf::from("fixtures/metrics"),
+        instances: vec![instance],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let (_temp_logs, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("metrics-projects.json"));
+    let (sender, _receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+
+    assert!(
+        session.metrics(&id).is_none(),
+        "idle instance has no metrics"
+    );
+    session.start(&id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let metrics = loop {
+        if let Some(metrics) = session.metrics(&id) {
+            break metrics;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "active instance metrics not sampled"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(metrics.cpu_percent, Some(0.0));
+    assert_eq!(metrics.working_set_bytes, 1024);
+
+    session.stop(&id).unwrap();
+    assert!(
+        session.metrics(&id).is_none(),
+        "exited instance must not retain sampled metrics"
     );
 }
 
@@ -909,6 +1172,167 @@ fn invalid_operations_preserve_status_and_exit_details() {
         receiver.try_recv().is_err(),
         "terminal stop emits no status"
     );
+}
+
+#[test]
+fn stop_all_stops_each_instance_and_restart_relaunches_only_requested_instance() {
+    let backend = FakeBackend::default();
+    let project = Project {
+        id: ProjectId::new("lifecycle-project".into()).unwrap(),
+        name: "Lifecycle project".into(),
+        root: PathBuf::from("fixtures/lifecycle-project"),
+        instances: vec![
+            instance("frontend", "frontend", "5173"),
+            instance("storybook", "storybook", "6006"),
+        ],
+        last_run: None,
+    };
+    let (_temp_logs, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    let frontend = InstanceId::new("frontend".into()).unwrap();
+    let storybook = InstanceId::new("storybook".into()).unwrap();
+
+    session.run_all().unwrap();
+    receive_status_sequence(
+        &receiver,
+        &frontend,
+        &[InstanceState::Starting, InstanceState::Running],
+    );
+    receive_status_sequence(
+        &receiver,
+        &storybook,
+        &[InstanceState::Starting, InstanceState::Running],
+    );
+    session.stop_all().unwrap();
+    receive_status(&receiver, &frontend, InstanceState::Stopped);
+    receive_status(&receiver, &storybook, InstanceState::Stopped);
+    assert_eq!(backend.active.lock().unwrap().len(), 0);
+
+    session.restart(&frontend).unwrap();
+    receive_status_sequence(
+        &receiver,
+        &frontend,
+        &[InstanceState::Starting, InstanceState::Running],
+    );
+    assert_eq!(
+        session.status(&frontend).unwrap().state(),
+        InstanceState::Running
+    );
+    assert_eq!(
+        session.status(&storybook).unwrap().state(),
+        InstanceState::Stopped
+    );
+    assert_eq!(
+        *backend.active.lock().unwrap(),
+        BTreeSet::from(["frontend".to_owned()])
+    );
+}
+
+#[test]
+fn url_events_are_attributed_to_the_run_that_emitted_each_url() {
+    let backend = FakeBackend::default();
+    let project = Project {
+        id: ProjectId::new("url-project".into()).unwrap(),
+        name: "URL project".into(),
+        root: PathBuf::from("fixtures/url-project"),
+        instances: vec![
+            instance("frontend", "frontend", "5173"),
+            instance("storybook", "storybook", "6006"),
+        ],
+        last_run: None,
+    };
+    let (_temp_logs, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    let frontend = InstanceId::new("frontend".into()).unwrap();
+    let storybook = InstanceId::new("storybook".into()).unwrap();
+    session.run_all().unwrap();
+
+    for (id, text) in [
+        (&frontend, "Local: http://localhost:5173/"),
+        (&storybook, "Local: http://localhost:6006/"),
+    ] {
+        backend.emit(
+            id.as_str(),
+            ProcessEvent::Line {
+                instance_id: id.clone(),
+                line: LogLine {
+                    stream: OutputStream::Stdout,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+
+    let mut urls = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while urls.len() < 2 {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected URL events before timeout");
+        if let SessionEventData::Urls(value) = event.data {
+            urls.insert(event.instance_id.as_str().to_owned(), value);
+        }
+    }
+    assert_eq!(
+        urls["frontend"].browser.as_deref(),
+        Some("http://localhost:5173/")
+    );
+    assert_eq!(
+        urls["storybook"].browser.as_deref(),
+        Some("http://localhost:6006/")
+    );
+}
+
+#[test]
+fn log_open_failure_warns_but_keeps_launch_and_live_output() {
+    let backend = FakeBackend::default();
+    let temp = TemporaryLogDirectory::new();
+    let blocked_root = temp.0.join("not-a-directory");
+    fs::write(&blocked_root, "file blocks log directory creation").unwrap();
+    let logs = LogStore::new(blocked_root.join("logs"));
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let id = InstanceId::new("server".into()).unwrap();
+    let mut session = Session::new(
+        session_project("server"),
+        &backend,
+        &logs,
+        &mut store,
+        sender,
+    );
+
+    session.start(&id).unwrap();
+    backend.emit(
+        "server",
+        ProcessEvent::Line {
+            instance_id: id.clone(),
+            line: LogLine {
+                stream: OutputStream::Stdout,
+                text: "still live".into(),
+            },
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut warned = false;
+    let mut live_output = false;
+    while !(warned && live_output) {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected log-open warning and live output");
+        assert_eq!(event.instance_id, id);
+        match event.data {
+            SessionEventData::LogOpenWarning(_) => warned = true,
+            SessionEventData::Log(log) if log.line.text == "still live" => live_output = true,
+            _ => {}
+        }
+    }
+    assert_eq!(session.status(&id).unwrap().state(), InstanceState::Running);
+    assert!(session.log_path(&id).is_none());
 }
 
 #[test]

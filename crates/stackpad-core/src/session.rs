@@ -6,7 +6,7 @@ use crate::{
     },
     process::{ProcessBackend, ProcessEvent, ProcessHandle},
     store::ProjectStore,
-    urlscan::InstanceUrls,
+    urlscan::{InstanceUrls, UrlScanner},
 };
 use std::{
     collections::BTreeMap,
@@ -131,12 +131,57 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn saved_instance(&self, id: &InstanceId) -> Result<Option<Instance>, SessionError> {
+        let store = &*self._services.1;
+        let summaries = store.list().map_err(|_| SessionError::Unsupported)?;
+        let Some(summary) = summaries
+            .into_iter()
+            .find(|summary| summary.project.id == self.project.id)
+        else {
+            return Ok(None);
+        };
+        if !summary
+            .project
+            .instances
+            .iter()
+            .any(|instance| &instance.id == id)
+        {
+            return Err(SessionError::Unsupported);
+        }
+        if store.is_unlocked() {
+            let projects = store
+                .list_unlocked()
+                .map_err(|_| SessionError::Unsupported)?;
+            let project = projects
+                .into_iter()
+                .find(|project| project.id == self.project.id)
+                .ok_or(SessionError::Unsupported)?;
+            return project
+                .instances
+                .into_iter()
+                .find(|instance| &instance.id == id)
+                .map(Some)
+                .ok_or(SessionError::Unsupported);
+        }
+        if summary.has_saved_overrides.get(id).copied().unwrap_or(true) {
+            return Err(SessionError::Unsupported);
+        }
+        summary
+            .project
+            .instances
+            .into_iter()
+            .find(|instance| &instance.id == id)
+            .map(Some)
+            .ok_or(SessionError::Unsupported)
+    }
+
     pub fn start(&mut self, id: &InstanceId) -> Result<(), SessionError> {
         let instance = self
             .project
             .instances
             .iter()
             .find(|instance| &instance.id == id)
+            .cloned()
             .ok_or(SessionError::Unsupported)?;
         let Some(status) = self.statuses.get(id) else {
             return Err(SessionError::Unsupported);
@@ -169,6 +214,17 @@ impl<'a> Session<'a> {
         }
         self.statuses.insert(id.clone(), starting);
         self.emit_status(id);
+        let instance = match self.saved_instance(id) {
+            Ok(Some(instance)) => instance,
+            Ok(None) => instance,
+            Err(error) => {
+                if let Some(status) = self.statuses.get(id) {
+                    let _ = status.transition(InstanceState::Failed, None);
+                }
+                self.emit_status(id);
+                return Err(error);
+            }
+        };
         self.log_paths.remove(id);
         let (mut log, open_error) = match self._services.0.open(&self.project.id, id) {
             Ok(log) => {
@@ -184,7 +240,7 @@ impl<'a> Session<'a> {
             });
         }
         let (sender, receiver) = mpsc::channel();
-        let handle = match self.backend.start(instance, sender) {
+        let handle = match self.backend.start(&instance, sender) {
             Ok(handle) => handle,
             Err(_) => {
                 if let Some(status) = self.statuses.get(id) {
@@ -213,8 +269,10 @@ impl<'a> Session<'a> {
             .filter(|value| !value.is_empty())
             .cloned()
             .collect();
+        let manual_url = instance.manual_url.clone();
         let drain = thread::spawn(move || {
             let mut log = log.take();
+            let mut urls = UrlScanner::new(manual_url);
             while let Ok(event) = receiver.recv() {
                 match event {
                     ProcessEvent::Line { mut line, .. } => {
@@ -226,6 +284,13 @@ impl<'a> Session<'a> {
                             }
                             Some(Ok(())) | None => None,
                         };
+                        let url_event = urls.scan(&line.text).filter(|found| {
+                            !found.browser.as_ref().is_some_and(|url| {
+                                secrets.iter().any(|secret| url.contains(secret))
+                            }) && !found.expo.as_ref().is_some_and(|url| {
+                                secrets.iter().any(|secret| url.contains(secret))
+                            })
+                        });
                         let _ = events.send(SessionEvent {
                             instance_id: instance_id.clone(),
                             data: SessionEventData::Log(SessionLogLine {
@@ -234,6 +299,12 @@ impl<'a> Session<'a> {
                                 save_error,
                             }),
                         });
+                        if let Some(found) = url_event {
+                            let _ = events.send(SessionEvent {
+                                instance_id: instance_id.clone(),
+                                data: SessionEventData::Urls(found),
+                            });
+                        }
                     }
                     ProcessEvent::Exited { exit, .. } => {
                         let state = if exit.cause == crate::model::ProcessExitCause::RequestedStop {
@@ -319,7 +390,16 @@ impl<'a> Session<'a> {
     }
 
     pub fn stop_all(&mut self) -> Result<(), SessionError> {
-        Err(SessionError::Unsupported)
+        let ids: Vec<_> = self.runs.keys().cloned().collect();
+        let mut first_error = None;
+        for id in ids {
+            if let Err(error) = self.stop(&id)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn stop_runs(&mut self) -> Result<(), SessionError> {
@@ -340,14 +420,96 @@ impl<'a> Session<'a> {
     }
 
     pub fn restart(&mut self, id: &InstanceId) -> Result<(), SessionError> {
-        let _ = id;
-        Err(SessionError::Unsupported)
+        self.stop(id)?;
+        self.start(id)
     }
-    pub fn add_instance(&mut self, _: Instance) -> Result<(), SessionError> {
-        Err(SessionError::Unsupported)
+    pub fn add_instance(&mut self, instance: Instance) -> Result<(), SessionError> {
+        if self.statuses.contains_key(&instance.id) {
+            return Err(SessionError::Unsupported);
+        }
+        let store = &mut *self._services.1;
+        let summaries = store.list().map_err(|_| SessionError::Unsupported)?;
+        let saved = summaries
+            .iter()
+            .any(|summary| summary.project.id == self.project.id);
+        if saved {
+            if store.is_unlocked() {
+                let mut projects = store
+                    .list_unlocked()
+                    .map_err(|_| SessionError::Unsupported)?;
+                let project = projects
+                    .iter_mut()
+                    .find(|project| project.id == self.project.id)
+                    .ok_or(SessionError::Unsupported)?;
+                project.instances.push(instance.clone());
+                store
+                    .update(project)
+                    .map_err(|_| SessionError::Unsupported)?;
+            } else {
+                store
+                    .add_instance_metadata(&self.project.id, &instance)
+                    .map_err(|_| SessionError::Unsupported)?;
+            }
+        }
+        self.project.instances.push(instance.clone());
+        self.statuses
+            .insert(instance.id, InstanceStatus::new(InstanceState::Idle));
+        Ok(())
     }
-    pub fn update_instance(&mut self, _: Instance) -> Result<(), SessionError> {
-        Err(SessionError::Unsupported)
+    pub fn update_instance(&mut self, instance: Instance) -> Result<(), SessionError> {
+        if !self.statuses.contains_key(&instance.id) {
+            return Err(SessionError::Unsupported);
+        }
+        let store = &mut *self._services.1;
+        let summaries = store.list().map_err(|_| SessionError::Unsupported)?;
+        let saved = summaries
+            .iter()
+            .any(|summary| summary.project.id == self.project.id);
+        if saved {
+            let mut projects = if store.is_unlocked() {
+                store
+                    .list_unlocked()
+                    .map_err(|_| SessionError::Unsupported)?
+            } else {
+                if !instance.environment.is_empty() {
+                    return Err(SessionError::Unsupported);
+                }
+                summaries
+                    .into_iter()
+                    .map(|summary| summary.project)
+                    .collect()
+            };
+            let project = projects
+                .iter_mut()
+                .find(|project| project.id == self.project.id)
+                .ok_or(SessionError::Unsupported)?;
+            let target = project
+                .instances
+                .iter_mut()
+                .find(|current| current.id == instance.id)
+                .ok_or(SessionError::Unsupported)?;
+            *target = instance.clone();
+            if store.is_unlocked() {
+                store
+                    .update(project)
+                    .map_err(|_| SessionError::Unsupported)?;
+            } else {
+                store
+                    .update_metadata(project)
+                    .map_err(|_| SessionError::Unsupported)?;
+            }
+        }
+        if let Some(target) = self
+            .project
+            .instances
+            .iter_mut()
+            .find(|current| current.id == instance.id)
+        {
+            *target = instance;
+        } else {
+            return Err(SessionError::Unsupported);
+        }
+        Ok(())
     }
     pub fn status(&self, id: &InstanceId) -> Option<&InstanceStatus> {
         self.statuses.get(id)
@@ -356,8 +518,11 @@ impl<'a> Session<'a> {
         self.log_paths.get(id).map(PathBuf::as_path)
     }
     pub fn metrics(&self, id: &InstanceId) -> Option<ProcessMetrics> {
-        let _ = id;
-        None
+        if self.statuses.get(id)?.state() != InstanceState::Running {
+            return None;
+        }
+        let run = self.runs.get(id)?;
+        self.backend.sample_metrics(run.handle.as_ref()).ok()
     }
 }
 

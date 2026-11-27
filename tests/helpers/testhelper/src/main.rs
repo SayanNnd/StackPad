@@ -787,8 +787,55 @@ fn main() {
             }
         }
         #[cfg(windows)]
+        [_, command] if command == "spawn-many-memory-children" => {
+            use std::io::Write;
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            const CHILD_COUNT: usize = 70;
+            let result = (|| -> std::io::Result<()> {
+                let mut children = Vec::with_capacity(CHILD_COUNT);
+                let stdout = std::io::stdout();
+                let mut stdout = stdout.lock();
+                for _ in 0..CHILD_COUNT {
+                    let child = process::Command::new(std::env::current_exe()?)
+                        .arg("--small-memory-child")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()?;
+                    writeln!(stdout, "{}", child.id())?;
+                    children.push(child);
+                }
+                writeln!(stdout, "ready={CHILD_COUNT}")?;
+                stdout.flush()?;
+                for child in &mut children {
+                    let status = child.wait()?;
+                    if !status.success() {
+                        process::exit(1);
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                process::exit(1);
+            }
+        }
+        #[cfg(windows)]
         [_, command] if command == "--memory-child" => {
             let mut memory = vec![0u8; 64 * 1024 * 1024];
+            for page in memory.iter_mut().step_by(4096) {
+                *page = 1;
+            }
+            std::hint::black_box(&memory);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::hint::black_box(memory);
+        }
+        #[cfg(windows)]
+        [_, command] if command == "--small-memory-child" => {
+            let mut memory = vec![0u8; 2 * 1024 * 1024];
             for page in memory.iter_mut().step_by(4096) {
                 *page = 1;
             }
