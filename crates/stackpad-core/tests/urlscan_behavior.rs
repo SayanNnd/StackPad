@@ -91,7 +91,7 @@ fn nested_url_text_does_not_create_a_false_local_match() {
 }
 
 #[test]
-fn url_boundaries_follow_legacy_bytewise_ascii_behavior() {
+fn url_boundaries_use_ascii_byte_matching() {
     let mut utf8_prefix = UrlScanner::new(None);
     assert!(utf8_prefix.scan("éhttp://localhost:3000/").is_some());
     assert_eq!(
@@ -230,7 +230,7 @@ fn invalid_urls_do_not_leak_labels_to_later_valid_urls() {
 }
 
 #[test]
-fn label_and_url_tokens_require_legacy_boundaries() {
+fn label_and_url_tokens_require_ascii_boundaries() {
     let mut scanner = UrlScanner::new(None);
     assert!(
         scanner

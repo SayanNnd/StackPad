@@ -92,7 +92,7 @@ fn reads_synthetic_schema1_metadata_and_redacts_vault_values() {
 }
 
 #[test]
-fn writes_legacy_schema1_metadata_and_lists_it_without_unlocking() {
+fn writes_schema1_metadata_and_lists_it_without_unlocking() {
     let path = TempFile::new();
     let expected: serde_json::Value = serde_json::from_str(
         r#"{"schemaVersion":1,"vault":null,"projects":[{"metadata":{
@@ -310,7 +310,7 @@ fn pre_epoch_metadata_timestamp_round_trips() {
 #[test]
 fn fractional_timestamps_serialize_to_floor_epoch_seconds() {
     let path = TempFile::new();
-    // Legacy lastRun is whole epoch seconds; fractional values floor to that second.
+    // Schema-1 lastRun uses whole epoch seconds; fractional values floor to that second.
     let positive = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_999);
     let mut store = ProjectStore::open(path.0.clone());
     store
@@ -345,7 +345,7 @@ fn oversized_store_read_is_rejected_without_rewrite() {
 }
 
 #[test]
-fn ciphertext_at_legacy_hex_limit_is_accepted_and_one_byte_over_is_rejected() {
+fn ciphertext_at_schema1_hex_limit_is_accepted_and_one_byte_over_is_rejected() {
     const MAX_CIPHER_HEX_BYTES: usize = 32 * 1024 * 1024;
     for (cipher_len, accepted) in [
         (MAX_CIPHER_HEX_BYTES, true),

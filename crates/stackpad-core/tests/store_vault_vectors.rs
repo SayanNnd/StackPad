@@ -24,8 +24,8 @@ impl Drop for TempFile {
 }
 
 #[test]
-fn reads_fixed_legacy_cpp_vault_locked_and_unlocked() {
-    const FIXTURE: &str = include_str!("fixtures/r7_cpp_vault_v1.json");
+fn reads_fixed_schema1_vault_locked_and_unlocked() {
+    const FIXTURE: &str = include_str!("fixtures/vault_schema1_reference.json");
     const PASSPHRASE: &str = "synthetic-r7-passphrase";
     let path = TempFile::new();
     fs::write(&path.0, FIXTURE).unwrap();
@@ -63,8 +63,8 @@ fn reads_fixed_legacy_cpp_vault_locked_and_unlocked() {
 }
 
 #[test]
-fn fixed_legacy_cpp_verifier_rejects_wrong_passphrase_without_rewrite() {
-    const FIXTURE: &str = include_str!("fixtures/r7_cpp_vault_v1.json");
+fn fixed_schema1_verifier_rejects_wrong_passphrase_without_rewrite() {
+    const FIXTURE: &str = include_str!("fixtures/vault_schema1_reference.json");
     let path = TempFile::new();
     fs::write(&path.0, FIXTURE).unwrap();
     let before = fs::read(&path.0).unwrap();
@@ -80,7 +80,7 @@ fn fixed_legacy_cpp_verifier_rejects_wrong_passphrase_without_rewrite() {
 
 #[test]
 fn unlocked_reader_rejects_changed_salt_without_rewriting_source() {
-    const FIXTURE: &str = include_str!("fixtures/r7_cpp_vault_v1.json");
+    const FIXTURE: &str = include_str!("fixtures/vault_schema1_reference.json");
     let path = TempFile::new();
     fs::write(&path.0, FIXTURE).unwrap();
     let mut store = ProjectStore::open(path.0.clone());
@@ -100,7 +100,7 @@ fn unlocked_reader_rejects_changed_salt_without_rewriting_source() {
 
 #[test]
 fn initialized_reader_rejects_replaced_null_vault_without_rewriting_source() {
-    const FIXTURE: &str = include_str!("fixtures/r7_cpp_vault_v1.json");
+    const FIXTURE: &str = include_str!("fixtures/vault_schema1_reference.json");
     let path = TempFile::new();
     fs::write(&path.0, FIXTURE).unwrap();
     let mut store = ProjectStore::open(path.0.clone());

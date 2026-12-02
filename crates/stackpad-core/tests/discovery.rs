@@ -88,7 +88,7 @@ fn discovery_is_breadth_first_with_sorted_siblings() {
 }
 
 #[test]
-fn skips_each_legacy_excluded_directory_name() {
+fn skips_each_excluded_directory_name() {
     let temp = TempDirectory::new();
     let excluded = [
         ".git",

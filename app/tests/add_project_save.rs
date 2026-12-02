@@ -195,7 +195,7 @@ fn edited_command_preserves_empty_argument_and_escaped_quotes() {
     let state = app(&temp);
     let id = state
         .project_add(&draft(folder, vec![row]))
-        .expect("Qt-compatible quoted command should parse");
+        .expect("quoted command should parse");
     let listed = ProjectStore::open(temp.path().join("projects.json"))
         .list()
         .unwrap();

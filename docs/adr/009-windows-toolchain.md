@@ -1,7 +1,7 @@
 # ADR-009: Windows build toolchain
 
-Use MSVC v143 from Visual Studio 2022 or Build Tools 2022, targeting x64, with CMake 3.28 or newer and Ninja. Install Qt through the Qt Online Installer. Use the matching **MSVC 2022 64-bit** kit, with Qt 6.11 as the minimum and 6.11.3 as the initial reference version.
+Use stable Rust 2024 (MSRV 1.90) and Cargo on `x86_64-pc-windows-msvc`. Use MSVC v143 and a Windows SDK from Visual Studio 2022 or Build Tools 2022 for native linking.
 
-MSVC fits the Windows-first process and debugging work. The prebuilt Qt kit avoids building Qt from source. Neither decision constrains the Linux compiler: keep Win32 code in the Windows backend and compiler flags scoped to the toolchain.
+The desktop app uses Tauri v2 with the Microsoft Edge WebView2 Runtime. Node.js and npm build the TypeScript/HTML/CSS frontend with Vite. Core and CLI builds require neither Node.js nor WebView2. Windows-specific process code stays behind `ProcessBackend`, leaving the Linux toolchain open.
 
-Qt is only needed for the GUI and its tests. The Windows installer packages the Qt runtime and provisions the Visual C++ Redistributable; users do not need developer tools.
+Packaging will provision required runtimes so users can run StackPad without developer tools. See [README.md](../../README.md) for setup and build commands.

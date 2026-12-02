@@ -4,7 +4,6 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use serde_json::{Value, json};
-use std::fs;
 use zeroize::Zeroizing;
 
 const PASSPHRASE: &[u8] = b"synthetic-r7-passphrase";
@@ -62,11 +61,11 @@ fn record(
 }
 
 #[test]
-fn rust_crypto_matches_legacy_vector_and_writes_cpp_reader_artifact() {
+fn schema1_crypto_matches_reference_vectors() {
     let fixture: Value =
-        serde_json::from_str(include_str!("fixtures/r7_cpp_vault_v1.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/vault_schema1_reference.json")).unwrap();
 
-    // The C++ literal length includes embedded NULs but excludes its final terminator.
+    // The AAD prefix includes embedded NULs and ends with one NUL.
     let associated_data = aad(PROJECT_ID, INSTANCE_ID);
     assert_eq!(PREFIX.len(), 24);
     assert_eq!(associated_data.len(), 61);
@@ -89,15 +88,15 @@ fn rust_crypto_matches_legacy_vector_and_writes_cpp_reader_artifact() {
     assert_eq!(fixture["vault"]["salt"], hex(&SALT));
 
     let cipher = XChaCha20Poly1305::new((&*key).into());
-    let legacy_verifier = record(&cipher, VERIFIER, VERIFIER_AAD, &nonce(0));
-    assert_eq!(fixture["vault"]["verifier"], legacy_verifier);
-    let legacy_environment = record(&cipher, ENV_PLAINTEXT, &associated_data, &nonce(24));
+    let reference_verifier = record(&cipher, VERIFIER, VERIFIER_AAD, &nonce(0));
+    assert_eq!(fixture["vault"]["verifier"], reference_verifier);
+    let reference_environment = record(&cipher, ENV_PLAINTEXT, &associated_data, &nonce(24));
     assert_eq!(
         fixture["projects"][0]["environments"][INSTANCE_ID],
-        legacy_environment
+        reference_environment
     );
 
-    // Unique fixed reverse-vector nonces; deterministic entropy remains test-local.
+    // Fixed nonces for the second document; deterministic entropy remains test-local.
     let verifier = record(&cipher, VERIFIER, VERIFIER_AAD, &nonce(64));
     let environment = record(&cipher, ENV_PLAINTEXT, &associated_data, &nonce(88));
     let document = json!({
@@ -169,10 +168,6 @@ fn rust_crypto_matches_legacy_vector_and_writes_cpp_reader_artifact() {
             .unwrap(),
         ENV_PLAINTEXT
     );
-
-    if let Some(artifact) = std::env::var_os("STACKPAD_R7_VECTOR_OUTPUT") {
-        fs::write(artifact, serde_json::to_vec(&document).unwrap()).unwrap();
-    }
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {

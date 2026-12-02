@@ -73,7 +73,7 @@ impl Drop for TempDirectory {
 }
 
 #[test]
-fn simultaneous_lockfiles_follow_legacy_precedence() {
+fn simultaneous_lockfiles_follow_defined_precedence() {
     let temp = TempDirectory::new();
     for lockfile in [
         "package-lock.json",

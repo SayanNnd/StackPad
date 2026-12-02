@@ -269,7 +269,7 @@ fn exit_returns_the_requested_code_without_output() {
 }
 
 #[test]
-fn invalid_numeric_arguments_match_legacy_error() {
+fn invalid_numeric_arguments_report_specific_errors() {
     for args in [
         &["print-lines", "bad"][..],
         &["print-lines", "-1"][..],
@@ -288,7 +288,7 @@ fn invalid_numeric_arguments_match_legacy_error() {
 }
 
 #[test]
-fn unknown_or_missing_arguments_match_legacy_error() {
+fn unknown_or_missing_arguments_report_specific_errors() {
     for args in [
         &[][..],
         &["unknown"][..],

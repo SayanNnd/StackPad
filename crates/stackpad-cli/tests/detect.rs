@@ -46,7 +46,7 @@ fn assert_success(path: &Path, expected: &str) {
 }
 
 #[test]
-fn vite_detect_output_matches_legacy_cli() {
+fn vite_detect_output_matches_cli_contract() {
     let path = fixture("vite-react");
     let path_text = path.to_string_lossy().replace('\\', "/");
     assert_success(
