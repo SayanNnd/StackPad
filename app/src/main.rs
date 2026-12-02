@@ -52,6 +52,126 @@ async fn projects_list(
 }
 
 #[tauri::command]
+async fn project_detail(
+    project_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::ProjectDetail, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.project_detail(&project_id))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+            })
+        })
+}
+
+#[tauri::command]
+async fn instance_logs(
+    project_id: String,
+    instance_id: String,
+    search: String,
+    errors_only: bool,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<stackpad_app::InstanceLogLine>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.instance_logs(&project_id, &instance_id, &search, errors_only)
+    })
+    .await
+    .map_err(|_| log_error())?
+}
+
+fn log_error() -> stackpad_app::CommandError {
+    stackpad_app::CommandError {
+        code: "logs_unavailable".into(),
+        message: "Logs are temporarily unavailable.".into(),
+    }
+}
+
+#[tauri::command]
+async fn instance_log_available(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<bool, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state
+            .instance_log_path(&project_id, &instance_id)
+            .map(|path| path.is_some())
+    })
+    .await
+    .map_err(|_| log_error())?
+}
+
+#[tauri::command]
+async fn clear_instance_logs(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.clear_instance_logs(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| log_error())?
+}
+
+#[tauri::command]
+async fn open_instance_log(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = state
+            .instance_log_path(&project_id, &instance_id)?
+            .ok_or_else(log_error)?;
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| log_error())
+    })
+    .await
+    .map_err(|_| log_error())?
+}
+
+#[tauri::command]
+async fn instance_start(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.instance_start(&project_id, &instance_id))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "run_failed".into(),
+                message: "The project could not be started.".into(),
+            })
+        })
+}
+
+#[tauri::command]
+async fn instance_stop(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.instance_stop(&project_id, &instance_id))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "stop_failed".into(),
+                message: "The project could not be stopped. Retry the operation.".into(),
+            })
+        })
+}
+
+#[tauri::command]
 async fn add_project_pick_folder(
     window: tauri::WebviewWindow,
 ) -> Result<Option<stackpad_app::ProjectDraft>, stackpad_app::CommandError> {
@@ -202,6 +322,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             projects_list,
+            project_detail,
+            instance_logs,
+            instance_log_available,
+            clear_instance_logs,
+            open_instance_log,
+            instance_start,
+            instance_stop,
             add_project_pick_folder,
             project_add,
             project_run,

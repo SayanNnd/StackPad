@@ -3,9 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 
 type Row = { id: string; name: string; path: string; stackBadges: string[]; instanceNames: string[]; instanceCount: number; runningCount: number; status: string; lastRunUnixSeconds: number | null };
 type Snapshot = { projects: Row[]; totalCount: number; runningCount: number; cpuPercent: number; memoryBytes: number };
+type Detail = { id: string; name: string; path: string; status: string; uptimeSeconds: number | null; instances: { id: string; name: string; stack: string; command: string; state: string; metrics: { cpuPercent: number | null; workingSetBytes: number } | null; loopbackPort: number | null; exitCode: number | null }[] };
 type DraftStack = "unknown" | "node" | "vite" | "expo";
 type DraftInstance = { name: string; workingDir: string; executable: string; args: string[]; stack: DraftStack; selected: boolean; commandText: string };
 type ProjectDraft = { folder: string; instances: Omit<DraftInstance, "commandText">[] };
+const formatUptime = (seconds: number | null) => seconds === null ? "—" : seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
 const search = document.querySelector<HTMLInputElement>("#project-search")!;
 const region = document.querySelector<HTMLElement>("#projects-region")!;
 let snapshot: Snapshot | undefined, busy = false, dirty = false, loadFailed = false, liveUnavailable = false;
@@ -16,6 +18,193 @@ const retry = document.querySelector<HTMLButtonElement>("#retry-load")!;
 const shutdownError = document.querySelector<HTMLElement>("#shutdown-error")!;
 const privacyNote = document.querySelector<HTMLElement>(".privacy-note")!;
 const page = document.querySelector<HTMLElement>(".page")!;
+const detailPage = document.querySelector<HTMLElement>("#project-detail-page")!;
+const detailBack = document.querySelector<HTMLButtonElement>("#detail-back")!;
+let selectedProject: string | undefined, detailGeneration = 0, detailBusy = new Set<string>();
+let detail: Detail | undefined, detailRefreshBusy = false, detailDirty = false;
+let detailBulkBusy = false;
+type LogLine = { stream: string; timestamp: string; errorLooking: boolean; text: string };
+let selectedInstance: string | undefined, logGeneration = 0, logBusy = false, logDirty = false, logSnapshot = "";
+const logPanel = document.querySelector<HTMLElement>("#log-panel")!;
+const logSearch = document.querySelector<HTMLInputElement>("#log-search")!;
+const logErrors = document.querySelector<HTMLInputElement>("#log-errors")!;
+const logAuto = document.querySelector<HTMLInputElement>("#log-auto")!;
+const logOutput = document.querySelector<HTMLElement>("#log-output")!;
+const logError = document.querySelector<HTMLElement>("#log-error")!;
+const logOpen = document.querySelector<HTMLButtonElement>("#log-open")!;
+let logErrorSource: "load" | "action" | undefined;
+function setLogError(message: string, source: "load" | "action") {
+  if (source === "load" && logErrorSource === "action") return;
+  logErrorSource = source; logError.textContent = message; logError.hidden = false;
+}
+function clearLogError() { logErrorSource = undefined; logError.hidden = true; }
+async function refreshLogs() {
+  const projectId = selectedProject, instanceId = selectedInstance;
+  if (!projectId || !instanceId) return;
+  if (logBusy) { logDirty = true; return; }
+  logBusy = true;
+  const generation = logGeneration;
+  try {
+    const [lines, available] = await Promise.all([
+      invoke<LogLine[]>("instance_logs", { projectId, instanceId, search: logSearch.value, errorsOnly: logErrors.checked }),
+      invoke<boolean>("instance_log_available", { projectId, instanceId })
+    ]);
+    if (generation !== logGeneration) return;
+    logOpen.disabled = !available;
+    if (logErrorSource === "load") clearLogError();
+    const snapshot = JSON.stringify(lines);
+    if (snapshot === logSnapshot) return;
+    logSnapshot = snapshot;
+    const scrollTop = logOutput.scrollTop;
+    logOutput.replaceChildren(...lines.map(line => {
+      const row = document.createElement("div"); row.className = line.errorLooking ? "log-line log-line-error" : "log-line";
+      const timestamp = new Date(Number(line.timestamp));
+      row.append(text("time", Number.isNaN(timestamp.getTime()) ? line.timestamp : timestamp.toLocaleTimeString()), text("span", line.stream), text("span", line.text));
+      return row;
+    }));
+    if (!lines.length) logOutput.append(text("p", "No logs to display.", "log-empty"));
+    logOutput.scrollTop = logAuto.checked ? logOutput.scrollHeight : scrollTop;
+  } catch {
+    if (generation === logGeneration) setLogError("Could not load logs.", "load");
+  } finally {
+    logBusy = false;
+    if (logDirty) { logDirty = false; void refreshLogs(); }
+  }
+}
+function selectInstance(id: string) {
+  if (id === selectedInstance) return;
+  selectedInstance = id; ++logGeneration; logSnapshot = ""; logOpen.disabled = true; logOutput.replaceChildren(); clearLogError();
+  if (detail) { renderDetail(detail); void refreshLogs(); }
+}
+logSearch.oninput = () => { ++logGeneration; void refreshLogs(); };
+logErrors.onchange = () => { ++logGeneration; void refreshLogs(); };
+document.querySelector<HTMLButtonElement>("#log-clear")!.onclick = async () => {
+  const projectId = selectedProject, instanceId = selectedInstance;
+  if (!projectId || !instanceId) return;
+  ++logGeneration;
+  try { await invoke("clear_instance_logs", { projectId, instanceId }); if (selectedProject === projectId && selectedInstance === instanceId) { clearLogError(); void refreshLogs(); } }
+  catch { if (selectedProject === projectId && selectedInstance === instanceId) setLogError("Could not clear logs.", "action"); }
+};
+logOpen.onclick = async () => {
+  const projectId = selectedProject, instanceId = selectedInstance;
+  if (!projectId || !instanceId) return;
+  try { await invoke("open_instance_log", { projectId, instanceId }); if (selectedProject === projectId && selectedInstance === instanceId) clearLogError(); }
+  catch { if (selectedProject === projectId && selectedInstance === instanceId) setLogError("Could not open log file.", "action"); }
+};
+async function showDetail(id: string) {
+  const navigating = selectedProject !== id;
+  selectedProject = id;
+  if (navigating) {
+    ++detailGeneration; ++logGeneration; logSnapshot = ""; logOpen.disabled = true; detail = undefined; selectedInstance = undefined; logPanel.hidden = true; logOutput.replaceChildren(); clearLogError();
+    detailPage.hidden = false; page.classList.add("is-detail"); search.closest("label")!.hidden = false;
+    document.querySelector<HTMLElement>("#detail-error")!.hidden = true;
+    detailBack.focus();
+  }
+  if (detailRefreshBusy) { detailDirty = true; return; }
+  const generation = detailGeneration;
+  detailRefreshBusy = true;
+  try {
+    const result = await invoke<Detail>("project_detail", { projectId: id });
+    if (generation !== detailGeneration || selectedProject !== id) return;
+    detail = result;
+    if (!result.instances.some(item => item.id === selectedInstance)) selectedInstance = result.instances[0]?.id;
+    renderDetail(result); void refreshLogs();
+  } catch {
+    if (generation === detailGeneration) {
+      const error = document.querySelector<HTMLElement>("#detail-error")!;
+      error.textContent = detail ? "Could not refresh project details." : "Project details are unavailable.";
+      error.hidden = false;
+    }
+  } finally {
+    detailRefreshBusy = false;
+    if (detailDirty) {
+      detailDirty = false;
+      if (selectedProject) void showDetail(selectedProject);
+    }
+  }
+}
+function leaveDetail() {
+  const projectId = selectedProject;
+  ++detailGeneration; ++logGeneration; selectedProject = undefined; selectedInstance = undefined; detail = undefined; detailPage.hidden = true; logPanel.hidden = true;
+  page.classList.remove("is-detail"); search.closest("label")!.hidden = false; render();
+  const opener = region.querySelector<HTMLButtonElement>(`.project-open[data-project-id="${CSS.escape(projectId ?? "")}"]`);
+  (opener ?? document.querySelector<HTMLButtonElement>("#add-project"))?.focus();
+}
+function renderDetail(detail: Detail) {
+  const tableRegion = document.querySelector<HTMLElement>("#detail-instances")!;
+  const focused = document.activeElement instanceof HTMLButtonElement && tableRegion.contains(document.activeElement)
+    ? { label: document.activeElement.getAttribute("aria-label"), name: document.activeElement.classList.contains("log-select") ? document.activeElement.textContent : null } : null;
+  const title = document.querySelector<HTMLElement>("#detail-title")!;
+  title.textContent = detail.name;
+  document.querySelector<HTMLElement>("#detail-path")!.textContent = detail.path;
+  const status = document.querySelector<HTMLElement>("#detail-status")!;
+  status.textContent = detail.status; status.className = `status-pill status-${detail.status.toLowerCase()}`;
+  const runningNow = detail.instances.some(item => item.state === "running" || item.state === "starting");
+  const runAll = document.querySelector<HTMLButtonElement>("#detail-run-all")!;
+  const stopAll = document.querySelector<HTMLButtonElement>("#detail-stop-all")!;
+  runAll.hidden = runningNow;
+  stopAll.hidden = !runningNow;
+  runAll.disabled = detail.instances.length === 0 || detailBusy.size > 0 || detailBulkBusy || detail.status === "stopping";
+  stopAll.disabled = !runningNow || detailBusy.size > 0 || detailBulkBusy || detail.status === "stopping";
+  const running = detail.instances.filter(item => item.state === "running");
+  const cpu = running.reduce((sum, item) => sum + (item.metrics?.cpuPercent ?? 0), 0);
+  const memory = running.reduce((sum, item) => sum + (item.metrics?.workingSetBytes ?? 0), 0);
+  const stats = document.querySelector<HTMLElement>("#detail-stats")!;
+  stats.replaceChildren(...[
+    ["Instances", `${running.length} / ${detail.instances.length}`],
+    ["Uptime", formatUptime(detail.uptimeSeconds)],
+    ["CPU", running.some(item => item.metrics?.cpuPercent != null) ? `${cpu.toFixed(1)}%` : "—"],
+    ["Memory", running.some(item => item.metrics) ? `${(memory / 1048576).toFixed(1)} MiB` : "—"],
+  ].map(([label, value]) => { const card = document.createElement("article"); card.className = "project-card"; card.append(text("small", label!), text("strong", value!)); return card; }));
+  const table = document.createElement("table"); table.className = "project-table detail-table";
+  const head = document.createElement("tr");
+  for (const label of ["Instance", "Stack", "Command", "Port", "CPU", "Memory", "Actions"]) head.append(Object.assign(text("th", label), { scope: "col" }));
+  const thead = document.createElement("thead"); thead.append(head);
+  const body = document.createElement("tbody");
+  for (const item of detail.instances) {
+    const row = document.createElement("tr"); row.className = "selectable-row"; row.dataset.state = item.state.toLowerCase();
+    const select = document.createElement("button"); select.type = "button"; select.className = "log-select"; select.textContent = item.name;
+    select.title = item.name;
+    if (item.id === selectedInstance) select.setAttribute("aria-current", "true");
+    select.onclick = () => selectInstance(item.id);
+    row.onclick = event => {
+      if (event.target instanceof Element && !event.target.closest("button")) select.click();
+    };
+    const stateLabel = item.exitCode === null ? `${item.state[0]?.toUpperCase()}${item.state.slice(1)}` : `Exit ${item.exitCode}`;
+    const name = document.createElement("td");
+    const identity = document.createElement("div"); identity.className = "instance-identity";
+    identity.append(select, text("small", stateLabel, "instance-state"));
+    name.append(identity);
+    const stack = document.createElement("td"); stack.append(text("span", item.stack, "badge"));
+    row.append(name, stack, Object.assign(text("td", item.command, "detail-command"), { title: item.command }),
+      text("td", item.loopbackPort === null ? "—" : String(item.loopbackPort)),
+      text("td", item.metrics?.cpuPercent == null ? "—" : `${item.metrics.cpuPercent.toFixed(1)}%`),
+      text("td", item.metrics ? `${(item.metrics.workingSetBytes / 1048576).toFixed(1)} MiB` : "—"));
+    const actions = document.createElement("td"); const button = document.createElement("button");
+    button.className = "button button-secondary button-instance-action"; button.type = "button";
+    button.textContent = item.state === "running" || item.state === "starting" ? "Stop" : "Start";
+     button.disabled = detailBusy.has(item.id) || detailBulkBusy; button.setAttribute("aria-label", `${button.textContent} ${item.name}`);
+    button.onclick = async () => {
+      if (detailBusy.has(item.id)) return; detailBusy.add(item.id); renderDetail(detail);
+      try { await invoke(button.textContent === "Stop" ? "instance_stop" : "instance_start", { projectId: detail.id, instanceId: item.id }); }
+      catch { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = `Could not ${button.textContent!.toLowerCase()} ${item.name}.`; error.hidden = false; }
+      finally { detailBusy.delete(item.id); if (selectedProject === detail.id) void showDetail(detail.id); requestSnapshot(); }
+    };
+    actions.append(button); row.append(actions); body.append(row);
+  }
+  table.append(thead, body); tableRegion.replaceChildren(table);
+  if (focused) Array.from(tableRegion.querySelectorAll("button")).find(button =>
+    focused.label ? button.getAttribute("aria-label") === focused.label : button.classList.contains("log-select") && button.textContent === focused.name
+  )?.focus();
+  const selected = detail.instances.find(item => item.id === selectedInstance);
+  logPanel.hidden = !selected;
+  document.querySelector<HTMLElement>("#log-title")!.textContent = selected ? `${selected.name} logs` : "";
+  document.querySelector<HTMLElement>("#log-stack")!.textContent = selected?.stack ?? "";
+  const logStatus = document.querySelector<HTMLElement>("#log-status")!;
+  logStatus.hidden = selected?.state.toLowerCase() !== "failed";
+  logStatus.textContent = selected && !logStatus.hidden ? (selected.exitCode === null ? "Failed" : `Exit ${selected.exitCode}`) : "";
+  logStatus.className = `status-pill status-${selected?.state.toLowerCase() ?? "stopped"} log-status`;
+}
 const addPage = document.querySelector<HTMLElement>("#add-project-page")!;
 const addError = document.querySelector<HTMLElement>("#draft-error")!;
 const setupCards = document.querySelector<HTMLElement>("#setup-cards")!;
@@ -31,7 +220,7 @@ let addOpener: HTMLElement | null = null;
 function showAdd() {
   if (saving) return;
   draft = undefined; draftFields = {}; save.disabled = true; addError.hidden = true; pickerGeneration++;
-  page.classList.add("is-adding"); addPage.hidden = false; search.closest("label")!.hidden = true;
+  page.classList.add("is-adding"); addPage.hidden = false; search.closest("label")!.hidden = false;
   renderDraft();
   browse.disabled = picking; browse.textContent = picking ? "Opening…" : "Browse folder";
   (picking ? document.querySelector<HTMLButtonElement>("#add-cancel")! : browse).focus();
@@ -130,14 +319,6 @@ const requestSnapshot = () => {
       if (dirty) { dirty = false; requestSnapshot(); }
     });
 };
-function displayProjectPath(path: string) {
-  if (!/^(?:[a-z]:[\\/]|[\\/])/i.test(path)) return path;
-  const normalized = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-  const parts = normalized.split(/[\\/]+/).filter(Boolean);
-  const rootParts = /^[\\/]{2}/.test(normalized) ? 2 : /^[a-z]:/i.test(normalized) ? 1 : 0;
-  return parts.length > rootParts ? `.\\${parts.at(-1)}` : ".";
-}
-
 function render() {
   const focused = document.activeElement instanceof HTMLButtonElement ? document.activeElement.getAttribute("aria-label") : null;
   if (!snapshot) {
@@ -146,12 +327,12 @@ function render() {
     return;
   }
   const query = search.value.trim().toLocaleLowerCase();
-  const rows = snapshot.projects.filter(row => [row.name, row.path, displayProjectPath(row.path), ...row.instanceNames].some(value => value.toLocaleLowerCase().includes(query)));
+  const rows = snapshot.projects.filter(row => [row.name, row.path, ...row.instanceNames].some(value => value.toLocaleLowerCase().includes(query)));
   privacyNote.hidden = snapshot.totalCount === 0;
   region.className = rows.length ? "panel project-list" : "panel empty-panel";
   if (!rows.length) {
     const heading = snapshot.totalCount ? "No matching projects" : "No projects yet";
-    const message = snapshot.totalCount ? "Try a different project, path, or instance name." : "Choose a project folder to find the services you can run.";
+    const message = snapshot.totalCount ? "Try a different project, path, or instance name." : "Add a project folder to detect and run its development instances.";
     if (!snapshot.totalCount) {
       const content = document.createElement("div"); content.className = "empty-content";
       const icon = document.createElement("div"); icon.className = "empty-icon"; icon.setAttribute("aria-hidden", "true");
@@ -159,7 +340,7 @@ function render() {
       content.append(icon, text("h2", heading), text("p", message));
       const action = document.createElement("div"); action.className = "empty-action";
       const add = document.createElement("button"); add.className = "button button-primary button-empty"; add.type = "button"; add.textContent = "Add your first project"; add.onclick = () => { addOpener = add; showAdd(); };
-      action.append(add, text("p", "Supports Node, Vite, Expo, and custom commands."));
+      action.append(add, text("p", "Open a project to manage its instances and view logs."));
       content.append(action); region.replaceChildren(content);
     } else {
       const content = document.createElement("div"); content.className = "empty-content";
@@ -176,12 +357,20 @@ function render() {
     const thead = document.createElement("thead"); thead.append(head); const body = document.createElement("tbody");
     for (const row of rows) {
       const tr = document.createElement("tr");
+      tr.className = "selectable-row";
       const state = row.status.toLowerCase();
       tr.dataset.state = state;
       const project = document.createElement("td");
-      const path = text("small", displayProjectPath(row.path));
+      const path = text("small", row.path);
       path.title = row.path;
-      project.append(text("strong", row.name), path);
+      const open = document.createElement("button"); open.type = "button"; open.className = "text-button project-open"; open.setAttribute("aria-label", `Open ${row.name}`);
+      open.dataset.projectId = row.id;
+      open.textContent = row.name;
+      open.onclick = () => void showDetail(row.id);
+      tr.onclick = event => {
+        if (event.target instanceof Element && !event.target.closest("button")) open.click();
+      };
+      project.replaceChildren(open, path);
       tr.append(project);
       const badges = document.createElement("td");
       for (const badge of row.stackBadges) badges.append(text("span", badge, "badge"));
@@ -243,6 +432,27 @@ async function runAction(row: Row, command: string) {
 }
 retry.onclick = requestSnapshot;
 document.querySelector<HTMLButtonElement>("#add-project")!.onclick = event => { addOpener = event.currentTarget as HTMLElement; showAdd(); };
+detailBack.onclick = leaveDetail;
+document.querySelector<HTMLButtonElement>(".nav-item")!.onclick = () => {
+  if (!addPage.hidden) leaveAdd();
+  else if (!detailPage.hidden) leaveDetail();
+};
+document.querySelector<HTMLButtonElement>("#detail-run-all")!.onclick = async () => {
+  if (!selectedProject || detailBusy.size) return;
+  const projectId = selectedProject, generation = detailGeneration;
+  detailBulkBusy = true; renderDetail(detail!);
+  try { await invoke("project_run", { projectId }); }
+  catch { if (selectedProject === projectId && detailGeneration === generation) { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = "Could not start all project instances."; error.hidden = false; } }
+  finally { detailBulkBusy = false; if (selectedProject === projectId && detailGeneration === generation) void showDetail(projectId); requestSnapshot(); }
+};
+document.querySelector<HTMLButtonElement>("#detail-stop-all")!.onclick = async () => {
+  if (!selectedProject || detailBusy.size) return;
+  const projectId = selectedProject, generation = detailGeneration;
+  detailBulkBusy = true; renderDetail(detail!);
+  try { await invoke("project_stop", { projectId }); }
+  catch { if (selectedProject === projectId && detailGeneration === generation) { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = "Could not stop all project instances."; error.hidden = false; } }
+  finally { detailBulkBusy = false; if (selectedProject === projectId && detailGeneration === generation) void showDetail(projectId); requestSnapshot(); }
+};
 browse.onclick = () => void pickFolder();
 document.querySelector<HTMLButtonElement>("#add-cancel")!.onclick = () => leaveAdd();
 document.querySelector<HTMLButtonElement>("#add-back")!.onclick = () => leaveAdd();
@@ -278,9 +488,23 @@ void listen("stackpad://shutdown-error", () => { shutdownError.hidden = false; }
   shutdownError.hidden = false;
 });
 search.addEventListener("input", render);
-document.addEventListener("keydown", event => { if (event.ctrlKey && event.key.toLowerCase() === "k" && addPage.hidden) { event.preventDefault(); search.focus(); search.select(); } });
+window.setInterval(() => {
+  if (!addPage.hidden) return;
+  requestSnapshot();
+  if (selectedProject) {
+    if (detailRefreshBusy) detailDirty = true;
+    else void showDetail(selectedProject);
+  }
+}, 1500);
+document.addEventListener("keydown", event => { if (event.ctrlKey && event.key.toLowerCase() === "k") { event.preventDefault(); search.focus(); search.select(); } });
 document.addEventListener("keydown", event => { if (event.key === "Escape" && !addPage.hidden && !saving) leaveAdd(); });
-void listen("stackpad://app-event", requestSnapshot).then(() => requestSnapshot()).catch(() => {
+void listen("stackpad://app-event", () => {
+  requestSnapshot();
+  if (selectedProject) {
+    if (detailRefreshBusy) detailDirty = true;
+    else void showDetail(selectedProject);
+  }
+}).then(() => requestSnapshot()).catch(() => {
   liveUnavailable = true;
   if (busy) dirty = true;
   else requestSnapshot();

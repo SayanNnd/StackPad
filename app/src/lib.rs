@@ -11,7 +11,7 @@ use stackpad_core::{
     store::{ProjectStore, StoreError},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -20,7 +20,7 @@ use std::{
         mpsc::Receiver,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Serialize)]
@@ -33,6 +33,64 @@ pub struct ProjectsSnapshot {
     pub memory_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetail {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub status: ProjectStatus,
+    pub uptime_seconds: Option<u64>,
+    pub instances: Vec<InstanceDetail>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceDetail {
+    pub id: String,
+    pub name: String,
+    pub stack: String,
+    pub command: String,
+    #[serde(serialize_with = "serialize_instance_state")]
+    pub state: InstanceState,
+    #[serde(serialize_with = "serialize_optional_metrics")]
+    pub metrics: Option<ProcessMetrics>,
+    pub loopback_port: Option<u16>,
+    pub exit_code: Option<u32>,
+}
+
+fn serialize_instance_state<S>(state: &InstanceState, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(match state {
+        InstanceState::Idle => "idle",
+        InstanceState::Starting => "starting",
+        InstanceState::Running => "running",
+        InstanceState::Exited => "exited",
+        InstanceState::Failed => "failed",
+        InstanceState::Stopped => "stopped",
+    })
+}
+
+fn serialize_optional_metrics<S>(
+    metrics: &Option<ProcessMetrics>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match metrics {
+        Some(metrics) => {
+            use serde::ser::SerializeStruct;
+            let mut value = serializer.serialize_struct("ProcessMetrics", 2)?;
+            value.serialize_field("cpuPercent", &metrics.cpu_percent)?;
+            value.serialize_field("workingSetBytes", &metrics.working_set_bytes)?;
+            value.end()
+        }
+        None => serializer.serialize_none(),
+    }
+}
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRow {
@@ -219,10 +277,13 @@ pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
 
 enum WorkerCommand {
     Run(mpsc::Sender<Result<(), bool>>),
+    Start(InstanceId, mpsc::Sender<Result<(), bool>>),
+    StopInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
     Stop(mpsc::Sender<Result<(), ()>>),
     Shutdown(mpsc::Sender<Result<(), ()>>),
     Active(mpsc::Sender<bool>),
     Metrics(mpsc::Sender<BTreeMap<String, ProcessMetrics>>),
+    LogPath(InstanceId, mpsc::Sender<Option<PathBuf>>),
 }
 
 struct Worker {
@@ -233,7 +294,54 @@ struct Worker {
 struct WorkerView {
     states: BTreeMap<String, InstanceState>,
     metrics: BTreeMap<String, ProcessMetrics>,
+    ports: BTreeMap<String, u16>,
+    exits: BTreeMap<String, u32>,
+    logs: BTreeMap<String, InstanceLogBuffer>,
     stopping: bool,
+    running_since: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceLogLine {
+    pub stream: String,
+    pub timestamp: String,
+    pub error_looking: bool,
+    pub text: String,
+}
+
+const MAX_INSTANCE_LOG_LINES: usize = 2_000;
+const MAX_INSTANCE_LOG_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct InstanceLogBuffer {
+    lines: VecDeque<InstanceLogLine>,
+    text_bytes: usize,
+}
+
+impl InstanceLogBuffer {
+    fn push(&mut self, line: InstanceLogLine) {
+        let bytes = line.text.len();
+        if bytes > MAX_INSTANCE_LOG_BYTES {
+            return;
+        }
+        self.lines.push_back(line);
+        self.text_bytes += bytes;
+        while self.lines.len() > MAX_INSTANCE_LOG_LINES || self.text_bytes > MAX_INSTANCE_LOG_BYTES
+        {
+            let Some(oldest) = self.lines.pop_front() else {
+                break;
+            };
+            self.text_bytes -= oldest.text.len();
+        }
+    }
+}
+
+fn epoch_millis() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis())
+        .to_string()
 }
 
 pub struct AppState {
@@ -348,6 +456,68 @@ impl AppState {
             running_count: total_running,
             cpu_percent: cpu,
             memory_bytes: memory,
+        })
+    }
+
+    pub fn project_detail(&self, id: &str) -> Result<ProjectDetail, CommandError> {
+        self.refresh_metrics();
+        let project_id =
+            ProjectId::new(id.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&project_id)?;
+        let views = self
+            .views
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let view = views.get(id);
+        let instances = project
+            .instances
+            .iter()
+            .map(|instance| {
+                let state = view
+                    .and_then(|v| v.states.get(instance.id.as_str()))
+                    .copied()
+                    .unwrap_or(InstanceState::Idle);
+                let state = if state == InstanceState::Stopped {
+                    InstanceState::Idle
+                } else {
+                    state
+                };
+                InstanceDetail {
+                    id: instance.id.to_string(),
+                    name: instance.name.clone(),
+                    stack: stack_label(instance.stack).unwrap_or("Unknown").to_owned(),
+                    command: std::iter::once(
+                        instance.command.executable.to_string_lossy().into_owned(),
+                    )
+                    .chain(instance.command.args.iter().cloned())
+                    .map(|part| {
+                        if part.chars().any(char::is_whitespace) || part.contains('"') {
+                            format!("\"{}\"", part.replace('"', "\"\"\""))
+                        } else {
+                            part
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                    state,
+                    metrics: (state == InstanceState::Running)
+                        .then(|| view.and_then(|v| v.metrics.get(instance.id.as_str()).copied()))
+                        .flatten(),
+                    loopback_port: view.and_then(|v| v.ports.get(instance.id.as_str()).copied()),
+                    exit_code: view.and_then(|v| v.exits.get(instance.id.as_str()).copied()),
+                }
+            })
+            .collect();
+        let status = project_status(view, &project.instances);
+        Ok(ProjectDetail {
+            id: project.id.to_string(),
+            name: project.name,
+            path: project.root.to_string_lossy().into_owned(),
+            status,
+            uptime_seconds: view
+                .and_then(|v| v.running_since)
+                .map(|started| started.elapsed().as_secs()),
+            instances,
         })
     }
 
@@ -547,6 +717,32 @@ impl AppState {
             .map_err(|locked| CommandError::new(if locked { "vault_locked" } else { "run_failed" }))
     }
 
+    pub fn instance_start(&self, project_id: &str, instance_id: &str) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, instance_key) = self.load_saved_instance(project_id, instance_id)?;
+        let tx = self.worker(project_id, project)?;
+        let (reply, result) = mpsc::channel();
+        tx.send(WorkerCommand::Start(instance_key, reply))
+            .map_err(|_| CommandError::new("run_failed"))?;
+        result
+            .recv()
+            .map_err(|_| CommandError::new("run_failed"))?
+            .map_err(|locked| CommandError::new(if locked { "vault_locked" } else { "run_failed" }))
+    }
+
+    pub fn instance_stop(&self, project_id: &str, instance_id: &str) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, instance_key) = self.load_saved_instance(project_id, instance_id)?;
+        let tx = self.worker(project_id, project)?;
+        let (reply, result) = mpsc::channel();
+        tx.send(WorkerCommand::StopInstance(instance_key, reply))
+            .map_err(|_| CommandError::new("stop_failed"))?;
+        result
+            .recv()
+            .map_err(|_| CommandError::new("stop_failed"))?
+            .map_err(|()| CommandError::new("stop_failed"))
+    }
+
     pub fn project_stop(&self, id: &str) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         self.validate_saved(id)?;
@@ -686,7 +882,11 @@ impl AppState {
                 WorkerView {
                     states: BTreeMap::new(),
                     metrics: BTreeMap::new(),
+                    ports: BTreeMap::new(),
+                    exits: BTreeMap::new(),
+                    logs: BTreeMap::new(),
                     stopping: true,
+                    running_since: None,
                 },
             );
             true
@@ -738,6 +938,93 @@ impl AppState {
         } else {
             Err(CommandError::new("project_not_found"))
         }
+    }
+
+    fn load_saved_instance(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<(Project, InstanceId), CommandError> {
+        let project_key = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&project_key)?;
+        let instance_key = InstanceId::new(instance_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        if !project
+            .instances
+            .iter()
+            .any(|instance| instance.id == instance_key)
+        {
+            return Err(CommandError::new("instance_not_found"));
+        }
+        Ok((project, instance_key))
+    }
+
+    pub fn instance_logs(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        search: &str,
+        errors_only: bool,
+    ) -> Result<Vec<InstanceLogLine>, CommandError> {
+        self.load_saved_instance(project_id, instance_id)?;
+        let views = self
+            .views
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let Some(lines) = views
+            .get(project_id)
+            .and_then(|view| view.logs.get(instance_id))
+        else {
+            return Ok(Vec::new());
+        };
+        let needle = (!search.is_empty()).then(|| search.to_lowercase());
+        Ok(lines
+            .lines
+            .iter()
+            .filter(|line| {
+                (!errors_only || line.error_looking)
+                    && needle
+                        .as_ref()
+                        .is_none_or(|needle| line.text.to_lowercase().contains(needle))
+            })
+            .cloned()
+            .collect())
+    }
+
+    pub fn clear_instance_logs(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<(), CommandError> {
+        self.load_saved_instance(project_id, instance_id)?;
+        if let Ok(mut views) = self.views.lock() {
+            if let Some(view) = views.get_mut(project_id) {
+                view.logs.remove(instance_id);
+            }
+            Ok(())
+        } else {
+            Err(CommandError::new("store_unavailable"))
+        }
+    }
+
+    pub fn instance_log_path(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<Option<PathBuf>, CommandError> {
+        let (_, instance) = self.load_saved_instance(project_id, instance_id)?;
+        let tx = match self.worker_tx(project_id) {
+            Ok(tx) => tx,
+            Err(error) if error.code == "project_not_found" => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (reply, result) = mpsc::channel();
+        tx.send(WorkerCommand::LogPath(instance, reply))
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        result
+            .recv()
+            .map_err(|_| CommandError::new("store_unavailable"))
     }
 
     fn load_project(&self, id: &ProjectId) -> Result<Project, CommandError> {
@@ -810,10 +1097,56 @@ impl AppState {
                 events_tx,
             );
             let event_invalidations = invalidations.clone();
+            let event_views = views.clone();
+            let event_worker_id = worker_id.clone();
             let event_thread = thread::spawn(move || {
                 while let Ok(event) = events_rx.recv() {
-                    if matches!(event.data, SessionEventData::Status(_)) {
-                        let _ = wake_tx.try_send(());
+                    match event.data {
+                        SessionEventData::Urls(urls) => {
+                            if let Ok(mut all) = event_views.lock()
+                                && let Some(view) = all.get_mut(&event_worker_id)
+                            {
+                                if let Some(port) =
+                                    urls.browser.as_deref().and_then(loopback_http_port)
+                                {
+                                    view.ports.insert(event.instance_id.to_string(), port);
+                                } else {
+                                    view.ports.remove(event.instance_id.as_str());
+                                }
+                            }
+                            let _ = wake_tx.try_send(());
+                        }
+                        SessionEventData::Log(log) => {
+                            let text_bytes = log.line.text.len();
+                            if text_bytes <= MAX_INSTANCE_LOG_BYTES
+                                && let Ok(mut all) = event_views.lock()
+                                && let Some(view) = all.get_mut(&event_worker_id)
+                            {
+                                view.logs
+                                    .entry(event.instance_id.to_string())
+                                    .or_default()
+                                    .push(InstanceLogLine {
+                                        stream: match log.line.stream {
+                                            stackpad_core::model::OutputStream::Stdout => "stdout",
+                                            stackpad_core::model::OutputStream::Stderr => "stderr",
+                                        }
+                                        .to_owned(),
+                                        timestamp: epoch_millis(),
+                                        error_looking: log.error_looking,
+                                        text: log.line.text,
+                                    });
+                            }
+                        }
+                        SessionEventData::Status(status) => {
+                            if let Ok(mut all) = event_views.lock()
+                                && let Some(view) = all.get_mut(&event_worker_id)
+                                && status.state() != InstanceState::Running
+                            {
+                                view.ports.remove(event.instance_id.as_str());
+                            }
+                            let _ = wake_tx.try_send(());
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -831,6 +1164,21 @@ impl AppState {
                 let Some(command) = command else { continue };
                 match command {
                     WorkerCommand::Run(reply) => {
+                        if let Ok(mut all) = views.lock()
+                            && let Some(view) = all.get_mut(&worker_id)
+                        {
+                            for id in &instances {
+                                if session.status(id).is_none_or(|status| {
+                                    !matches!(
+                                        status.state(),
+                                        InstanceState::Running | InstanceState::Starting
+                                    )
+                                }) {
+                                    view.ports.remove(id.as_str());
+                                    view.exits.remove(id.as_str());
+                                }
+                            }
+                        }
                         let result = session.run_all().map_err(|_| {
                             locked_instances.iter().any(|id| {
                                 session
@@ -838,6 +1186,30 @@ impl AppState {
                                     .is_some_and(|s| s.state() == InstanceState::Failed)
                             })
                         });
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::Start(id, reply) => {
+                        let inactive = session.status(&id).is_none_or(|status| {
+                            !matches!(
+                                status.state(),
+                                InstanceState::Running | InstanceState::Starting
+                            )
+                        });
+                        if inactive
+                            && let Ok(mut all) = views.lock()
+                            && let Some(view) = all.get_mut(&worker_id)
+                        {
+                            view.ports.remove(id.as_str());
+                        }
+                        let result = session
+                            .start(&id)
+                            .map_err(|_| locked_instances.contains(&id));
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::StopInstance(id, reply) => {
+                        let result = session.stop(&id).map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
@@ -870,6 +1242,9 @@ impl AppState {
                             .filter_map(|id| session.metrics(id).map(|m| (id.to_string(), m)))
                             .collect();
                         let _ = reply.send(metrics);
+                    }
+                    WorkerCommand::LogPath(id, reply) => {
+                        let _ = reply.send(session.log_path(&id).map(Path::to_path_buf));
                     }
                 }
             }
@@ -911,16 +1286,56 @@ fn update_projection(
                 states: BTreeMap::new(),
                 metrics: BTreeMap::new(),
                 stopping: false,
+                ports: BTreeMap::new(),
+                exits: BTreeMap::new(),
+                logs: BTreeMap::new(),
+                running_since: None,
             });
         for id in instances {
             if let Some(status) = session.status(id) {
                 view.states.insert(id.to_string(), status.state());
                 if status.state() != InstanceState::Running {
                     view.metrics.remove(id.as_str());
+                    view.ports.remove(id.as_str());
+                }
+                if let Some(exit) = status.exit() {
+                    view.exits.insert(id.to_string(), exit.code);
+                } else {
+                    view.exits.remove(id.as_str());
                 }
             }
         }
+        let has_active_instance = view
+            .states
+            .values()
+            .any(|state| matches!(state, InstanceState::Starting | InstanceState::Running));
+        if has_active_instance {
+            view.running_since.get_or_insert_with(Instant::now);
+        } else {
+            view.running_since = None;
+        }
     }
+}
+
+fn loopback_http_port(url: &str) -> Option<u16> {
+    let url = url.trim_start_matches(|ch: char| ch.is_ascii_control() || ch.is_whitespace());
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    ) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
 }
 
 impl ProcessBackend for NullBackend {
@@ -964,5 +1379,34 @@ fn stack_label(stack: DetectedStack) -> Option<&'static str> {
         DetectedStack::Node => Some("Node"),
         DetectedStack::Vite => Some("Vite"),
         DetectedStack::Expo => Some("Expo"),
+    }
+}
+
+fn project_status(view: Option<&WorkerView>, instances: &[Instance]) -> ProjectStatus {
+    let mut running = false;
+    let mut starting = false;
+    let mut failed = false;
+    for instance in instances {
+        match view
+            .and_then(|v| v.states.get(instance.id.as_str()))
+            .copied()
+            .unwrap_or(InstanceState::Idle)
+        {
+            InstanceState::Running => running = true,
+            InstanceState::Starting => starting = true,
+            InstanceState::Failed => failed = true,
+            _ => {}
+        }
+    }
+    if view.is_some_and(|v| v.stopping) {
+        ProjectStatus::Stopping
+    } else if running {
+        ProjectStatus::Running
+    } else if starting {
+        ProjectStatus::Starting
+    } else if failed {
+        ProjectStatus::Failed
+    } else {
+        ProjectStatus::Stopped
     }
 }

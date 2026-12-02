@@ -16,7 +16,6 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>
           </button>
         </nav>
-        <span class="sidebar-user" aria-label="Local workspace">DL</span>
       </aside>
       <div class="workspace">
         <header class="topbar">
@@ -48,7 +47,7 @@
         <p id="shutdown-error" role="alert" hidden>Some projects could not be stopped. Close StackPad again to retry.</p>
         <p class="privacy-note">Projects stay on your machine.</p>
         <section id="add-project-page" class="add-page" aria-labelledby="add-title" hidden>
-          <div class="add-breadcrumb"><button id="add-back" class="text-button" type="button">Projects</button><span aria-hidden="true">/</span><span>Add project</span></div>
+          <button id="add-back" class="button button-secondary button-back" type="button"><span aria-hidden="true">←</span> Back to Projects</button>
           <div class="add-heading"><div><h1 id="add-title">Add project</h1><p class="page-description">Choose a folder to detect runnable instances.</p></div><button id="add-cancel" class="button button-secondary button-cancel" type="button">Cancel</button></div>
           <div class="folder-card">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z"/></svg>
@@ -59,7 +58,30 @@
           <div class="setup-heading"><div><h2>Detected setup</h2><p>Select the instances to add to this project.</p></div><span id="selected-count">0 selected</span></div>
           <div id="setup-cards" class="setup-cards" aria-live="polite"></div>
           <button id="add-custom-instance" class="button button-secondary button-custom" type="button"><span aria-hidden="true">+</span> Add custom instance</button>
-          <div class="add-footer"><button id="save-project" class="button button-primary button-save" type="button" disabled>Save project</button></div>
+           <div class="add-footer"><p class="add-note">Edit names, folders, and commands before saving.</p><button id="save-project" class="button button-primary button-save" type="button" disabled>Save project</button></div>
+        </section>
+        <section id="project-detail-page" class="page" hidden aria-labelledby="detail-title">
+          <button id="detail-back" class="button button-secondary button-back" type="button"><span aria-hidden="true">←</span> Back to Projects</button>
+          <div class="add-heading detail-heading"><div><div class="detail-title-line"><h1 id="detail-title"></h1><span id="detail-status" class="status-pill status-stopped">Stopped</span></div><p id="detail-path" class="page-description"></p></div><div class="detail-actions"><button id="detail-run-all" class="button button-primary button-group-action" type="button">Run all</button><button id="detail-stop-all" class="button button-secondary button-group-action" type="button" hidden>Stop all</button></div></div>
+          <div id="detail-stats" class="detail-stats"></div>
+          <section aria-labelledby="instances-title">
+            <div class="instances-heading"><h2 id="instances-title">Instances</h2><p>Manage each process independently</p></div>
+            <div id="detail-instances" class="panel detail-instances-panel"></div>
+          </section>
+           <section id="log-panel" class="panel log-panel" aria-label="Selected instance logs" hidden>
+             <div class="log-heading"><p id="log-title"></p><span id="log-stack" class="badge"></span><span id="log-status" hidden></span></div>
+             <h2 class="log-tab">Logs</h2>
+             <div class="log-toolbar">
+               <label class="log-search-label"><span class="visually-hidden">Search logs</span><input id="log-search" type="search" aria-label="Search logs" placeholder="Search logs"></label>
+              <label><input id="log-errors" type="checkbox"> Errors only</label>
+              <label><input id="log-auto" type="checkbox" checked> Auto-scroll</label>
+              <button id="log-clear" class="button button-secondary button-log-action" type="button">Clear</button>
+              <button id="log-open" class="button button-secondary button-log-action" type="button">Open log file</button>
+            </div>
+            <p id="log-error" role="alert" hidden></p>
+            <div id="log-output" class="log-output" role="log" aria-label="Log output" tabindex="0"></div>
+          </section>
+          <p id="detail-error" role="alert" hidden></p>
         </section>
       </section>
         </main>
