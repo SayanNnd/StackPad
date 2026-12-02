@@ -202,3 +202,45 @@ R11.3 Red: the focused save tests failed to compile because `AppState::project_a
 R11.3 Green: validates selected rows inline and saves only those rows as metadata. Native WebView2 verified duplicate names blocked saving, a corrected draft saved and appeared in Projects, and a failed save preserved the draft and source file. Command tests preserve quoted paths, literal quotes, empty arguments and unedited detected arguments. All 8 focused tests passed. Final re-review approved.
 
 R11 is complete on `phase-r11-add-project`. Final verification: 204 workspace tests passed, none failed or ignored; formatting, strict Clippy, locked Rust 1.90 all-target check, diff check, and the release Tauri build passed. See the [R11 review note](review-notes/R11-add-project.md). R12 requires separate approval.
+
+## R12 progress: Project detail and logs
+
+The maintainer approved R12 and R12A in order, and approved the Rust-only `tauri-plugin-opener` `=2.7.3` pin for opening the selected instance's saved log. Live Figma design retrieval was rate-limited; use the local PNG exports.
+
+R12.1 Red: `cargo test -p stackpad-app --test runtime_sessions --locked` failed with eight `E0599` errors because `AppState::instance_start` and `instance_stop` were missing. The maintainer approved correcting the aggregate count to two before stopping either instance and waiting for runtime metrics before checking values.
+
+R12.1 Green: the app dispatches validated instance actions to the existing project worker and preserves peer runs and metrics. All ten focused tests passed and review approved. Formatting and strict Clippy passed. The first workspace run saw a store-schema test fail; its isolated retry, six parallel repetitions of the store-schema test binary, and the full workspace retry passed.
+
+R12.2 Red: three `E0599` errors reported the missing `AppState::project_detail` method. The follow-up test timed out waiting for a detected loopback port; correcting a test-held sender allowed the successful stop path to finish.
+
+R12.2 Green: detail navigation shows instance identity, command, state, exit code, metrics, and detected loopback ports. App-owned sessions continue across views. The port regression verifies extraction for one instance and clearing on stop. Re-review approved. Workspace tests, formatting, strict Clippy, locked Rust 1.90 all-target check, and the Tauri release build passed. Native Windows UI Automation verified Projects → Detail → Projects via the breadcrumb. Browser preview exercised detail navigation and the project action with no horizontal page overflow at 720×480, 1100×720, and 1440×900. The sidebar button did not navigate from Detail; track that with the final shell visual pass.
+
+R12.3 Red: eleven `E0599` errors reported missing `instance_logs` and `clear_instance_logs`. The byte-limit test initially timed out while polling full buffer snapshots; it now waits on filtered markers with a bounded deadline.
+
+R12.3 Green: per-instance scrollback retains up to 2,000 lines and 2 MiB of text from redacted session events. Logs remain available after navigation and stop. Search, errors-only filtering, and Clear passed; Clear leaves the disk log byte-for-byte unchanged. Review confirmed the existing per-instance retention scope. Workspace tests, formatting, strict Clippy, and the locked Rust 1.90 app check passed.
+
+R12.4 Red: six `E0599` errors reported the missing `instance_log_path`; browser inspection found neither Search logs nor Open log file.
+
+R12.4 Green: the selected-instance inspector displays timestamped output with search, errors-only, Clear, follow, and saved-log opening. The opener is Rust-only and resolves the app-owned log from validated IDs. Review approved after bounding test waits, preserving backend errors, and fixing refresh and navigation error handling. The path regression, 215 workspace tests, format, strict Clippy, locked Rust 1.90, and release build passed. Windows WebView2 verified helper output, switching instances, and saved-log availability after Clear; browser checks exercised search, Errors only, Clear, and the selected-instance IPC for Open log file.
+
+R12.5 Red: the browser showed a failed row with the same blue focus color as a healthy row. The backend isolation characterization already passed.
+
+R12.5 Green: only the failed row gets the failure tint, and only its selected inspector shows the failure and exit code. Browser checks confirmed switching to a healthy instance showed its own logs with no error tint. Review approved after making the current instance visually distinct and identifying it with `aria-current`. All 216 workspace tests, formatting, strict Clippy, and the frontend build passed. R12A visual alignment follows under the existing approval.
+
+## R12A progress: Existing screen visual consistency
+
+R12A.1 Red: the detail Start/Stop and Run all/Stop all controls resized with their label. Green: browser checks at 720×480, 1100×720, and 1440×900 measured equal instance-action widths (72 px), project-action widths (90 px), and log-action widths (112 px), with no page overflow. Frontend build and review passed.
+
+R12A.2: Projects uses full paths, a single accessible Open button with a decorative chevron, aligned labels, and working sidebar navigation. The first browser run found two Open buttons per row; re-review confirmed the duplicate was removed. At 720×480, 1100×720, and 1440×900, populated rows retained three equally sized action slots and one Open control, and the empty state and sidebar navigation worked without page overflow.
+
+R12A.3: The Add Project reference shows the same shell search as Projects; the browser initially measured it at 0×0. Search is now visible and `Ctrl+K` works during setup. The folder card and command column aligned to reference at 1440×900; setup/footer spacing was adjusted after measurement. Browser checks edited a detected row at all three window sizes without page overflow.
+
+R12A.4 Red: the detail layout was double-inset (x=168 vs reference x=128), and the first workspace compile of the uptime regression produced seven `E0609` errors for missing `uptime_seconds`. The uptime test now passes: it is absent when idle, present while a peer remains active, and resets after the final instance stops.
+
+R12A.4 Green: four live stat cards, fixed instance columns, a single stable project action, and one selected-instance Logs panel. Review approved. The first layout check found overlapping sections and clipped controls at minimum width; the revised table, panel, and toolbar passed the same measurements without overlap or clipping.
+
+R12A.5: Captured populated Projects, empty Projects, Add Project, Detail/Logs, and stopped Detail in the browser at 720×480, 1100×720, and 1440×900. No horizontal page overflow; the footer stayed pinned. At 1440×900 the empty panel and detail stats match the PNG bounds, Add Project's first row and command column match, and the detail table and Logs panel start within two pixels of the reference. These checks do not establish pixel-identical parity: the app retains native chrome, StackPad branding, accessible button contrast, and controls required by the implemented flows.
+
+R12A verification: 217 locked workspace tests, formatting, strict Clippy, the locked Rust 1.90 all-target check, frontend build, and Tauri release build passed. Native WebView2 verified the uptime card, live helper output, and opening the selected saved log in the default editor. See the [R12 review](review-notes/R12-project-detail-logs.md) and [R12A review](review-notes/R12A-visual-consistency.md).
+
+R12A pre-commit cleanup: added borderless Back to Projects buttons on Add Project and Detail, full-row project opening and instance selection, larger Instances typography, and centered empty logs. Removed project row chevrons and restored the original fullscreen scaling. See the follow-up in the [R12A review note](review-notes/R12A-visual-consistency.md).
