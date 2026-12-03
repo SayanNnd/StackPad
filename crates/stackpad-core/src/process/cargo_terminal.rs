@@ -131,8 +131,13 @@ fn run(args: &[OsString]) -> io::Result<u32> {
     {
         let _ = frame(&ready, 1, error.raw_os_error().unwrap_or(0) as u32);
     }
-    if handler_installed && CLOSE_ORDER.finish() {
-        wait_for_close_ack();
+    if handler_installed {
+        if stage >= 2 {
+            wait_for_close_observation();
+        }
+        if CLOSE_ORDER.finish() {
+            wait_for_close_ack();
+        }
     }
     result
 }
@@ -150,6 +155,7 @@ fn frame(control: &Mutex<File>, kind: u8, value: u32) -> io::Result<()> {
 static CLOSE_EVENT: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
 static CLOSE_ACK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
 static CLOSE_ORDER: CloseOrder = CloseOrder::new();
+const CLOSE_CALLBACK_DRAIN_MS: u32 = 400;
 
 struct CloseOrder(AtomicU8);
 
@@ -174,6 +180,16 @@ fn wait_for_close_ack() {
     if !ack.is_null() {
         // SAFETY: published event remains valid until helper process exit.
         unsafe { WaitForSingleObject(ack, 2000) };
+    }
+}
+
+fn wait_for_close_observation() {
+    let event = CLOSE_EVENT.load(Ordering::Acquire);
+    if !event.is_null() {
+        // The parent allows 500 ms after the root-exit frame for owned-job drain.
+        // Leave margin for the monitor to receive a close frame before it drains the job.
+        // SAFETY: the event remains valid for the helper process lifetime.
+        unsafe { WaitForSingleObject(event, CLOSE_CALLBACK_DRAIN_MS) };
     }
 }
 

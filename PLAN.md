@@ -44,6 +44,7 @@ The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untit
 | [11 — Add Project](docs/review-notes/011-phase-11.md) | [x] Editable detection drafts, native folder picker, custom instances, selection and naming validation, and metadata save. |
 | [12 — Detail and logs](docs/review-notes/012-phase-12.md) | [x] Session-backed detail and actions, instance metrics, bounded and searchable scrollback, saved-log opening, and failure isolation. |
 | [12A — Visual consistency](docs/review-notes/012a-phase-12a.md) | [x] Fixed action sizes, Projects and Add Project alignment, one selected-instance Logs panel, and minimum/normal/reference-size checks. |
+| [12B — Extensible stack detection](docs/review-notes/012b-phase-12b.md) | [x] Shared stack detection, Cargo discovery and saved commands, and desktop Cargo terminals with interactive input, mirrored logs, and isolated stop behavior. |
 
 ## Phase 12B: Extensible stack detection
 
@@ -54,7 +55,7 @@ Goal: add new toolchains without changing how StackPad starts, stops, or monitor
 - [x] **12B.3 [A] Add Cargo as the first non-Node rule.** Use `Cargo.toml` to identify runnable packages and suggest `cargo run` with package or binary arguments where needed. Cover a single binary, a workspace, multiple binaries, a library-only package, and a folder that also matches a Node rule. When a target is ambiguous, preserve the choice for the user rather than guessing. Detection does not run builds or require installed toolchains.
 - [x] **12B.4 [A] Verify the normal flow.** Check that a Cargo suggestion appears in Add Project, survives save and reload, and reaches the existing process backend as an executable, arguments, and working directory. Verify mixed-toolchain projects, existing saved projects, and manual commands. Use fixtures and the compiled helper for automated tests; smoke-test a real Cargo binary on Windows.
 
-- [ ] **12B.5 [A] Run desktop Cargo instances in interactive terminals.** Open one Windows terminal per Cargo instance for keyboard input and mirror program output into StackPad Logs, including prompts without a newline. Closing the terminal stops only its instance and reports it as Stopped. Stop in StackPad closes the terminal and cleans up its owned process tree. Keep Node and CLI launch behavior unchanged. Verify with a Cargo program that prompts for input and with Windows process lifecycle tests. Stop for maintainer approval of any public contract or module boundary change before implementation.
+- [x] **12B.5 [A] Run desktop Cargo instances in interactive terminals.** Open one Windows terminal per Cargo instance for keyboard input and mirror program output into StackPad Logs, including prompts without a newline. Closing the terminal stops only its instance and reports it as Stopped. Stop in StackPad closes the terminal and cleans up its owned process tree. Keep Node and CLI launch behavior unchanged. Verify with a Cargo program that prompts for input and with Windows process lifecycle tests. Stop for maintainer approval of any public contract or module boundary change before implementation.
 
 CMake can follow under “More stacks”: selecting a configure/build preset and resolving a built target is separate work. Reuse the interactive launch mode when CMake support is added. No plugin system is needed for Phase 12B.
 
