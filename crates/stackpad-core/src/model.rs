@@ -44,6 +44,7 @@ pub enum DetectedStack {
     Node,
     Vite,
     Expo,
+    Cargo,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Command {

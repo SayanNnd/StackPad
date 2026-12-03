@@ -26,6 +26,7 @@ pub struct LogOpenWarning {
 pub enum SessionEventData {
     Status(InstanceStatus),
     Log(SessionLogLine),
+    LogPreview(LogLine),
     Urls(InstanceUrls),
     LogOpenWarning(LogOpenWarning),
 }
@@ -40,42 +41,67 @@ pub enum SessionError {
 basic_error!(SessionError, "session operation unavailable");
 
 fn redact(text: &str, secrets: &[String]) -> String {
-    if secrets.iter().any(|secret| "[REDACTED]".contains(secret)) {
-        let mut safe = text.to_owned();
-        for secret in secrets {
-            let mut offset = 0;
-            while let Some(found) = safe[offset..].find(secret) {
-                let start = offset + found;
-                safe.replace_range(start..start + secret.len(), "*");
-                offset = start + 1;
-                if offset > safe.len() {
-                    break;
-                }
-            }
-        }
-        return safe;
-    }
-
     let mut ranges = Vec::new();
-    for secret in secrets {
-        for (start, _) in text.match_indices(secret) {
-            ranges.push((start, start + secret.len()));
+    for (start, _) in text.char_indices() {
+        for secret in secrets {
+            if text[start..].starts_with(secret) {
+                ranges.push((start, start + secret.len()));
+            }
         }
     }
     ranges.sort_unstable();
+    let marker = if secrets.iter().any(|secret| "[REDACTED]".contains(secret)) {
+        "*"
+    } else {
+        "[REDACTED]"
+    };
     let mut safe = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end) in ranges {
-        if start > cursor {
-            safe.push_str(&text[cursor..start]);
+    let mut ranges = ranges.into_iter().peekable();
+    while let Some((start, mut end)) = ranges.next() {
+        while let Some(&(next_start, next_end)) = ranges.peek() {
+            if next_start >= end {
+                break;
+            }
+            end = end.max(next_end);
+            ranges.next();
         }
-        if end > cursor {
-            safe.push_str("[REDACTED]");
-            cursor = end;
-        }
+        safe.push_str(&text[cursor..start]);
+        safe.push_str(marker);
+        cursor = end;
     }
     safe.push_str(&text[cursor..]);
     safe
+}
+
+fn redact_preview(text: &str, secrets: &[String]) -> String {
+    let mut end = text.len();
+    for (start, _) in text.char_indices() {
+        let suffix = &text[start..];
+        if secrets
+            .iter()
+            .any(|secret| suffix.len() < secret.len() && secret.starts_with(suffix))
+        {
+            end = end.min(start);
+        }
+    }
+    loop {
+        let previous = end;
+        for (start, _) in text.char_indices() {
+            if start >= end {
+                break;
+            }
+            for secret in secrets {
+                if start + secret.len() > end && text[start..].starts_with(secret) {
+                    end = end.min(start);
+                }
+            }
+        }
+        if end == previous {
+            break;
+        }
+    }
+    redact(&text[..end], secrets)
 }
 
 struct Run {
@@ -275,6 +301,13 @@ impl<'a> Session<'a> {
             let mut urls = UrlScanner::new(manual_url);
             while let Ok(event) = receiver.recv() {
                 match event {
+                    ProcessEvent::LogPreview { mut line, .. } => {
+                        line.text = redact_preview(&line.text, &secrets);
+                        let _ = events.send(SessionEvent {
+                            instance_id: instance_id.clone(),
+                            data: SessionEventData::LogPreview(line),
+                        });
+                    }
                     ProcessEvent::Line { mut line, .. } => {
                         line.text = redact(&line.text, &secrets);
                         let save_error = match log.as_mut().map(|file| file.append(&line)) {

@@ -1,0 +1,9 @@
+[package]
+name = "fixture-multi"
+version = "0.1.0"
+edition = "2024"
+default-run = "fixture-multi"
+
+[[bin]]
+name = "custom-path"
+path = "src/custom.rs"

@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 type Row = { id: string; name: string; path: string; stackBadges: string[]; instanceNames: string[]; instanceCount: number; runningCount: number; status: string; lastRunUnixSeconds: number | null };
 type Snapshot = { projects: Row[]; totalCount: number; runningCount: number; cpuPercent: number; memoryBytes: number };
 type Detail = { id: string; name: string; path: string; status: string; uptimeSeconds: number | null; instances: { id: string; name: string; stack: string; command: string; state: string; metrics: { cpuPercent: number | null; workingSetBytes: number } | null; loopbackPort: number | null; exitCode: number | null }[] };
-type DraftStack = "unknown" | "node" | "vite" | "expo";
+type DraftStack = "unknown" | "node" | "vite" | "expo" | "cargo";
 type DraftInstance = { name: string; workingDir: string; executable: string; args: string[]; stack: DraftStack; selected: boolean; commandText: string };
 type ProjectDraft = { folder: string; instances: Omit<DraftInstance, "commandText">[] };
 const formatUptime = (seconds: number | null) => seconds === null ? "—" : seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
@@ -236,7 +236,7 @@ function commandText(instance: ProjectDraft["instances"][number]) {
   return [instance.executable, ...instance.args].map(part => /\s/.test(part) || part.includes('"') || part === ""
     ? `"${part.replaceAll('"', '"""')}"` : part).join(" ");
 }
-const stackLabel = (stack: DraftStack) => ({ unknown: "Unknown", node: "Node", vite: "Vite", expo: "Expo" })[stack];
+const stackLabel = (stack: DraftStack) => ({ unknown: "Unknown", node: "Node", vite: "Vite", expo: "Expo", cargo: "Cargo" })[stack];
 const updateAddControls = () => {
   browse.disabled = picking || saving;
   browse.textContent = picking ? "Opening…" : "Browse folder";

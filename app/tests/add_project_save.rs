@@ -4,7 +4,7 @@ use std::{
 };
 
 use stackpad_app::{AppState, DraftStack, InstanceDraft, ProjectDraft, detect_project};
-use stackpad_core::store::ProjectStore;
+use stackpad_core::{model::DetectedStack, store::ProjectStore};
 
 struct TempDir(PathBuf);
 
@@ -229,6 +229,76 @@ fn unedited_detected_command_arguments_are_preserved() {
         .unwrap();
 
     assert_eq!(project.project.instances[0].command.args, expected);
+}
+
+#[test]
+fn cargo_and_mixed_drafts_survive_controller_save_and_reopen() {
+    let temp = TempDir::new();
+    for fixture_name in ["cargo-single", "cargo-mixed"] {
+        let folder = fixture(fixture_name);
+        let mut detected = detect_project(&folder).unwrap();
+        let cargo = detected
+            .instances
+            .iter()
+            .find(|row| row.stack == DraftStack::Cargo)
+            .unwrap();
+        assert!(cargo.selected);
+        assert_eq!(cargo.executable, PathBuf::from("cargo"));
+        assert_eq!(
+            cargo.args,
+            vec![
+                "run".to_string(),
+                "--bin".to_string(),
+                format!("fixture-{}", &fixture_name[6..])
+            ]
+        );
+        assert_eq!(cargo.working_dir, folder);
+        if fixture_name == "cargo-mixed" {
+            assert!(
+                detected
+                    .instances
+                    .iter()
+                    .any(|row| row.stack == DraftStack::Node)
+            );
+            let mut manual = instance("manual", folder.clone(), true);
+            manual.edited_command = Some(r#"node "manual server.js" --watch"#.into());
+            detected.instances.push(manual);
+        }
+        let expected = detected.instances.clone();
+        let id = app(&temp).project_add(&detected).unwrap();
+        let reopened = app(&temp);
+        assert!(reopened.projects_list().unwrap().total_count >= 1);
+        let listed = ProjectStore::open(temp.path().join("projects.json"))
+            .list()
+            .unwrap();
+        let saved = &listed
+            .iter()
+            .find(|row| row.project.id.to_string() == id)
+            .unwrap()
+            .project;
+        assert_eq!(saved.instances.len(), expected.len());
+        for row in &expected {
+            let persisted = saved
+                .instances
+                .iter()
+                .find(|item| item.name == row.name)
+                .unwrap();
+            assert_eq!(persisted.working_dir, row.working_dir);
+            if row.name == "manual" {
+                assert_eq!(persisted.command.executable, PathBuf::from("node"));
+                assert_eq!(persisted.command.args, ["manual server.js", "--watch"]);
+            } else {
+                assert_eq!(persisted.command.executable, PathBuf::from(&row.executable));
+                assert_eq!(persisted.command.args, row.args);
+            }
+            if row.stack == DraftStack::Cargo {
+                assert_eq!(persisted.stack, DetectedStack::Cargo);
+            }
+        }
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("projects.json")).unwrap()).unwrap();
+    assert!(json.to_string().contains("\"stack\":4"), "{json}");
 }
 
 #[test]

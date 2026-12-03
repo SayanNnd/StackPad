@@ -72,6 +72,12 @@ docs/review-notes/          one note per finished phase
 
 Use the dark desktop dashboard in [the visual brief](PROJECT_BRIEF.md#4-visual-direction). Define shared colors, spacing, and radii in `app/ui/src/theme.css` and reuse them across screens.
 
+**Visual parity:** Before editing UI, open the relevant exports in `figma-images/`. Match their layout, alignment, spacing, typography hierarchy, and control states at the 1440×900 reference size. Style new elements after the closest reference pattern and reuse existing components and theme tokens. Preserve readability, keyboard access, and working controls where exact parity conflicts.
+
+Compare rendered screens and affected states with the exports at 1440×900; verify fit and controls at the minimum and normal window sizes in `app/tauri.conf.json`. Record screenshots or measurements and intentional deviations in the phase review note.
+
+Close every Chromium instance you start for UI verification when checks finish, including on failure. Leave user-opened browser sessions alone.
+
 Buttons keep fixed dimensions for their shared variant or action slot; changing a label must not resize or shift a control. Size each variant for its longest current label and reuse it consistently. For UI copy, typography, or visual-cleanup work, load and follow the `de-slop` skill when available; do not install it without approval.
 
 ## 6. TDD rules (non-negotiable)

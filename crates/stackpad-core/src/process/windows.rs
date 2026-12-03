@@ -6,8 +6,8 @@ use std::{
     fs::File,
     io::Read,
     os::{
-        windows::ffi::OsStrExt,
-        windows::io::{FromRawHandle, OwnedHandle},
+        windows::ffi::{OsStrExt, OsStringExt},
+        windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr,
@@ -40,14 +40,15 @@ use windows_sys::Win32::{
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject,
         },
-        Pipes::CreatePipe,
+        Pipes::{CreatePipe, PeekNamedPipe},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId,
             GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_INFORMATION,
             PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-            ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+            ResumeThread, STARTUPINFOEXW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -58,8 +59,56 @@ pub fn make_windows_backend() -> Box<dyn ProcessBackend> {
     })
 }
 
+pub fn make_windows_cargo_terminal_backend(
+    app_exe: PathBuf,
+) -> Result<Box<dyn ProcessBackend>, ProcessError> {
+    let host = std::fs::canonicalize(app_exe).map_err(ProcessError::Launch)?;
+    if !host.is_file()
+        || !host
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(ProcessError::Launch(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "helper host must be an executable file",
+        )));
+    }
+    Ok(Box::new(CargoTerminalBackend {
+        backend: WindowsBackend {
+            runs: Arc::new(Mutex::new(HashMap::new())),
+        },
+        host,
+    }))
+}
+
 struct WindowsBackend {
     runs: RunRegistry,
+}
+
+struct CargoTerminalBackend {
+    backend: WindowsBackend,
+    host: PathBuf,
+}
+
+impl ProcessBackend for CargoTerminalBackend {
+    fn start(
+        &self,
+        instance: &Instance,
+        events: Sender<ProcessEvent>,
+    ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
+        let host = matches!(instance.stack, crate::model::DetectedStack::Cargo)
+            .then_some(self.host.as_path());
+        self.backend.start_with_host(instance, events, host)
+    }
+    fn stop(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError> {
+        self.backend.stop(run)
+    }
+    fn stop_all(&self) -> Result<(), ProcessError> {
+        self.backend.stop_all()
+    }
+    fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
+        self.backend.sample_metrics(run)
+    }
 }
 
 type RunEntry = (Weak<WindowsRun>, bool);
@@ -175,7 +224,48 @@ impl ProcessBackend for WindowsBackend {
         instance: &Instance,
         events: Sender<ProcessEvent>,
     ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
-        let run = Arc::new(launch(instance, events)?);
+        self.start_with_host(instance, events, None)
+    }
+
+    fn stop(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError> {
+        self.stop_inner(run)
+    }
+
+    fn stop_all(&self) -> Result<(), ProcessError> {
+        self.stop_all_with(terminate_run)
+    }
+    fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
+        let key = (run as *const dyn ProcessHandle as *const ()) as usize;
+        let owned = {
+            let registry = self
+                .runs
+                .lock()
+                .map_err(|_| ProcessError::MetricsUnavailable)?;
+            let Some((weak, stopped)) = registry.get(&key) else {
+                return Err(ProcessError::InvalidRunToken);
+            };
+            if *stopped {
+                return Err(ProcessError::RunEnded);
+            }
+            weak.upgrade().ok_or(ProcessError::RunEnded)?
+        };
+        if matches!(root_running(&owned), Ok(false))
+            || matches!(job_active_processes(&owned), Ok(0))
+        {
+            return Err(ProcessError::RunEnded);
+        }
+        sample_job_metrics(&owned)
+    }
+}
+
+impl WindowsBackend {
+    fn start_with_host(
+        &self,
+        instance: &Instance,
+        events: Sender<ProcessEvent>,
+        host: Option<&Path>,
+    ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
+        let run = Arc::new(launch_with_host(instance, events, host)?);
         let mut token = Box::new(WindowsRunToken {
             _run: Arc::clone(&run),
             registry: Arc::clone(&self.runs),
@@ -190,7 +280,7 @@ impl ProcessBackend for WindowsBackend {
         Ok(token)
     }
 
-    fn stop(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError> {
+    fn stop_inner(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError> {
         let key = (run as *const dyn ProcessHandle as *const ()) as usize;
         let mut registry = self
             .runs
@@ -225,32 +315,6 @@ impl ProcessBackend for WindowsBackend {
             *stopped = true;
         }
         result
-    }
-
-    fn stop_all(&self) -> Result<(), ProcessError> {
-        self.stop_all_with(terminate_run)
-    }
-    fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
-        let key = (run as *const dyn ProcessHandle as *const ()) as usize;
-        let owned = {
-            let registry = self
-                .runs
-                .lock()
-                .map_err(|_| ProcessError::MetricsUnavailable)?;
-            let Some((weak, stopped)) = registry.get(&key) else {
-                return Err(ProcessError::InvalidRunToken);
-            };
-            if *stopped {
-                return Err(ProcessError::RunEnded);
-            }
-            weak.upgrade().ok_or(ProcessError::RunEnded)?
-        };
-        if matches!(root_running(&owned), Ok(false))
-            || matches!(job_active_processes(&owned), Ok(0))
-        {
-            return Err(ProcessError::RunEnded);
-        }
-        sample_job_metrics(&owned)
     }
 }
 
@@ -715,9 +779,16 @@ impl Drop for AttachedConsole {
     }
 }
 
-use std::os::windows::io::AsRawHandle;
-
+#[cfg(test)]
 fn launch(instance: &Instance, events: Sender<ProcessEvent>) -> Result<WindowsRun, ProcessError> {
+    launch_with_host(instance, events, None)
+}
+
+fn launch_with_host(
+    instance: &Instance,
+    events: Sender<ProcessEvent>,
+    host: Option<&Path>,
+) -> Result<WindowsRun, ProcessError> {
     launch_with_assignment_and_events(
         instance,
         |process, job| {
@@ -725,6 +796,7 @@ fn launch(instance: &Instance, events: Sender<ProcessEvent>) -> Result<WindowsRu
             unsafe { AssignProcessToJobObject(job, process) }
         },
         Some((events, instance.id.clone())),
+        host,
     )
 }
 
@@ -733,13 +805,14 @@ fn launch_with_assignment<F>(instance: &Instance, assign: F) -> Result<WindowsRu
 where
     F: FnOnce(HANDLE, HANDLE) -> windows_sys::core::BOOL,
 {
-    launch_with_assignment_and_events(instance, assign, None)
+    launch_with_assignment_and_events(instance, assign, None, None)
 }
 
 fn launch_with_assignment_and_events<F>(
     instance: &Instance,
     assign: F,
     events: Option<(Sender<ProcessEvent>, crate::model::InstanceId)>,
+    host: Option<&Path>,
 ) -> Result<WindowsRun, ProcessError>
 where
     F: FnOnce(HANDLE, HANDLE) -> windows_sys::core::BOOL,
@@ -913,19 +986,70 @@ where
         envblock.push(0);
     }
     envblock.push(0);
-    // SAFETY: STARTUPINFOW is a plain Win32 structure whose unspecified fields must be zero.
-    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    si.dwFlags = 0x100;
-    si.hStdOutput = stdout_write;
-    si.hStdError = stderr_write;
-    si.hStdInput = ptr::null_mut();
+    let control = if host.is_some() {
+        match control_pipe() {
+            Ok(pipe) => Some(pipe),
+            Err(error) => {
+                close(job);
+                close(stdout_read);
+                close(stdout_write);
+                close(stderr_read);
+                close(stderr_write);
+                return Err(ProcessError::Launch(error));
+            }
+        }
+    } else {
+        None
+    };
+    let mut inherited = vec![stdout_write, stderr_write];
+    if let Some((_, write)) = &control {
+        inherited.push(write.as_raw_handle());
+    }
+    let mut attributes = match super::cargo_terminal::Attributes::new(&inherited) {
+        Ok(attributes) => attributes,
+        Err(error) => {
+            close(job);
+            close(stdout_read);
+            close(stdout_write);
+            close(stderr_read);
+            close(stderr_write);
+            return Err(ProcessError::Launch(error));
+        }
+    };
+    // SAFETY: STARTUPINFOEXW is a plain Win32 structure whose unspecified fields must be zero.
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = 0x100;
+    si.StartupInfo.hStdOutput = stdout_write;
+    si.StartupInfo.hStdError = stderr_write;
+    si.StartupInfo.hStdInput = control
+        .as_ref()
+        .map_or(ptr::null_mut(), |(_, write)| write.as_raw_handle());
+    si.lpAttributeList = attributes.as_mut_ptr().cast();
+    let launch_application = host.unwrap_or(&application);
+    if let Some(host) = host {
+        let child_command = OsString::from_wide(&command[..command.len() - 1]);
+        command.clear();
+        for value in [
+            host.as_os_str(),
+            OsStr::new("--stackpad-cargo-terminal-helper"),
+            OsStr::new("1"),
+            application.as_os_str(),
+            child_command.as_os_str(),
+        ] {
+            if !command.is_empty() {
+                command.push(b' ' as u16);
+            }
+            quote(&mut command, value);
+        }
+        command.push(0);
+    }
     // SAFETY: PROCESS_INFORMATION is an output structure initialized by CreateProcessW.
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: buffers are NUL-terminated and writable where required; handles are inheritable pipe ends.
     let created = unsafe {
         CreateProcessW(
-            application
+            launch_application
                 .as_os_str()
                 .encode_wide()
                 .chain(Some(0))
@@ -937,21 +1061,30 @@ where
             1,
             CREATE_SUSPENDED
                 | CREATE_UNICODE_ENVIRONMENT
-                | CREATE_NO_WINDOW
-                | CREATE_NEW_PROCESS_GROUP,
+                | if host.is_some() {
+                    DETACHED_PROCESS
+                } else {
+                    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                }
+                | EXTENDED_STARTUPINFO_PRESENT,
             envblock.as_mut_ptr() as _,
             cwd.as_mut_ptr(),
-            &si,
+            &si.StartupInfo,
             &mut pi,
         )
     };
+    let creation_error = (created == 0).then(last_launch_error);
     close(stdout_write);
     close(stderr_write);
-    if created == 0 {
+    let mut control = control.map(|(read, write)| {
+        drop(write);
+        read
+    });
+    if let Some(error) = creation_error {
         close(job);
         close(stdout_read);
         close(stderr_read);
-        return Err(last_launch_error());
+        return Err(error);
     }
     // SAFETY: pi handles are valid outputs from successful CreateProcessW.
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
@@ -986,14 +1119,7 @@ where
             cleanup_error.unwrap_or(assignment_error) as i32,
         )));
     }
-    // SAFETY: thread is the valid primary thread created suspended above.
-    if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
-        close(job);
-        close(stdout_read);
-        close(stderr_read);
-        return Err(last_launch_error());
-    }
-    drop(thread);
+    let interactive = host.is_some();
     let (readers, completion_events, completion_id) = if let Some((events, id)) = events {
         let mut readers = Vec::new();
         // SAFETY: these pipe handles are transferred once into owned File handles.
@@ -1011,6 +1137,7 @@ where
                         stdout_events,
                         stdout_id,
                         crate::model::OutputStream::Stdout,
+                        interactive,
                     )
                 });
         let stdout_reader = match stdout_reader {
@@ -1032,6 +1159,7 @@ where
                         stderr_events,
                         stderr_id,
                         crate::model::OutputStream::Stderr,
+                        interactive,
                     )
                 });
         match stderr_reader {
@@ -1048,6 +1176,20 @@ where
         (Vec::new(), None, None)
     };
     let readers = Arc::new(ReaderGroup(Mutex::new(readers)));
+    // SAFETY: thread is the valid primary thread created suspended above.
+    if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
+        let error = last_launch_error();
+        stop_failed_readers(job, pi.hProcess, take_readers(&readers));
+        return Err(error);
+    }
+    drop(thread);
+    let requested_stop = Arc::new(AtomicBool::new(false));
+    if let Some(control) = &mut control
+        && let Err(error) = handshake(control, &requested_stop)
+    {
+        stop_failed_readers(job, pi.hProcess, take_readers(&readers));
+        return Err(ProcessError::Launch(error));
+    }
     let mut monitor_process = ptr::null_mut();
     // SAFETY: duplicate the live process handle for a completion worker with identical access.
     if unsafe {
@@ -1089,7 +1231,6 @@ where
     // SAFETY: DuplicateHandle succeeded and transferred unique job-handle ownership.
     let monitor_job = unsafe { OwnedHandle::from_raw_handle(monitor_job as _) };
     let monitor_readers = Arc::clone(&readers);
-    let requested_stop = Arc::new(AtomicBool::new(false));
     let monitor_requested_stop = Arc::clone(&requested_stop);
     let forced_stop = Arc::new(AtomicBool::new(false));
     let monitor_forced_stop = Arc::clone(&forced_stop);
@@ -1100,8 +1241,9 @@ where
     let completion = thread::Builder::new()
         .name("stackpad-process-exit".into())
         .spawn(move || {
-            monitor_completion(
+            monitor_completion_with_control(
                 (monitor_process, monitor_job),
+                control,
                 monitor_readers,
                 completion_events,
                 completion_id,
@@ -1147,6 +1289,76 @@ fn stop_failed_readers(job: HANDLE, process: HANDLE, readers: Vec<JoinHandle<()>
     }
 }
 
+fn control_pipe() -> std::io::Result<(File, File)> {
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read = ptr::null_mut();
+    let mut write = ptr::null_mut();
+    // SAFETY: output pointers and attributes are valid.
+    if unsafe { CreatePipe(&mut read, &mut write, &attrs, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful CreatePipe returned distinct owned handles.
+    let (read, write) = unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) };
+    // SAFETY: read is a live owned handle.
+    if unsafe { SetHandleInformation(read.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((read, write))
+}
+
+fn handshake(control: &mut File, requested_stop: &AtomicBool) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..2 {
+        loop {
+            let mut available = 0;
+            // SAFETY: control is a live pipe and available is writable.
+            if unsafe {
+                PeekNamedPipe(
+                    control.as_raw_handle(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if available >= 5 {
+                let mut frame = [0; 5];
+                control.read_exact(&mut frame)?;
+                let value = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
+                if frame[0] == 3 && value == 0 {
+                    requested_stop.store(true, Ordering::Release);
+                    continue;
+                }
+                if frame[0] == 0 && value == 0 {
+                    break;
+                }
+                return Err(if frame[0] == 1 && value != 0 {
+                    std::io::Error::from_raw_os_error(value as i32)
+                } else {
+                    std::io::Error::other("invalid or failed helper startup frame")
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "helper startup timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10).min(remaining));
+        }
+    }
+    Ok(())
+}
+
 fn take_readers(readers: &ReaderGroup) -> Vec<JoinHandle<()>> {
     readers
         .lock()
@@ -1154,8 +1366,32 @@ fn take_readers(readers: &ReaderGroup) -> Vec<JoinHandle<()>> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn monitor_completion(
     handles: (OwnedHandle, OwnedHandle),
+    readers: Arc<ReaderGroup>,
+    events: Option<Sender<ProcessEvent>>,
+    instance_id: Option<crate::model::InstanceId>,
+    requested_stop: Arc<AtomicBool>,
+    forced_stop: Arc<AtomicBool>,
+    completion_state: (Arc<AtomicBool>, Arc<Mutex<Option<i32>>>),
+) {
+    monitor_completion_with_control(
+        handles,
+        None,
+        readers,
+        events,
+        instance_id,
+        requested_stop,
+        forced_stop,
+        completion_state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn monitor_completion_with_control(
+    handles: (OwnedHandle, OwnedHandle),
+    mut control: Option<File>,
     readers: Arc<ReaderGroup>,
     events: Option<Sender<ProcessEvent>>,
     instance_id: Option<crate::model::InstanceId>,
@@ -1166,6 +1402,71 @@ fn monitor_completion(
     let (process, job) = handles;
     let (report_exit, completion_error) = completion_state;
     let handle = process.as_raw_handle() as HANDLE;
+    let mut root_code = None;
+    if let Some(control) = &mut control {
+        let mut deadline = None;
+        loop {
+            let mut available = 0;
+            // SAFETY: control is owned and available points to writable storage.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    control.as_raw_handle(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 && available >= 5 {
+                let mut frame = [0u8; 5];
+                if control.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                let value = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
+                match (frame[0], value) {
+                    (2, code) if root_code.is_none() => {
+                        root_code = Some(code);
+                        deadline = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                    (3, 0) => requested_stop.store(true, Ordering::Release),
+                    _ => break,
+                }
+                continue;
+            }
+            // SAFETY: process is a live owned handle.
+            let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+            if exited && ok != 0 {
+                // SAFETY: recheck after process exit so a final frame cannot race the first peek.
+                let peek = unsafe {
+                    PeekNamedPipe(
+                        control.as_raw_handle(),
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut available,
+                        ptr::null_mut(),
+                    )
+                };
+                if peek != 0 && available >= 5 {
+                    continue;
+                }
+            }
+            if ok == 0 || exited || deadline.is_some_and(|end| Instant::now() >= end) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // A root exit, broken protocol, or helper exit must not leave owned descendants.
+        // SAFETY: job is a duplicate of this run's job, never a global process target.
+        if unsafe { TerminateJobObject(job.as_raw_handle() as HANDLE, 1) } == 0 {
+            // SAFETY: immediately capture the termination error.
+            if let Ok(mut slot) = completion_error.lock() {
+                *slot = Some(unsafe { GetLastError() } as i32);
+            }
+            return;
+        }
+    }
     // SAFETY: worker owns a live duplicated handle for the launched process.
     unsafe {
         WaitForSingleObject(handle, u32::MAX);
@@ -1206,6 +1507,9 @@ fn monitor_completion(
     unsafe {
         GetExitCodeProcess(handle, &mut code);
     }
+    if let Some(root_code) = root_code {
+        code = root_code;
+    }
     if let Ok(mut readers) = readers.lock() {
         for reader in readers.drain(..) {
             let _ = reader.join();
@@ -1237,28 +1541,91 @@ fn stream_pipe(
     events: Sender<ProcessEvent>,
     id: crate::model::InstanceId,
     stream: crate::model::OutputStream,
+    interactive: bool,
 ) {
+    const PREVIEW_LIMIT: usize = 1024;
+    const LINE_LIMIT: usize = 2 * 1024 * 1024;
+    const OMITTED: &[u8] = b"[output line omitted: exceeds 2 MiB]";
     let mut pending = Vec::new();
+    let mut omitted = false;
+    let mut preview_len = 0;
+    let mut preview_frozen = false;
     let mut buffer = [0; 4096];
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                pending.extend_from_slice(&buffer[..count]);
-                while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                    let mut line: Vec<u8> = pending.drain(..=end).collect();
-                    line.pop();
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
+                for part in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+                    let newline = part.last() == Some(&b'\n');
+                    let bytes = if newline {
+                        &part[..part.len() - 1]
+                    } else {
+                        part
+                    };
+                    if !omitted {
+                        if interactive && pending.len() + bytes.len() > LINE_LIMIT + 1 {
+                            pending.clear();
+                            omitted = true;
+                        } else {
+                            pending.extend_from_slice(bytes);
+                        }
                     }
-                    send_line(&events, &id, stream, &line);
+                    if newline {
+                        if pending.last() == Some(&b'\r') {
+                            pending.pop();
+                        }
+                        if omitted || (interactive && pending.len() > LINE_LIMIT) {
+                            send_line(&events, &id, stream, OMITTED);
+                        } else {
+                            send_line(&events, &id, stream, &pending);
+                        }
+                        pending.clear();
+                        omitted = false;
+                        preview_len = 0;
+                        preview_frozen = false;
+                    }
+                }
+                if interactive && !omitted && !preview_frozen && !pending.is_empty() {
+                    let prefix = &pending[..pending.len().min(PREVIEW_LIMIT)];
+                    let mut complete = 0;
+                    while complete < prefix.len() {
+                        match std::str::from_utf8(&prefix[complete..]) {
+                            Ok(_) => {
+                                complete = prefix.len();
+                            }
+                            Err(error) => {
+                                complete += error.valid_up_to();
+                                if let Some(invalid) = error.error_len() {
+                                    complete += invalid;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if complete > 0 && prefix[complete - 1] == b'\r' {
+                        complete -= 1;
+                    }
+                    if complete > preview_len {
+                        let _ = events.send(ProcessEvent::LogPreview {
+                            instance_id: id.clone(),
+                            line: crate::model::LogLine {
+                                stream,
+                                text: String::from_utf8_lossy(&prefix[..complete]).into_owned(),
+                            },
+                        });
+                        preview_len = complete;
+                    }
+                    preview_frozen = pending.len() >= PREVIEW_LIMIT;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    if !pending.is_empty() {
+    if omitted || (interactive && pending.len() > LINE_LIMIT) {
+        send_line(&events, &id, stream, OMITTED);
+    } else if !pending.is_empty() {
         send_line(&events, &id, stream, &pending);
     }
 }
@@ -1438,6 +1805,55 @@ mod tests {
             CreateEventW, GetCurrentProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
         },
     };
+
+    #[test]
+    fn interactive_long_line_has_bounded_previews_and_one_complete_line() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "stackpad-stream-pipe-{}-{unique}",
+            std::process::id()
+        ));
+        let text = "x".repeat(128 * 1024);
+        std::fs::write(&path, &text).unwrap();
+        let file = File::open(&path).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        stream_pipe(
+            file,
+            sender,
+            crate::model::InstanceId::new("interactive".into()).unwrap(),
+            crate::model::OutputStream::Stdout,
+            true,
+        );
+        std::fs::remove_file(path).unwrap();
+        let mut previews = Vec::new();
+        let mut lines = Vec::new();
+        for event in receiver {
+            match event {
+                ProcessEvent::LogPreview { line, .. } => previews.push(line.text),
+                ProcessEvent::Line { line, .. } => lines.push(line.text),
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_eq!(lines, vec![text]);
+        assert!(!previews.is_empty());
+        assert!(
+            previews.len() <= 1024,
+            "too many previews: {}",
+            previews.len()
+        );
+        assert!(
+            previews.iter().all(|preview| preview.len() <= 1024),
+            "preview exceeds 1024 bytes: {}",
+            previews.iter().map(String::len).max().unwrap()
+        );
+        assert!(
+            previews.windows(2).all(|pair| pair[0] != pair[1]),
+            "repeated identical clipped preview"
+        );
+    }
 
     #[test]
     fn assignment_failure_terminates_suspended_child() {
@@ -1783,6 +2199,7 @@ mod tests {
                 assert_eq!(exit.cause, crate::model::ProcessExitCause::Unrequested);
             }
             Ok(ProcessEvent::Line { .. }) => panic!("exit helper emitted unexpected output"),
+            Ok(ProcessEvent::LogPreview { line, .. }) => panic!("unexpected preview: {line:?}"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 panic!("natural exit event not received before deadline")
             }

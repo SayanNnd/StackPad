@@ -109,6 +109,30 @@ fn normalized(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn cargo_draft_reaches_process_backend_with_arguments_and_working_directory() {
+    let temp = TempDir::new();
+    let bin = temp.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(helper(), bin.join("cargo.exe")).unwrap();
+    let root = temp.0.join("cargo project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/cargo-single");
+    fs::copy(fixture.join("Cargo.toml"), root.join("Cargo.toml")).unwrap();
+    fs::copy(fixture.join("src/main.rs"), root.join("src/main.rs")).unwrap();
+    fs::write(root.join("cargo-cwd.marker"), b"").unwrap();
+
+    let output = run_project(&temp.0, &root);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        normalized(&output.stdout),
+        normalized(&output.stderr)
+    );
+    assert!(normalized(&output.stdout).contains("cargo arguments and cwd verified"));
+}
+
+#[test]
 fn run_project_starts_all_drafts_and_disambiguates_duplicate_names() {
     let temp = TempDir::new();
     install_npm_alias(&temp.0);

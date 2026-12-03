@@ -233,7 +233,7 @@ fn project_json(project: &Project) -> Result<Value, StoreError> {
         "lastRun": last_run,
         "instances": project.instances.iter().map(|i| Ok(json!({
             "id": i.id.as_str(), "name": i.name, "workingDir": utf8(&i.working_dir)?,
-            "stack": match i.stack { DetectedStack::Unknown => 0, DetectedStack::Node => 1, DetectedStack::Vite => 2, DetectedStack::Expo => 3 }, "executable": utf8(&i.command.executable)?,
+            "stack": match i.stack { DetectedStack::Unknown => 0, DetectedStack::Node => 1, DetectedStack::Vite => 2, DetectedStack::Expo => 3, DetectedStack::Cargo => 4 }, "executable": utf8(&i.command.executable)?,
             "args": i.command.args, "flags": i.flags, "manualUrl": i.manual_url,
         }))).collect::<Result<Vec<_>, StoreError>>()?
     }))
@@ -268,6 +268,7 @@ fn read_project(value: &Value) -> Result<Project, StoreError> {
                 1 => DetectedStack::Node,
                 2 => DetectedStack::Vite,
                 3 => DetectedStack::Expo,
+                4 => DetectedStack::Cargo,
                 _ => return Err(()),
             };
             let args = v

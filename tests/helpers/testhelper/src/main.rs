@@ -562,6 +562,20 @@ unsafe extern "system" fn on_console_event(event: u32) -> i32 {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    let is_cargo_alias = args
+        .first()
+        .and_then(|arg| std::path::Path::new(arg).file_stem())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"));
+    if is_cargo_alias {
+        if args[1..] != ["run", "--bin", "fixture-single"]
+            || !std::path::Path::new("cargo-cwd.marker").is_file()
+        {
+            eprintln!("testhelper: unexpected cargo arguments or working directory");
+            process::exit(2);
+        }
+        println!("cargo arguments and cwd verified");
+        return;
+    }
     let is_npm_alias = args
         .first()
         .and_then(|arg| std::path::Path::new(arg).file_stem())
@@ -601,6 +615,84 @@ fn main() {
             process::exit(code);
         }
         [_, command, text] if command == "emit" => println!("{text}"),
+        [_, command, first, second] if command == "split-utf8-crlf" => {
+            use std::io::Write;
+            use std::time::{Duration, Instant};
+
+            let result = (|| -> std::io::Result<()> {
+                let mut stdout = std::io::stdout().lock();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                for (bytes, marker) in [(b"prefix \xe2".as_slice(), first), (b"\x82\xac\r", second)]
+                {
+                    stdout.write_all(bytes)?;
+                    stdout.flush()?;
+                    while !std::path::Path::new(marker).try_exists()? {
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::other("marker timeout"));
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+                stdout.write_all(b"\n")?;
+                stdout.flush()
+            })();
+            if result.is_err() {
+                process::exit(1);
+            }
+        }
+        [_, command, marker] if command == "console-input-output" => {
+            use std::io::{IsTerminal, Write};
+            use std::time::{Duration, Instant};
+
+            if !std::io::stdin().is_terminal() {
+                eprintln!("stdin is not a terminal");
+                process::exit(1);
+            }
+            let mut stdout = std::io::stdout().lock();
+            if write!(stdout, "stdin=terminal prompt>").is_err() || stdout.flush().is_err() {
+                process::exit(1);
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match std::path::Path::new(marker).try_exists() {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() < deadline => std::thread::yield_now(),
+                    _ => process::exit(1),
+                }
+            }
+            if writeln!(stdout, "child-stdout").is_err()
+                || writeln!(std::io::stderr().lock(), "child-stderr").is_err()
+            {
+                process::exit(1);
+            }
+        }
+        #[cfg(windows)]
+        [_, command, marker]
+            if command == "inherited-pipes-root" || command == "inherited-pipes-hold" =>
+        {
+            use std::io::Write;
+            use std::process::Stdio;
+            let result = (|| -> std::io::Result<()> {
+                let child = process::Command::new(std::env::current_exe()?)
+                    .arg("--sleep-child")
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()?;
+                std::fs::write(marker, child.id().to_string())?;
+                println!("descendant={}", child.id());
+                std::io::stdout().flush()?;
+                if command == "inherited-pipes-hold" {
+                    loop {
+                        std::thread::park_timeout(std::time::Duration::from_secs(60));
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                process::exit(1);
+            }
+            process::exit(37);
+        }
         [_, command] if command == "launch-check" => {
             if launch_check("override-value").is_err() {
                 process::exit(1);

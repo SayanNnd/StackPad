@@ -21,6 +21,7 @@ fn stack_name(stack: DetectedStack) -> &'static str {
         DetectedStack::Node => "Node",
         DetectedStack::Vite => "Vite",
         DetectedStack::Expo => "Expo",
+        DetectedStack::Cargo => "Cargo",
     }
 }
 
@@ -351,7 +352,7 @@ fn run_project(path: PathBuf) -> i32 {
                         }
                     }
                 }
-                SessionEventData::Urls(_) => {}
+                SessionEventData::Urls(_) | SessionEventData::LogPreview(_) => {}
             }
         }
 
@@ -474,6 +475,7 @@ fn run_command(args: Vec<std::ffi::OsString>) -> i32 {
                 Ok(ProcessEvent::Exited { exit, .. }) => {
                     return exit.code as i32;
                 }
+                Ok(ProcessEvent::LogPreview { .. }) => {}
                 Err(error) => {
                     eprintln!("Process event channel failed before exit: {error}");
                     return 1;

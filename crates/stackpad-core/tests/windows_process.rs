@@ -62,6 +62,9 @@ fn receive_exit(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Exited {
                 instance_id: received_id,
                 exit,
@@ -108,6 +111,9 @@ fn receive_child_pid(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,
@@ -134,6 +140,9 @@ fn receive_child_pids(
     let mut pids = Vec::with_capacity(expected);
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,
@@ -521,6 +530,9 @@ fn windows_backend_force_stops_ctrl_break_resistant_process_after_grace_without_
         let mut lines = Vec::new();
         while pid.is_none() {
             match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                    panic!("unexpected preview: {line:?}")
+                }
                 Ok(process::ProcessEvent::Line { instance_id, line }) if &instance_id == id => {
                     lines.push(line.text.clone());
                     if line.text == "ready" {
@@ -577,6 +589,9 @@ fn windows_backend_force_stops_ctrl_break_resistant_process_after_grace_without_
     let mut exit = None;
     while exit.is_none() {
         match received.recv_timeout(Duration::from_secs(5)) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line { instance_id, line }) => {
                 assert_eq!(instance_id, target_id);
                 saw_ack |= line.text == "ack";
@@ -921,6 +936,9 @@ fn windows_backend_streams_crlf_lf_and_final_partial_lines_per_stream() {
             "did not receive all six lines before deadline"
         );
         match received.recv_timeout(remaining) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,
@@ -1086,6 +1104,9 @@ fn natural_exit_reports_exit_code_and_cause() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Exited {
                 instance_id: received_id,
                 exit,
@@ -1167,6 +1188,9 @@ fn force_stop_terminates_grandchild_and_reports_requested_exit() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let child_pid = match received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
+        Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+            panic!("unexpected preview: {line:?}")
+        }
         Ok(process::ProcessEvent::Line {
             instance_id: received_id,
             line,
@@ -1202,6 +1226,9 @@ fn force_stop_terminates_grandchild_and_reports_requested_exit() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Exited {
                 instance_id: received_id,
                 exit,
@@ -1255,6 +1282,9 @@ fn successful_stop_is_idempotent_even_after_stop_all() {
     let mut exits = 0;
     loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Exited { .. }) => exits += 1,
             Ok(process::ProcessEvent::Line { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -1317,6 +1347,9 @@ fn windows_backend_waits_for_graceful_descendant_after_root_exits() {
     let mut pids = Vec::new();
     while pids.len() < 2 {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,
@@ -1381,6 +1414,9 @@ fn windows_backend_waits_for_graceful_descendant_after_root_exits() {
         "release descendant even if terminal arrived prematurely"
     );
     match terminal {
+        Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+            panic!("unexpected preview: {line:?}")
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Ok(process::ProcessEvent::Exited { .. }) => {
             panic!("terminal event must wait for the entire job")
@@ -1505,6 +1541,9 @@ fn empty_path_entry_searches_working_directory() {
     let mut lines = Vec::new();
     let exit = loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,
@@ -1662,6 +1701,9 @@ fn assert_cmd_launcher(executable: &str) {
     let mut lines = Vec::new();
     let exit = loop {
         match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(process::ProcessEvent::LogPreview { line, .. }) => {
+                panic!("unexpected preview: {line:?}")
+            }
             Ok(process::ProcessEvent::Line {
                 instance_id: received_id,
                 line,

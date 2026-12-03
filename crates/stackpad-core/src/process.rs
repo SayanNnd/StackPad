@@ -19,6 +19,10 @@ pub enum ProcessEvent {
         instance_id: InstanceId,
         line: LogLine,
     },
+    LogPreview {
+        instance_id: InstanceId,
+        line: LogLine,
+    },
     Exited {
         instance_id: InstanceId,
         exit: ProcessExit,
@@ -48,4 +52,10 @@ io_source!(ProcessError, Self::Launch(source) | Self::Stop(source) => source);
 mod windows;
 
 #[cfg(windows)]
-pub use windows::make_windows_backend;
+mod cargo_terminal;
+
+#[cfg(windows)]
+pub use cargo_terminal::run_cargo_terminal_helper;
+
+#[cfg(windows)]
+pub use windows::{make_windows_backend, make_windows_cargo_terminal_backend};

@@ -1,0 +1,8 @@
+[package]
+name = "fixture-ambiguous"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "chosen-path"
+path = "src/chosen.rs"

@@ -179,6 +179,7 @@ pub enum DraftStack {
     Node,
     Vite,
     Expo,
+    Cargo,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +264,7 @@ pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
                 DetectedStack::Node => DraftStack::Node,
                 DetectedStack::Vite => DraftStack::Vite,
                 DetectedStack::Expo => DraftStack::Expo,
+                DetectedStack::Cargo => DraftStack::Cargo,
                 DetectedStack::Unknown => DraftStack::Unknown,
             },
             selected: true,
@@ -317,23 +319,55 @@ const MAX_INSTANCE_LOG_BYTES: usize = 2 * 1024 * 1024;
 struct InstanceLogBuffer {
     lines: VecDeque<InstanceLogLine>,
     text_bytes: usize,
+    stdout_preview: Option<InstanceLogLine>,
+    stderr_preview: Option<InstanceLogLine>,
 }
 
 impl InstanceLogBuffer {
     fn push(&mut self, line: InstanceLogLine) {
+        self.clear_preview(&line.stream);
         let bytes = line.text.len();
         if bytes > MAX_INSTANCE_LOG_BYTES {
             return;
         }
         self.lines.push_back(line);
         self.text_bytes += bytes;
-        while self.lines.len() > MAX_INSTANCE_LOG_LINES || self.text_bytes > MAX_INSTANCE_LOG_BYTES
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        let previews = [self.stdout_preview.as_ref(), self.stderr_preview.as_ref()];
+        let preview_bytes: usize = previews.iter().flatten().map(|line| line.text.len()).sum();
+        let preview_count = previews.iter().flatten().count();
+        while self.lines.len() + preview_count > MAX_INSTANCE_LOG_LINES
+            || self.text_bytes + preview_bytes > MAX_INSTANCE_LOG_BYTES
         {
             let Some(oldest) = self.lines.pop_front() else {
                 break;
             };
             self.text_bytes -= oldest.text.len();
         }
+    }
+
+    fn clear_preview(&mut self, stream: &str) {
+        if stream == "stdout" {
+            self.stdout_preview = None;
+        } else {
+            self.stderr_preview = None;
+        }
+    }
+
+    fn preview(&mut self, line: InstanceLogLine) {
+        self.clear_preview(&line.stream);
+        if line.text.len() > MAX_INSTANCE_LOG_BYTES / 2 {
+            return;
+        }
+        if line.stream == "stdout" {
+            self.stdout_preview = Some(line);
+        } else {
+            self.stderr_preview = Some(line);
+        }
+        self.trim();
     }
 }
 
@@ -658,6 +692,7 @@ impl AppState {
                         DraftStack::Node => DetectedStack::Node,
                         DraftStack::Vite => DetectedStack::Vite,
                         DraftStack::Expo => DetectedStack::Expo,
+                        DraftStack::Cargo => DetectedStack::Cargo,
                     },
                     command: Command { executable, args },
                     flags: Vec::new(),
@@ -982,6 +1017,8 @@ impl AppState {
         Ok(lines
             .lines
             .iter()
+            .chain(lines.stdout_preview.iter())
+            .chain(lines.stderr_preview.iter())
             .filter(|line| {
                 (!errors_only || line.error_looking)
                     && needle
@@ -1117,9 +1154,7 @@ impl AppState {
                             let _ = wake_tx.try_send(());
                         }
                         SessionEventData::Log(log) => {
-                            let text_bytes = log.line.text.len();
-                            if text_bytes <= MAX_INSTANCE_LOG_BYTES
-                                && let Ok(mut all) = event_views.lock()
+                            if let Ok(mut all) = event_views.lock()
                                 && let Some(view) = all.get_mut(&event_worker_id)
                             {
                                 view.logs
@@ -1137,12 +1172,43 @@ impl AppState {
                                     });
                             }
                         }
+                        SessionEventData::LogPreview(line) => {
+                            if let Ok(mut all) = event_views.lock()
+                                && let Some(view) = all.get_mut(&event_worker_id)
+                            {
+                                view.logs
+                                    .entry(event.instance_id.to_string())
+                                    .or_default()
+                                    .preview(InstanceLogLine {
+                                        stream: match line.stream {
+                                            stackpad_core::model::OutputStream::Stdout => "stdout",
+                                            stackpad_core::model::OutputStream::Stderr => "stderr",
+                                        }
+                                        .to_owned(),
+                                        timestamp: epoch_millis(),
+                                        error_looking: false,
+                                        text: line.text,
+                                    });
+                            }
+                        }
                         SessionEventData::Status(status) => {
                             if let Ok(mut all) = event_views.lock()
                                 && let Some(view) = all.get_mut(&event_worker_id)
                                 && status.state() != InstanceState::Running
                             {
                                 view.ports.remove(event.instance_id.as_str());
+                                if matches!(
+                                    status.state(),
+                                    InstanceState::Starting
+                                        | InstanceState::Exited
+                                        | InstanceState::Failed
+                                        | InstanceState::Stopped
+                                ) && let Some(logs) =
+                                    view.logs.get_mut(event.instance_id.as_str())
+                                {
+                                    logs.stdout_preview = None;
+                                    logs.stderr_preview = None;
+                                }
                             }
                             let _ = wake_tx.try_send(());
                         }
@@ -1379,6 +1445,7 @@ fn stack_label(stack: DetectedStack) -> Option<&'static str> {
         DetectedStack::Node => Some("Node"),
         DetectedStack::Vite => Some("Vite"),
         DetectedStack::Expo => Some("Expo"),
+        DetectedStack::Cargo => Some("Cargo"),
     }
 }
 

@@ -88,6 +88,43 @@ fn discovery_is_breadth_first_with_sorted_siblings() {
 }
 
 #[test]
+fn shared_js_detection_preserves_stack_precedence_and_script_selection() {
+    let temp = TempDirectory::new();
+    let expo = temp.runnable("expo");
+    fs::write(
+        expo.join("package.json"),
+        r#"{"scripts":{"start":"expo start","dev":"vite"},"dependencies":{"expo":"latest","vite":"latest"}}"#,
+    )
+    .unwrap();
+    let vite = temp.runnable("vite");
+    fs::write(
+        vite.join("package.json"),
+        r#"{"scripts":{"start":"node server.js","dev":"vite"},"dependencies":{"vite":"latest"}}"#,
+    )
+    .unwrap();
+
+    let drafts = Detector.suggest_instances(&temp.0).unwrap();
+    assert_eq!(
+        drafts
+            .iter()
+            .map(|draft| (
+                draft.working_dir.clone(),
+                draft.stack,
+                draft.command.args.clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                expo,
+                DetectedStack::Expo,
+                vec!["run".into(), "start".into()]
+            ),
+            (vite, DetectedStack::Vite, vec!["run".into(), "dev".into()]),
+        ]
+    );
+}
+
+#[test]
 fn skips_each_excluded_directory_name() {
     let temp = TempDirectory::new();
     let excluded = [
@@ -113,6 +150,15 @@ fn skips_each_excluded_directory_name() {
     }
 
     assert!(suggested_paths(&temp.0).is_empty());
+}
+
+#[test]
+fn excluded_names_are_not_traversed_but_same_name_elsewhere_is() {
+    let temp = TempDirectory::new();
+    let visible = temp.runnable("workspace/visible");
+    temp.runnable("workspace/node_modules/hidden");
+
+    assert_eq!(suggested_paths(&temp.0), vec![visible]);
 }
 
 #[test]

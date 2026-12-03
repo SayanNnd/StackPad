@@ -1336,6 +1336,175 @@ fn log_open_failure_warns_but_keeps_launch_and_live_output() {
 }
 
 #[test]
+fn overlapping_occurrences_of_one_secret_are_masked_in_previews_and_logs() {
+    let mut server = instance("server", "server", "5173");
+    server.environment.insert("TOKEN".into(), "abcab".into());
+    let id = server.id.clone();
+    let project = Project {
+        id: ProjectId::new("overlap-project".into()).unwrap(),
+        name: "Overlap project".into(),
+        root: PathBuf::from("fixtures/overlap-project"),
+        instances: vec![server],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let (_temp, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    session.start(&id).unwrap();
+    let line = LogLine {
+        stream: OutputStream::Stdout,
+        text: "before abcabcab after".into(),
+    };
+    backend.emit(
+        "server",
+        ProcessEvent::LogPreview {
+            instance_id: id.clone(),
+            line: line.clone(),
+        },
+    );
+    backend.emit(
+        "server",
+        ProcessEvent::Line {
+            instance_id: id.clone(),
+            line,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut preview = None;
+    let mut completed = None;
+    while preview.is_none() || completed.is_none() {
+        match receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected preview and completed log")
+            .data
+        {
+            SessionEventData::LogPreview(line) => preview = Some(line.text),
+            SessionEventData::Log(log) => completed = Some(log.line.text),
+            _ => {}
+        }
+    }
+    let saved = fs::read_to_string(session.log_path(&id).unwrap()).unwrap();
+    for (name, text) in [
+        ("preview", preview.unwrap()),
+        ("completed", completed.unwrap()),
+        ("saved", saved),
+    ] {
+        assert!(
+            text.contains("before ") && text.contains(" after"),
+            "{name}: {text:?}"
+        );
+        assert!(
+            !text.contains("abc") && !text.contains("cab"),
+            "{name} leaked overlapping secret: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn previews_withhold_secret_prefixes_and_only_completed_lines_are_processed() {
+    let mut server = instance("server", "server", "5173");
+    server
+        .environment
+        .insert("TOKEN".into(), "sensitive-token".into());
+    let id = server.id.clone();
+    let project = Project {
+        id: ProjectId::new("preview-project".into()).unwrap(),
+        name: "Preview project".into(),
+        root: PathBuf::from("fixtures/preview-project"),
+        instances: vec![server],
+        last_run: None,
+    };
+    let backend = FakeBackend::default();
+    let (_temp, logs) = temporary_logs();
+    let mut store = ProjectStore::open(PathBuf::from("projects.json"));
+    let (sender, receiver) = mpsc::channel();
+    let mut session = Session::new(project, &backend, &logs, &mut store, sender);
+    session.start(&id).unwrap();
+
+    let previews = [
+        "ERROR: http://localhost:5173/ token=sens",
+        "ERROR: http://localhost:5173/ token=sensitive-",
+        "ERROR: http://localhost:5173/ token=sensitive-token",
+    ];
+    for text in previews {
+        backend.emit(
+            "server",
+            ProcessEvent::LogPreview {
+                instance_id: id.clone(),
+                line: LogLine {
+                    stream: OutputStream::Stdout,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut seen = Vec::new();
+    while seen.len() < previews.len() {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected preview events");
+        match event.data {
+            SessionEventData::LogPreview(line) => seen.push(line.text),
+            SessionEventData::Log(_) | SessionEventData::Urls(_) => {
+                panic!("preview reached completed-line processing")
+            }
+            _ => {}
+        }
+    }
+    for text in &seen {
+        assert!(!text.contains("sens"), "secret prefix leaked: {text:?}");
+        assert!(text.contains("ERROR: http://localhost:5173/ token="));
+    }
+    let path = session.log_path(&id).unwrap();
+    assert!(!fs::read_to_string(path).unwrap().contains("ERROR:"));
+
+    backend.emit(
+        "server",
+        ProcessEvent::Line {
+            instance_id: id.clone(),
+            line: LogLine {
+                stream: OutputStream::Stdout,
+                text: previews[2].into(),
+            },
+        },
+    );
+    let mut lines = Vec::new();
+    let mut url = None;
+    while lines.is_empty() || url.is_none() {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("expected completed log and URL");
+        match event.data {
+            SessionEventData::Log(log) => lines.push(log),
+            SessionEventData::Urls(urls) => url = urls.browser,
+            SessionEventData::LogPreview(line) => panic!("unexpected preview: {line:?}"),
+            _ => {}
+        }
+    }
+    for event in receiver.try_iter() {
+        if let SessionEventData::Log(log) = event.data {
+            lines.push(log);
+        }
+    }
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].error_looking);
+    assert!(
+        lines[0]
+            .line
+            .text
+            .contains("ERROR: http://localhost:5173/ token=")
+    );
+    assert!(!lines[0].line.text.contains("sensitive-token"));
+    assert_eq!(url.as_deref(), Some("http://localhost:5173/"));
+    let contents = fs::read_to_string(path).unwrap();
+    assert_eq!(contents.matches("ERROR:").count(), 1);
+    assert!(!contents.contains("sensitive-token"));
+}
+
+#[test]
 fn configured_environment_values_are_redacted_before_live_output_and_saved_logs() {
     let mut instance = instance("server", "server", "5173");
     instance.environment = BTreeMap::from([

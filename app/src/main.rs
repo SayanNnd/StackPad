@@ -266,6 +266,14 @@ async fn project_remove(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    match stackpad_core::process::run_cargo_terminal_helper(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+    ) {
+        Ok(Some(code)) => std::process::exit(code as i32),
+        Ok(None) => {}
+        Err(_) => std::process::exit(1),
+    }
     tauri::Builder::default()
         .setup(|app| {
             let appdata = std::env::var_os("APPDATA")
@@ -275,7 +283,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::create_dir_all(&root)?;
             #[cfg(windows)]
             let backend: Arc<dyn stackpad_core::process::ProcessBackend> =
-                Arc::from(stackpad_core::process::make_windows_backend());
+                Arc::from(stackpad_core::process::make_windows_cargo_terminal_backend(
+                    std::env::current_exe()?,
+                )?);
             #[cfg(not(windows))]
             let backend: Arc<dyn stackpad_core::process::ProcessBackend> =
                 Arc::new(UnsupportedBackend);
