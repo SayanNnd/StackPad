@@ -15,7 +15,7 @@ Workflow: [AGENTS.md](AGENTS.md). Product and visual direction: [PROJECT_BRIEF.m
 | ADR-003 | Nonzero exit means Failed unless intentionally stopped. Keyword matching only highlights log lines. |
 | ADR-004 | Closing stops all instances; confirmation for active runs is planned in Phase 13. |
 | ADR-005 | First stacks: Node, Vite, and Expo. Phase 12B adds Cargo. |
-| ADR-006 | MVP through Phase 13A. Public sharing, named profiles, and `.env` onboarding are post-MVP. |
+| ADR-006 | Named profiles and `.env` onboarding are pre-MVP. Review and refine the complete app before packaging. Public sharing stays post-MVP. |
 | ADR-007 | Windows first; Linux backend after MVP. |
 | [ADR-008](docs/adr/008-mit-license.md) | MIT license for StackPad code. |
 | [ADR-009](docs/adr/009-windows-toolchain.md) | Windows MSVC x64 build toolchain and desktop prerequisites. |
@@ -61,12 +61,12 @@ CMake can follow under “More stacks”: selecting a configure/build preset and
 
 ## Phase 13: Instance settings, browser button, Expo QR
 
-- [ ] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.
-- [ ] **13.2 [A] Environment tab and vault controls:** key-value table with values masked by default and an eye toggle; never log values. Unlock on demand to view or change secrets or launch an instance that needs them. Lock manually or on app exit. Locking leaves project metadata accessible and does not affect running instances.
-- [ ] **13.3 [A] Open-in-browser button** using the detected or manual URL.
-- [ ] **13.4 [A] Expo card:** QR code and the `exp://` address instead of the browser button. Get approval for any QR dependency.
-- [ ] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
-- [ ] **13.6 [A] Quit confirmation:** dialog when instances are running; "Stop all and quit" ends every job, verified with the compiled helper.
+- [x] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.
+- [x] **13.2 [A] Environment tab and vault controls:** key-value table with values masked by default and an eye toggle; never log values. Unlock on demand to view or change secrets or launch an instance that needs them. Lock manually or on app exit. Locking leaves project metadata accessible and does not affect running instances.
+- [x] **13.3 [A] Open-in-browser button** using the detected or manual URL.
+- [x] **13.4 [A] Expo card:** QR code and the `exp://` address instead of the browser button. Get approval for any QR dependency.
+- [x] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
+- [x] **13.6 [A] Quit confirmation:** dialog when instances are running; "Stop all and quit" ends every job, verified with the compiled helper.
 
 ## Phase 13A: Pre-MVP cleanup
 
@@ -74,25 +74,32 @@ CMake can follow under “More stacks”: selecting a configure/build preset and
 - [ ] **13A.2 [A] Custom window controls:** match the minimize, maximize/restore, and close buttons in the visual reference. Keep keyboard access, resize, and Windows snap working.
 - [ ] **13A.3 [A] App Settings:** add a sidebar destination for a saved default Add Project browse folder (does not scan automatically) and an action that opens StackPad's logs folder in Windows Explorer. Use the existing shell, spacing, and theme; no new mockup required.
 - [ ] **13A.4 [A] Scale the UI with the window:** across MVP screens, adapt text, spacing, and control sizes as the window grows or shrinks. Keep layouts readable and controls usable without clipping or overlap at the minimum, normal, and maximized sizes. Use shared theme sizing and verify at all three sizes. Animation polish is not required for MVP.
-- [ ] **13A.5 [M] MVP check:** review the polished screens against the visual reference, use the app with real projects, and record issues in `docs/dogfood.md`.
+- [ ] **13A.5 [A] Show vault controls only where needed:** show Environment when the project root or an instance working folder contains `.env` or `.env.example`, when overrides are already saved, or when the user explicitly enables overrides. Check file presence only; do not read or import values. Projects without these signals should not see a vault password prompt. Saved overrides still require unlock when launching.
 
-## Phase 14: Packaging and polish
-
-- [ ] **14.1 [A] Windows deployment:** build a portable zip and an approved Tauri installer format (e.g. NSIS or WiX). Decide how the installer provisions WebView2 and any required runtime. Verify the installer on Windows without developer tools.
-- [ ] **14.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
-- [ ] **14.3 [A] App icon, About dialog, version number.**
-- [ ] **14.4 [A] README with screenshots and a quick start.**
-
-## Phase 15: Named environment profiles
+## Phase 15: Named environment profiles (pre-MVP)
 
 - [ ] **15.1 [A] Named profiles:** save multiple named environment configurations in the encrypted vault, including a default profile. Mask saved values by default and never log them.
 - [ ] **15.2 [A] Per-instance selection:** inject the selected profile at launch without rewriting `.env`. Instances in the same folder can use different profiles concurrently. Changes apply on next launch; users can explicitly restart to apply them now.
 
-## Phase 16: `.env` onboarding
+## Phase 16: `.env` onboarding (pre-MVP)
 
 - [ ] **16.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
 - [ ] **16.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
 - [ ] **16.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
+
+## Phase 16A: Release review and UI refinement
+
+- [ ] **16A.1 [M] Release review:** after all pre-MVP features are implemented, exercise the full app with real projects and review every screen and key state at minimum, normal, and maximized sizes. Record issues in `docs/dogfood.md` and agree on the UI changes.
+- [ ] **16A.2 [A] Release fixes and UI refinement:** apply the agreed changes, rerun the affected workflows, and complete maintainer review before starting packaging.
+
+## Phase 17: Packaging and polish
+
+Start after Phase 16A finishes. Complete packaging before beginning post-MVP work.
+
+- [ ] **17.1 [A] Windows deployment:** build a portable zip and an approved Tauri installer format (e.g. NSIS or WiX). Decide how the installer provisions WebView2 and any required runtime. Verify the installer on Windows without developer tools.
+- [ ] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
+- [ ] **17.3 [A] App icon, About dialog, version number.**
+- [ ] **17.4 [A] README with screenshots and a quick start.**
 
 ## Post-MVP (each needs its own ADR before starting)
 

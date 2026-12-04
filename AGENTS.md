@@ -15,7 +15,7 @@ Load the `chisle` skill and use the Chisle plugin when available. Apply both to 
 - Explain *why* in review notes, in plain language.
 
 **Maintainer checkpoints** (agents stop and wait at each one):
-1. **Interface gate:** stop where `PLAN.md` requires approval after the Architect proposes contracts.
+1. **Critical decisions:** ask only when a change needs maintainer direction, such as new dependencies, security-sensitive behavior, breaking public contracts, or an explicit approval gate in `PLAN.md`. Routine additive controller and IPC changes within an approved phase do not require a proposal.
 2. **End of phase:** continue through all tasks in the approved phase without pausing between them. Stop at the end of the phase or earlier for an interface gate or another required maintainer decision.
 
 ## 2. Stack (decided)
@@ -50,7 +50,7 @@ docs/review-notes/          one note per finished phase
 
 | Area | Rule |
 |---|---|
-| Public core and desktop IPC contracts | Architect drafts proposals in `docs/proposals/NNN-title.md`. The maintainer approves contracts at the interface gate; subsequent changes require another approved proposal. |
+| Public core and desktop IPC contracts | Keep existing callers compatible. Draft a proposal only when a critical decision requires maintainer approval. |
 | `docs/adr/**` | Agents draft, maintainer accepts. |
 | `PLAN.md`, `AGENTS.md`, `PROJECT_BRIEF.md` | Agents may tick `PLAN.md` checkboxes for fully finished tasks. Other edits require explicit maintainer direction. |
 | `tests/fixtures/**` | Agents may add; never edit or delete existing fixtures without approval. |
@@ -76,7 +76,7 @@ Use the dark desktop dashboard in [the visual brief](PROJECT_BRIEF.md#4-visual-d
 
 Compare rendered screens and affected states with the exports at 1440×900; verify fit and controls at the minimum and normal window sizes in `app/tauri.conf.json`. Record screenshots or measurements and intentional deviations in the phase review note.
 
-Close every Chromium instance you start for UI verification when checks finish, including on failure. Leave user-opened browser sessions alone.
+Use `agent-desktop` for native UI verification when available. Load its skill, run `agent-desktop status`, and verify in headless mode unless the maintainer explicitly requests headed mode. Use an isolated test profile and synthetic inputs. Close the app, terminals, and Chromium instances you started when checks finish, including on failure. Leave user-opened sessions alone unless the maintainer explicitly requests cleanup.
 
 Buttons keep fixed dimensions for their shared variant or action slot; changing a label must not resize or shift a control. Size each variant for its longest current label and reuse it consistently. For UI copy, typography, or visual-cleanup work, load and follow the `de-slop` skill when available; do not install it without approval.
 
@@ -188,7 +188,7 @@ cargo +1.90.0 check --workspace --all-targets --locked
 ## 10. When to stop and ask
 
 Stop and ask the maintainer (do not guess) if:
-- a public contract or module boundary needs to change,
+- a public contract needs a breaking change or a module boundary needs a critical architecture decision,
 - a task is ambiguous or its acceptance criteria conflict,
 - a test seems wrong,
 - you are about to add a dependency,

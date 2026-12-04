@@ -327,3 +327,74 @@ fn failed_validation_and_store_write_preserve_draft_and_existing_bytes() {
     assert_eq!(fs::read(store_path).unwrap(), original);
     assert_eq!(before, detect_project(&folder).unwrap().instances[1].args);
 }
+
+#[test]
+fn adding_instance_allows_same_folder_and_survives_reload() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let state = app(&temp);
+    let project_id = state
+        .project_add(&draft(
+            folder.clone(),
+            vec![instance("frontend", folder.clone(), true)],
+        ))
+        .unwrap();
+    let original = ProjectStore::open(temp.path().join("projects.json"))
+        .list()
+        .unwrap()
+        .remove(0)
+        .project
+        .instances[0]
+        .id
+        .clone();
+
+    let added = state
+        .project_instance_add(&project_id, &instance("backend", folder.clone(), true))
+        .unwrap();
+    assert_ne!(original, added);
+
+    let reloaded = app(&temp).project_detail(&project_id).unwrap();
+    assert_eq!(reloaded.instances.len(), 2);
+    let saved = ProjectStore::open(temp.path().join("projects.json"))
+        .list()
+        .unwrap();
+    assert_eq!(
+        saved[0].project.instances[0].working_dir,
+        saved[0].project.instances[1].working_dir
+    );
+}
+
+#[test]
+fn adding_custom_and_detected_drafts_validates_and_failure_changes_nothing() {
+    let temp = TempDir::new();
+    let folder = fixture("monorepo-front-back");
+    let state = app(&temp);
+    let project_id = state
+        .project_add(&draft(
+            folder.clone(),
+            vec![instance("existing", folder.clone(), true)],
+        ))
+        .unwrap();
+    let store_path = temp.path().join("projects.json");
+    let before = fs::read(&store_path).unwrap();
+
+    let mut invalid = instance(" ", folder.clone(), true);
+    invalid.edited_command = Some("\"unterminated".into());
+    let error = state
+        .project_instance_add(&project_id, &invalid)
+        .unwrap_err();
+    assert!(error.fields.contains_key("name"));
+    assert!(error.fields.contains_key("command"));
+    assert_eq!(fs::read(&store_path).unwrap(), before);
+
+    let mut detected = detect_project(&folder).unwrap().instances.remove(0);
+    detected.name = "detected addition".into();
+    state.project_instance_add(&project_id, &detected).unwrap();
+    let mut custom = instance("custom addition", folder, true);
+    custom.edited_command = Some(r#"node "custom server.js" --watch"#.into());
+    state.project_instance_add(&project_id, &custom).unwrap();
+    assert_eq!(
+        state.project_detail(&project_id).unwrap().instances.len(),
+        3
+    );
+}

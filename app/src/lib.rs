@@ -7,11 +7,12 @@ use stackpad_core::{
         ProjectId,
     },
     process::{ProcessBackend, ProcessEvent},
-    session::{Session, SessionEventData},
-    store::{ProjectStore, StoreError},
+    session::{PreparedLaunch, Session, SessionEventData},
+    store::{EnvironmentChange, ProjectStore, StoreError},
+    urlscan::UrlScanner,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -57,6 +58,16 @@ pub struct InstanceDetail {
     pub metrics: Option<ProcessMetrics>,
     pub loopback_port: Option<u16>,
     pub exit_code: Option<u32>,
+    pub can_open_browser: bool,
+    pub expo_url: Option<String>,
+    pub expo_qr: Option<ExpoQr>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpoQr {
+    pub size: usize,
+    pub modules: Vec<bool>,
 }
 
 fn serialize_instance_state<S>(state: &InstanceState, serializer: S) -> Result<S::Ok, S::Error>
@@ -122,10 +133,36 @@ pub struct CommandError {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceSettings {
+    pub command: SettingsCommand,
+    pub working_directory: PathBuf,
+    pub flags: Vec<String>,
+    pub manual_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsCommand {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstanceSettingsSaveResult {
+    SavedOnly,
+    Restarted,
+    SavedButRuntimeError { stage: String, message: String },
+}
+
 impl From<StoreError> for CommandError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound => Self::new("project_not_found"),
+            StoreError::VaultLocked => Self::new("vault_locked"),
+            StoreError::VaultAuthenticationFailed => Self::new("vault_authentication_failed"),
+            StoreError::InvalidProject => Self::new("invalid_request"),
             _ => Self::new("store_unavailable"),
         }
     }
@@ -138,6 +175,7 @@ impl CommandError {
             message: match code {
                 "project_not_found" => "Project was not found.",
                 "invalid_request" => "Request is invalid.",
+                "invalid_settings" => "Review the instance settings.",
                 "project_active" => "Stop the project before removing it.",
                 "action_in_progress" => "Another project action is in progress.",
                 "no_instances" => "Project has no runnable instances.",
@@ -145,11 +183,68 @@ impl CommandError {
                 "run_failed" => "The project could not be started.",
                 "stop_failed" => "The project could not be stopped. Retry the operation.",
                 "shutdown_failed" => "Some projects could not be stopped. Retry shutdown.",
+                "browser_unavailable" => "No usable browser URL is available.",
+                "browser_open_failed" => "Could not open the browser.",
                 _ => "Projects are temporarily unavailable.",
             }
             .to_owned(),
         }
     }
+}
+
+fn settings_from(instance: &Instance) -> InstanceSettings {
+    InstanceSettings {
+        command: SettingsCommand {
+            executable: instance.command.executable.clone(),
+            args: instance.command.args.clone(),
+        },
+        working_directory: instance.working_dir.clone(),
+        flags: instance.flags.clone(),
+        manual_url: instance.manual_url.clone(),
+    }
+}
+
+fn apply_settings(instance: &mut Instance, settings: &InstanceSettings) {
+    instance.command = Command {
+        executable: settings.command.executable.clone(),
+        args: settings.command.args.clone(),
+    };
+    instance.working_dir = settings.working_directory.clone();
+    instance.flags = settings.flags.clone();
+    instance.manual_url = settings.manual_url.clone();
+}
+
+fn validate_settings(
+    previous: &InstanceSettings,
+    settings: &InstanceSettings,
+) -> Result<(), CommandError> {
+    let executable = settings.command.executable.to_string_lossy();
+    let working_directory = settings.working_directory.to_string_lossy();
+    let fields = std::iter::once(executable.as_ref())
+        .chain(settings.command.args.iter().map(String::as_str))
+        .chain(settings.flags.iter().map(String::as_str))
+        .chain(std::iter::once(working_directory.as_ref()))
+        .chain(settings.manual_url.iter().map(String::as_str));
+    if (previous.command.executable != settings.command.executable
+        && (settings.command.executable.as_os_str().is_empty()
+            || settings
+                .command
+                .executable
+                .to_string_lossy()
+                .trim()
+                .is_empty()))
+        || fields.into_iter().any(|value| value.contains('\0'))
+        || settings.manual_url != previous.manual_url
+            && settings.manual_url.as_deref().is_some_and(|value| {
+                tauri::Url::parse(value).map_or(true, |url| {
+                    !matches!(url.scheme(), "http" | "https" | "exp")
+                        || url.host_str().is_none_or(str::is_empty)
+                })
+            })
+    {
+        return Err(CommandError::new("invalid_settings"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,13 +374,16 @@ pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
 
 enum WorkerCommand {
     Run(mpsc::Sender<Result<(), bool>>),
+    AddInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
     Start(InstanceId, mpsc::Sender<Result<(), bool>>),
     StopInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
+    UpdateSettings(InstanceId, mpsc::Sender<InstanceSettingsSaveResult>),
     Stop(mpsc::Sender<Result<(), ()>>),
     Shutdown(mpsc::Sender<Result<(), ()>>),
     Active(mpsc::Sender<bool>),
     Metrics(mpsc::Sender<BTreeMap<String, ProcessMetrics>>),
     LogPath(InstanceId, mpsc::Sender<Option<PathBuf>>),
+    InstanceActive(InstanceId, mpsc::Sender<bool>),
 }
 
 struct Worker {
@@ -299,8 +397,141 @@ struct WorkerView {
     ports: BTreeMap<String, u16>,
     exits: BTreeMap<String, u32>,
     logs: BTreeMap<String, InstanceLogBuffer>,
+    browser_runs: BTreeMap<String, BrowserRun>,
     stopping: bool,
     running_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct BrowserRun {
+    requested: u64,
+    observed: u64,
+    active: bool,
+    scanner: Option<UrlScanner>,
+    discovered_expo: Option<String>,
+    discovery_ports: BTreeSet<u16>,
+    discovery_token: Option<Arc<()>>,
+}
+
+fn browser_url<'a>(instance: &'a Instance, view: Option<&'a WorkerView>) -> Option<&'a str> {
+    if instance.stack == DetectedStack::Expo && expo_url(instance, view).is_some() {
+        return None;
+    }
+    let detected = || {
+        let run = view?.browser_runs.get(instance.id.as_str())?;
+        (run.active && run.requested == run.observed)
+            .then(|| run.scanner.as_ref()?.current().browser.as_deref())
+            .flatten()
+    };
+    instance
+        .manual_url
+        .as_deref()
+        .filter(|url| valid_browser_url(url))
+        .or_else(|| detected().filter(|url| valid_browser_url(url)))
+}
+
+fn valid_browser_url(value: &str) -> bool {
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.ends_with(':') {
+        return false;
+    }
+    tauri::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn display_log_text(line: &str) -> String {
+    let mut chars = line.chars().peekable();
+    let mut output = String::with_capacity(line.len());
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            output.push(ch);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => output.push(ch),
+        }
+    }
+    output
+}
+
+fn expo_url<'a>(instance: &'a Instance, view: Option<&'a WorkerView>) -> Option<&'a str> {
+    if instance.stack != DetectedStack::Expo {
+        return None;
+    }
+    let detected = || {
+        let run = view?.browser_runs.get(instance.id.as_str())?;
+        (run.active && run.requested == run.observed)
+            .then(|| {
+                run.scanner
+                    .as_ref()?
+                    .current()
+                    .expo
+                    .as_deref()
+                    .filter(|url| valid_expo_url(url))
+                    .or(run.discovered_expo.as_deref())
+            })
+            .flatten()
+    };
+    instance
+        .manual_url
+        .as_deref()
+        .filter(|url| valid_expo_url(url))
+        .or_else(|| detected().filter(|url| valid_expo_url(url)))
+}
+
+fn valid_expo_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("exp") && valid_browser_url(&format!("http://{rest}"))
+}
+
+fn expo_readiness_port(line: &str) -> Option<u16> {
+    let line = line.trim();
+    let address = line
+        .strip_prefix("Waiting on http://localhost:")
+        .or_else(|| line.strip_prefix("Waiting on http://127.0.0.1:"))?;
+    let port = address.strip_suffix('/').unwrap_or(address);
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -378,8 +609,31 @@ fn epoch_millis() -> String {
         .to_string()
 }
 
+fn prepare_launches(
+    store: &Mutex<ProjectStore>,
+    project: &ProjectId,
+    targets: &[InstanceId],
+) -> Result<Vec<PreparedLaunch>, bool> {
+    let store = store.lock().map_err(|_| false)?;
+    targets
+        .iter()
+        .map(|id| {
+            store
+                .resolve_launch_instance(project, id)
+                .map(PreparedLaunch::new)
+                .map_err(|error| matches!(error, StoreError::VaultLocked))
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct VaultState {
+    pub configured: bool,
+    pub unlocked: bool,
+}
+
 pub struct AppState {
-    store: Mutex<ProjectStore>,
+    store: Arc<Mutex<ProjectStore>>,
     store_path: PathBuf,
     logs: Arc<LogStore>,
     backend: Arc<dyn ProcessBackend>,
@@ -388,6 +642,7 @@ pub struct AppState {
     operations: Mutex<()>,
     shutting_down: Mutex<bool>,
     invalidations: Arc<Mutex<Vec<mpsc::SyncSender<()>>>>,
+    expo_discovery: Option<Arc<dyn Fn(u16) -> Option<String> + Send + Sync>>,
 }
 
 impl AppState {
@@ -401,7 +656,7 @@ impl AppState {
 
     pub fn with_backend(path: PathBuf, logs: PathBuf, backend: Arc<dyn ProcessBackend>) -> Self {
         Self {
-            store: Mutex::new(ProjectStore::open(path.clone())),
+            store: Arc::new(Mutex::new(ProjectStore::open(path.clone()))),
             store_path: path,
             logs: Arc::new(LogStore::new(logs)),
             backend,
@@ -410,7 +665,195 @@ impl AppState {
             operations: Mutex::new(()),
             shutting_down: Mutex::new(false),
             invalidations: Arc::new(Mutex::new(Vec::new())),
+            expo_discovery: None,
         }
+    }
+
+    pub fn with_expo_discovery(
+        mut self,
+        discover: impl Fn(u16) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.expo_discovery = Some(Arc::new(discover));
+        self
+    }
+
+    pub fn vault_get_state(&self) -> Result<VaultState, CommandError> {
+        let _operation = self.operation_guard()?;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        Ok(VaultState {
+            configured: store.vault_configured().map_err(CommandError::from)?,
+            unlocked: store.is_unlocked(),
+        })
+    }
+
+    pub fn vault_unlock(&self, passphrase: String) -> Result<VaultState, CommandError> {
+        let _operation = self.operation_guard()?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        store
+            .unlock_for_desktop(passphrase)
+            .map_err(CommandError::from)?;
+        Ok(VaultState {
+            configured: true,
+            unlocked: true,
+        })
+    }
+
+    pub fn vault_lock(&self) -> Result<VaultState, CommandError> {
+        let _operation = self.operation_guard()?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        store.lock();
+        Ok(VaultState {
+            configured: store.vault_configured().map_err(CommandError::from)?,
+            unlocked: false,
+        })
+    }
+
+    pub fn instance_environment_list(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let _operation = self.operation_guard()?;
+        let project =
+            ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_names(&project, &instance)
+            .map_err(CommandError::from)
+    }
+
+    pub fn instance_environment_reveal(
+        &self,
+        project: &str,
+        instance: &str,
+        key: &str,
+    ) -> Result<String, CommandError> {
+        let _operation = self.operation_guard()?;
+        let project =
+            ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_value(&project, &instance, key)
+            .map_err(CommandError::from)?
+            .ok_or_else(|| CommandError::new("invalid_request"))
+    }
+
+    pub fn instance_environment_save(
+        &self,
+        project: &str,
+        instance: &str,
+        changes: &[EnvironmentChange],
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let project =
+            ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .update_environment(&project, &instance, changes)
+            .map_err(CommandError::from)
+    }
+
+    pub fn instance_settings_get(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<InstanceSettings, CommandError> {
+        let (_, id) = self.load_saved_instance(project_id, instance_id)?;
+        let project_id = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&project_id)?;
+        let instance = project
+            .instances
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CommandError::new("project_not_found"))?;
+        Ok(settings_from(instance))
+    }
+
+    pub fn instance_settings_save(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        settings: InstanceSettings,
+    ) -> Result<InstanceSettingsSaveResult, CommandError> {
+        let _operation = self.operation_guard()?;
+        let project_id = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let instance_id = InstanceId::new(instance_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let summary = store
+            .list()
+            .map_err(CommandError::from)?
+            .into_iter()
+            .find(|item| item.project.id == project_id)
+            .ok_or_else(|| CommandError::new("project_not_found"))?;
+        let mut project = summary.project;
+        let instance = project
+            .instances
+            .iter_mut()
+            .find(|item| item.id == instance_id)
+            .ok_or_else(|| CommandError::new("project_not_found"))?;
+        let previous = settings_from(instance);
+        if previous == settings {
+            return Ok(InstanceSettingsSaveResult::SavedOnly);
+        }
+        validate_settings(&previous, &settings)?;
+        if previous.working_directory != settings.working_directory
+            && (!settings.working_directory.is_absolute() || !settings.working_directory.is_dir())
+        {
+            return Err(CommandError::new("invalid_settings"));
+        }
+        apply_settings(instance, &settings);
+        store
+            .update_metadata(&project)
+            .map_err(CommandError::from)?;
+        drop(store);
+        drop(project);
+        self.invalidate();
+        let Ok(tx) = self.worker_tx(project_id.as_str()) else {
+            return Ok(InstanceSettingsSaveResult::SavedOnly);
+        };
+        let (reply, result) = mpsc::channel();
+        if tx
+            .send(WorkerCommand::UpdateSettings(instance_id, reply))
+            .is_err()
+        {
+            return Ok(InstanceSettingsSaveResult::SavedButRuntimeError {
+                stage: "worker".into(),
+                message: "Settings saved, but runtime state could not be updated.".into(),
+            });
+        }
+        let outcome =
+            result
+                .recv()
+                .unwrap_or_else(|_| InstanceSettingsSaveResult::SavedButRuntimeError {
+                    stage: "worker".into(),
+                    message: "Settings saved, but runtime state could not be updated.".into(),
+                });
+        self.invalidate();
+        Ok(outcome)
     }
 
     pub fn projects_list(&self) -> Result<ProjectsSnapshot, CommandError> {
@@ -516,6 +959,17 @@ impl AppState {
                 } else {
                     state
                 };
+                let expo_url = expo_url(instance, view);
+                let expo_qr = expo_url.and_then(|url| {
+                    qrcode::QrCode::new(url.as_bytes()).ok().map(|code| ExpoQr {
+                        size: code.width(),
+                        modules: code
+                            .to_colors()
+                            .into_iter()
+                            .map(|color| color == qrcode::Color::Dark)
+                            .collect(),
+                    })
+                });
                 InstanceDetail {
                     id: instance.id.to_string(),
                     name: instance.name.clone(),
@@ -539,6 +993,9 @@ impl AppState {
                         .flatten(),
                     loopback_port: view.and_then(|v| v.ports.get(instance.id.as_str()).copied()),
                     exit_code: view.and_then(|v| v.exits.get(instance.id.as_str()).copied()),
+                    can_open_browser: browser_url(instance, view).is_some(),
+                    expo_url: expo_url.map(str::to_owned),
+                    expo_qr,
                 }
             })
             .collect();
@@ -727,6 +1184,118 @@ impl AppState {
         Ok(id)
     }
 
+    pub fn project_instance_add(
+        &self,
+        project_id: &str,
+        draft: &InstanceDraft,
+    ) -> Result<InstanceId, AddProjectError> {
+        let unavailable = || AddProjectError {
+            code: "store_unavailable".into(),
+            message: "Projects are temporarily unavailable.".into(),
+            fields: BTreeMap::new(),
+        };
+        let mut fields = BTreeMap::new();
+        if !draft.selected {
+            fields.insert("instances".into(), "Select an instance.".into());
+        }
+        if draft.name.trim().is_empty() {
+            fields.insert("name".into(), "Enter an instance name.".into());
+        }
+        if draft.working_dir.as_os_str().is_empty() {
+            fields.insert("folder".into(), "Enter a working folder.".into());
+        }
+        let command = match &draft.edited_command {
+            Some(value) => split_command(value)
+                .filter(|parts| parts.first().is_some_and(|part| !part.is_empty()))
+                .map(|parts| (PathBuf::from(&parts[0]), parts[1..].to_vec())),
+            None if !draft.executable.as_os_str().is_empty() => {
+                Some((draft.executable.clone(), draft.args.clone()))
+            }
+            None => None,
+        };
+        if command.is_none() {
+            fields.insert("command".into(), "Enter a valid command.".into());
+        }
+        if !fields.is_empty() {
+            return Err(AddProjectError::invalid(fields));
+        }
+        let _operation = self.operation_guard().map_err(|_| unavailable())?;
+        let project_id = ProjectId::new(project_id.to_owned()).map_err(|_| unavailable())?;
+        let mut store = self.store.lock().map_err(|_| unavailable())?;
+        let project = store
+            .list()
+            .map_err(|_| unavailable())?
+            .into_iter()
+            .find(|row| row.project.id == project_id)
+            .ok_or_else(unavailable)?
+            .project;
+        if project
+            .instances
+            .iter()
+            .any(|i| i.name.trim().eq_ignore_ascii_case(draft.name.trim()))
+        {
+            return Err(AddProjectError::invalid(BTreeMap::from([(
+                "name".into(),
+                "Instance names must be unique.".into(),
+            )])));
+        }
+        let id = loop {
+            let candidate = format!(
+                "instance-{}-{}",
+                std::process::id(),
+                NEXT_PROJECT_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            if !project.instances.iter().any(|i| i.id.as_str() == candidate) {
+                break InstanceId::new(candidate).map_err(|_| unavailable())?;
+            }
+        };
+        let (executable, args) = command.ok_or_else(unavailable)?;
+        let instance = Instance {
+            id: id.clone(),
+            name: draft.name.trim().to_owned(),
+            working_dir: draft.working_dir.clone(),
+            stack: match draft.stack {
+                DraftStack::Unknown => DetectedStack::Unknown,
+                DraftStack::Node => DetectedStack::Node,
+                DraftStack::Vite => DetectedStack::Vite,
+                DraftStack::Expo => DetectedStack::Expo,
+                DraftStack::Cargo => DetectedStack::Cargo,
+            },
+            command: Command { executable, args },
+            flags: Vec::new(),
+            environment: BTreeMap::new(),
+            manual_url: None,
+        };
+        store
+            .add_instance_metadata(&project_id, &instance)
+            .map_err(|_| unavailable())?;
+        drop(store);
+        self.invalidate();
+        let sync_error = || AddProjectError {
+            code: "runtime_sync_failed".into(),
+            message: "Instance saved, but runtime synchronization failed. Reload the project."
+                .into(),
+            fields: BTreeMap::new(),
+        };
+        let worker = self
+            .workers
+            .lock()
+            .map_err(|_| sync_error())?
+            .get(project_id.as_str())
+            .map(|w| w.tx.clone());
+        if let Some(worker) = worker {
+            let (reply, result) = mpsc::channel();
+            worker
+                .send(WorkerCommand::AddInstance(id.clone(), reply))
+                .map_err(|_| sync_error())?;
+            result
+                .recv()
+                .map_err(|_| sync_error())?
+                .map_err(|_| sync_error())?;
+        }
+        Ok(id)
+    }
+
     pub fn subscribe_invalidations(&self) -> Receiver<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         if let Ok(mut listeners) = self.invalidations.lock() {
@@ -839,6 +1408,46 @@ impl AppState {
             .operations
             .lock()
             .map_err(|_| CommandError::new("shutdown_failed"))?;
+        self.shutdown_locked()
+    }
+
+    pub fn shutdown_if_idle(&self) -> Result<bool, CommandError> {
+        let _operation = self
+            .operations
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))?;
+        {
+            let workers = self
+                .workers
+                .lock()
+                .map_err(|_| CommandError::new("shutdown_failed"))?;
+            for worker in workers.values() {
+                let (reply, result) = mpsc::channel();
+                worker
+                    .tx
+                    .send(WorkerCommand::Active(reply))
+                    .map_err(|_| CommandError::new("shutdown_failed"))?;
+                if result
+                    .recv()
+                    .map_err(|_| CommandError::new("shutdown_failed"))?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        *self
+            .shutting_down
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))? = true;
+        self.shutdown_locked()?;
+        Ok(true)
+    }
+
+    fn shutdown_locked(&self) -> Result<(), CommandError> {
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))?
+            .lock();
         let mut workers = self
             .workers
             .lock()
@@ -920,6 +1529,7 @@ impl AppState {
                     ports: BTreeMap::new(),
                     exits: BTreeMap::new(),
                     logs: BTreeMap::new(),
+                    browser_runs: BTreeMap::new(),
                     stopping: true,
                     running_since: None,
                 },
@@ -1064,6 +1674,91 @@ impl AppState {
             .map_err(|_| CommandError::new("store_unavailable"))
     }
 
+    pub fn instance_open_browser(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        open: impl FnOnce(&str) -> Result<(), ()>,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, id) = self.load_saved_instance(project_id, instance_id)?;
+        let instance = project
+            .instances
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CommandError::new("instance_not_found"))?;
+        if instance
+            .manual_url
+            .as_deref()
+            .is_none_or(|url| !valid_browser_url(url))
+            && let Ok(tx) = self.worker_tx(project_id)
+        {
+            let (reply, result) = mpsc::channel();
+            tx.send(WorkerCommand::InstanceActive(id, reply))
+                .map_err(|_| CommandError::new("browser_unavailable"))?;
+            if !result.recv().unwrap_or(false) {
+                return Err(CommandError::new("browser_unavailable"));
+            }
+        }
+        let url = {
+            let views = self
+                .views
+                .lock()
+                .map_err(|_| CommandError::new("store_unavailable"))?;
+            browser_url(instance, views.get(project_id))
+                .ok_or_else(|| CommandError::new("browser_unavailable"))?
+                .to_owned()
+        };
+        open(&url).map_err(|_| CommandError::new("browser_open_failed"))
+    }
+
+    pub fn project_open_browser(
+        &self,
+        project_id: &str,
+        mut open: impl FnMut(&str) -> Result<(), ()>,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let id = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("project_not_found"))?;
+        let project = self.load_project(&id)?;
+        let tx = self.worker_tx(project_id)?;
+        let mut failed = false;
+        for instance in &project.instances {
+            let (reply, result) = mpsc::channel();
+            tx.send(WorkerCommand::InstanceActive(instance.id.clone(), reply))
+                .map_err(|_| CommandError::new("browser_unavailable"))?;
+            if !result.recv().unwrap_or(false) {
+                continue;
+            }
+            let url = {
+                let views = self
+                    .views
+                    .lock()
+                    .map_err(|_| CommandError::new("store_unavailable"))?;
+                let view = views.get(project_id);
+                if !view.is_some_and(|view| {
+                    view.states.get(instance.id.as_str()) == Some(&InstanceState::Running)
+                }) || expo_url(instance, view)
+                    .is_some_and(|url| qrcode::QrCode::new(url.as_bytes()).is_ok())
+                {
+                    None
+                } else {
+                    browser_url(instance, view).map(str::to_owned)
+                }
+            };
+            if let Some(url) = url
+                && open(&url).is_err()
+            {
+                failed = true;
+            }
+        }
+        if failed {
+            Err(CommandError::new("browser_open_failed"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn load_project(&self, id: &ProjectId) -> Result<Project, CommandError> {
         let store = self
             .store
@@ -1106,24 +1801,16 @@ impl AppState {
         let logs = self.logs.clone();
         let views = self.views.clone();
         let invalidations = self.invalidations.clone();
+        let shared_store = self.store.clone();
+        let event_store = self.store.clone();
+        let expo_discovery = self.expo_discovery.clone();
+        let shared_project_id = project.id.clone();
         let worker_id = id.to_owned();
-        let instances = project
+        let mut instances = project
             .instances
             .iter()
             .map(|i| i.id.clone())
             .collect::<Vec<_>>();
-        let locked_instances = store
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|p| p.project.id.as_str() == worker_id)
-            .map(|p| {
-                p.has_saved_overrides
-                    .into_iter()
-                    .filter_map(|(id, encrypted)| encrypted.then_some(id))
-                    .collect::<std::collections::BTreeSet<_>>()
-            })
-            .unwrap_or_default();
         let join = thread::spawn(move || {
             let (wake_tx, wake_rx) = mpsc::sync_channel(1);
             let mut session = Session::new(
@@ -1134,8 +1821,10 @@ impl AppState {
                 events_tx,
             );
             let event_invalidations = invalidations.clone();
+            let discovery_invalidations = invalidations.clone();
             let event_views = views.clone();
             let event_worker_id = worker_id.clone();
+            let event_project_id = shared_project_id.clone();
             let event_thread = thread::spawn(move || {
                 while let Ok(event) = events_rx.recv() {
                     match event.data {
@@ -1154,9 +1843,70 @@ impl AppState {
                             let _ = wake_tx.try_send(());
                         }
                         SessionEventData::Log(log) => {
+                            let port = if matches!(
+                                log.line.stream,
+                                stackpad_core::model::OutputStream::Stdout
+                            ) {
+                                expo_readiness_port(&display_log_text(&log.line.text))
+                            } else {
+                                None
+                            };
+                            let eligible = port.is_some()
+                                && expo_discovery.is_some()
+                                && event_store
+                                    .lock()
+                                    .ok()
+                                    .and_then(|store| store.list().ok())
+                                    .and_then(|projects| {
+                                        projects
+                                            .into_iter()
+                                            .find(|p| p.project.id == event_project_id)
+                                    })
+                                    .and_then(|p| {
+                                        p.project
+                                            .instances
+                                            .into_iter()
+                                            .find(|i| i.id == event.instance_id)
+                                    })
+                                    .is_some_and(|i| {
+                                        i.stack == DetectedStack::Expo && i.manual_url.is_none()
+                                    });
+                            let mut request = None;
                             if let Ok(mut all) = event_views.lock()
                                 && let Some(view) = all.get_mut(&event_worker_id)
                             {
+                                if let Some(run) =
+                                    view.browser_runs.get_mut(event.instance_id.as_str())
+                                    && run.active
+                                    && run.requested == run.observed
+                                    && let Some(scanner) = run.scanner.as_mut()
+                                {
+                                    let previous = scanner.current().browser.clone();
+                                    let previous_expo = scanner.current().expo.clone();
+                                    scanner.scan(&log.line.text);
+                                    if previous != scanner.current().browser
+                                        || previous_expo != scanner.current().expo
+                                    {
+                                        let _ = wake_tx.try_send(());
+                                    }
+                                    if eligible
+                                        && scanner
+                                            .current()
+                                            .expo
+                                            .as_deref()
+                                            .filter(|url| valid_expo_url(url))
+                                            .is_none()
+                                        && run.discovered_expo.is_none()
+                                        && let Some(port) = port
+                                        && run.discovery_ports.len() < 4
+                                        && run.discovery_ports.insert(port)
+                                    {
+                                        request = run
+                                            .discovery_token
+                                            .clone()
+                                            .map(|token| (port, run.observed, token));
+                                    }
+                                }
                                 view.logs
                                     .entry(event.instance_id.to_string())
                                     .or_default()
@@ -1168,8 +1918,44 @@ impl AppState {
                                         .to_owned(),
                                         timestamp: epoch_millis(),
                                         error_looking: log.error_looking,
-                                        text: log.line.text,
+                                        text: display_log_text(&log.line.text),
                                     });
+                            }
+                            if let Some((port, generation, token)) = request
+                                && let Some(discover) = expo_discovery.clone()
+                            {
+                                let views = event_views.clone();
+                                let worker_id = event_worker_id.clone();
+                                let instance_id = event.instance_id.to_string();
+                                let invalidations = discovery_invalidations.clone();
+                                thread::spawn(move || {
+                                    let result = discover(port)
+                                        .filter(|url| url.len() <= 2048 && valid_expo_url(url));
+                                    if let Some(url) = result
+                                        && let Ok(mut all) = views.lock()
+                                        && let Some(run) =
+                                            all.get_mut(&worker_id).and_then(|view| {
+                                                view.browser_runs.get_mut(&instance_id)
+                                            })
+                                        && run.active
+                                        && run.requested == generation
+                                        && run.observed == generation
+                                        && run
+                                            .discovery_token
+                                            .as_ref()
+                                            .is_some_and(|current| Arc::ptr_eq(current, &token))
+                                        && run
+                                            .scanner
+                                            .as_ref()
+                                            .and_then(|scanner| scanner.current().expo.as_deref())
+                                            .filter(|url| valid_expo_url(url))
+                                            .is_none()
+                                    {
+                                        run.discovered_expo = Some(url);
+                                        drop(all);
+                                        publish_invalidation(&invalidations);
+                                    }
+                                });
                             }
                         }
                         SessionEventData::LogPreview(line) => {
@@ -1187,16 +1973,41 @@ impl AppState {
                                         .to_owned(),
                                         timestamp: epoch_millis(),
                                         error_looking: false,
-                                        text: line.text,
+                                        text: display_log_text(&line.text),
                                     });
                             }
                         }
                         SessionEventData::Status(status) => {
                             if let Ok(mut all) = event_views.lock()
                                 && let Some(view) = all.get_mut(&event_worker_id)
-                                && status.state() != InstanceState::Running
                             {
-                                view.ports.remove(event.instance_id.as_str());
+                                let run = view
+                                    .browser_runs
+                                    .entry(event.instance_id.to_string())
+                                    .or_default();
+                                match status.state() {
+                                    InstanceState::Starting => {
+                                        run.observed += 1;
+                                        run.active = run.observed == run.requested;
+                                        run.scanner = run.active.then(|| UrlScanner::new(None));
+                                        run.discovered_expo = None;
+                                        run.discovery_ports.clear();
+                                        run.discovery_token = Some(Arc::new(()));
+                                    }
+                                    InstanceState::Exited
+                                    | InstanceState::Failed
+                                    | InstanceState::Stopped => {
+                                        run.active = false;
+                                        run.scanner = None;
+                                        run.discovered_expo = None;
+                                        run.discovery_ports.clear();
+                                        run.discovery_token = None;
+                                    }
+                                    _ => {}
+                                }
+                                if status.state() != InstanceState::Running {
+                                    view.ports.remove(event.instance_id.as_str());
+                                }
                                 if matches!(
                                     status.state(),
                                     InstanceState::Starting
@@ -1229,7 +2040,47 @@ impl AppState {
                 }
                 let Some(command) = command else { continue };
                 match command {
+                    WorkerCommand::AddInstance(id, reply) => {
+                        let instance = shared_store
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.list().ok())
+                            .and_then(|projects| {
+                                projects
+                                    .into_iter()
+                                    .find(|p| p.project.id == shared_project_id)
+                            })
+                            .and_then(|p| p.project.instances.into_iter().find(|i| i.id == id));
+                        let result = instance
+                            .ok_or(())
+                            .and_then(|instance| session.insert_instance(instance).map_err(|_| ()));
+                        if result.is_ok() {
+                            instances.push(id);
+                            update_projection(&session, &views, &worker_id, &instances);
+                        }
+                        let _ = reply.send(result);
+                    }
                     WorkerCommand::Run(reply) => {
+                        let targets: Vec<_> = instances
+                            .iter()
+                            .filter(|id| {
+                                session.status(id).is_none_or(|s| {
+                                    !matches!(
+                                        s.state(),
+                                        InstanceState::Running | InstanceState::Starting
+                                    )
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        let prepared =
+                            match prepare_launches(&shared_store, &shared_project_id, &targets) {
+                                Ok(prepared) => prepared,
+                                Err(locked) => {
+                                    let _ = reply.send(Err(locked));
+                                    continue;
+                                }
+                            };
                         if let Ok(mut all) = views.lock()
                             && let Some(view) = all.get_mut(&worker_id)
                         {
@@ -1242,20 +2093,34 @@ impl AppState {
                                 }) {
                                     view.ports.remove(id.as_str());
                                     view.exits.remove(id.as_str());
+                                    let run = view.browser_runs.entry(id.to_string()).or_default();
+                                    run.requested += 1;
+                                    run.active = false;
+                                    run.scanner = None;
                                 }
                             }
                         }
-                        let result = session.run_all().map_err(|_| {
-                            locked_instances.iter().any(|id| {
-                                session
-                                    .status(id)
-                                    .is_some_and(|s| s.state() == InstanceState::Failed)
-                            })
-                        });
+                        let mut result = Ok(());
+                        for (id, launch) in targets.iter().zip(prepared) {
+                            if session.start_prepared(id, launch).is_err() {
+                                result = Err(false);
+                            }
+                        }
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
                     WorkerCommand::Start(id, reply) => {
+                        let mut prepared = match prepare_launches(
+                            &shared_store,
+                            &shared_project_id,
+                            std::slice::from_ref(&id),
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(locked) => {
+                                let _ = reply.send(Err(locked));
+                                continue;
+                            }
+                        };
                         let inactive = session.status(&id).is_none_or(|status| {
                             !matches!(
                                 status.state(),
@@ -1267,25 +2132,96 @@ impl AppState {
                             && let Some(view) = all.get_mut(&worker_id)
                         {
                             view.ports.remove(id.as_str());
+                            let run = view.browser_runs.entry(id.to_string()).or_default();
+                            run.requested += 1;
+                            run.active = false;
+                            run.scanner = None;
                         }
-                        let result = session
-                            .start(&id)
-                            .map_err(|_| locked_instances.contains(&id));
+                        let result = prepared.pop().ok_or(false).and_then(|launch| {
+                            session.start_prepared(&id, launch).map_err(|_| false)
+                        });
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
                     WorkerCommand::StopInstance(id, reply) => {
+                        if let Ok(mut all) = views.lock()
+                            && let Some(run) = all
+                                .get_mut(&worker_id)
+                                .and_then(|view| view.browser_runs.get_mut(id.as_str()))
+                        {
+                            run.active = false;
+                            run.scanner = None;
+                        }
+                        publish_invalidation(&invalidations);
                         let result = session.stop(&id).map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
+                    WorkerCommand::UpdateSettings(id, reply) => {
+                        let active = session.status(&id).is_some_and(|status| {
+                            matches!(
+                                status.state(),
+                                InstanceState::Running | InstanceState::Starting
+                            )
+                        });
+                        let outcome = if !active {
+                            InstanceSettingsSaveResult::SavedOnly
+                        } else {
+                            match prepare_launches(&shared_store, &shared_project_id, std::slice::from_ref(&id))
+                                .and_then(|mut prepared| prepared.pop().ok_or(false)) {
+                                Err(locked) => InstanceSettingsSaveResult::SavedButRuntimeError {
+                                    stage: "preflight".into(),
+                                    message: if locked {
+                                        "Saved settings; unlock saved overrides before restart."
+                                    } else {
+                                        "Saved settings, but the replacement run could not be prepared."
+                                    }.into(),
+                                },
+                                Ok(launch) => if session.stop(&id).is_err() {
+                                    InstanceSettingsSaveResult::SavedButRuntimeError {
+                                        stage: "stop".into(),
+                                        message: "Saved settings, but the existing run could not be stopped.".into(),
+                                    }
+                                } else {
+                                    if let Ok(mut all) = views.lock()
+                                        && let Some(view) = all.get_mut(&worker_id)
+                                    {
+                                        let run = view.browser_runs.entry(id.to_string()).or_default();
+                                        run.requested += 1;
+                                        run.active = false;
+                                        run.scanner = None;
+                                    }
+                                    if session.start_prepared(&id, launch).is_err() {
+                                        InstanceSettingsSaveResult::SavedButRuntimeError {
+                                            stage: "start".into(),
+                                            message: "Saved settings, but the replacement run could not start.".into(),
+                                        }
+                                    } else {
+                                        InstanceSettingsSaveResult::Restarted
+                                    }
+                                },
+                            }
+                        };
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(outcome);
+                    }
                     WorkerCommand::Stop(reply) => {
+                        if let Ok(mut all) = views.lock()
+                            && let Some(view) = all.get_mut(&worker_id)
+                        {
+                            for run in view.browser_runs.values_mut() {
+                                run.active = false;
+                                run.scanner = None;
+                            }
+                        }
+                        publish_invalidation(&invalidations);
                         let result = session.stop_all().map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
                     WorkerCommand::Shutdown(reply) => {
                         let result = session.stop_all().map_err(|_| ());
+                        update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                         if result.is_ok() {
                             break;
@@ -1311,6 +2247,15 @@ impl AppState {
                     }
                     WorkerCommand::LogPath(id, reply) => {
                         let _ = reply.send(session.log_path(&id).map(Path::to_path_buf));
+                    }
+                    WorkerCommand::InstanceActive(id, reply) => {
+                        let active = session.status(&id).is_some_and(|status| {
+                            matches!(
+                                status.state(),
+                                InstanceState::Starting | InstanceState::Running
+                            )
+                        });
+                        let _ = reply.send(active);
                     }
                 }
             }
@@ -1355,6 +2300,7 @@ fn update_projection(
                 ports: BTreeMap::new(),
                 exits: BTreeMap::new(),
                 logs: BTreeMap::new(),
+                browser_runs: BTreeMap::new(),
                 running_since: None,
             });
         for id in instances {
@@ -1363,6 +2309,12 @@ fn update_projection(
                 if status.state() != InstanceState::Running {
                     view.metrics.remove(id.as_str());
                     view.ports.remove(id.as_str());
+                    if status.state() != InstanceState::Starting
+                        && let Some(run) = view.browser_runs.get_mut(id.as_str())
+                    {
+                        run.active = false;
+                        run.scanner = None;
+                    }
                 }
                 if let Some(exit) = status.exit() {
                     view.exits.insert(id.to_string(), exit.code);

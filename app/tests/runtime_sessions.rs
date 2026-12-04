@@ -6,14 +6,17 @@ use std::{
     time::Duration,
 };
 
-use stackpad_app::{AppState, ProjectStatus};
+use stackpad_app::{
+    AppState, DraftStack, InstanceDraft, InstanceSettings, InstanceSettingsSaveResult,
+    ProjectStatus, SettingsCommand,
+};
 use stackpad_core::{
     model::{
         Command, DetectedStack, Instance, InstanceId, LogLine, OutputStream, ProcessExit,
         ProcessExitCause, ProcessMetrics, Project, ProjectId,
     },
     process::{ProcessBackend, ProcessError, ProcessEvent, ProcessHandle},
-    store::ProjectStore,
+    store::{EnvironmentChange, ProjectStore},
 };
 
 struct TempDir(PathBuf);
@@ -53,6 +56,7 @@ impl ProcessHandle for Handle {}
 struct FakeBackend {
     active: Mutex<BTreeMap<String, mpsc::Sender<ProcessEvent>>>,
     starts: Mutex<Vec<String>>,
+    started_with_expected_environment: Mutex<Vec<bool>>,
     stops: Mutex<Vec<String>>,
     stop_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     fail_stops: Mutex<BTreeSet<String>>,
@@ -66,6 +70,12 @@ impl ProcessBackend for FakeBackend {
     ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
         let id = instance.id.as_str().to_owned();
         self.starts.lock().unwrap().push(id.clone());
+        self.started_with_expected_environment.lock().unwrap().push(
+            instance
+                .environment
+                .get("SYNTHETIC")
+                .is_some_and(|value| value == "old-marker" || value == "next-marker"),
+        );
         self.active.lock().unwrap().insert(id.clone(), events);
         Ok(Box::new(Handle(id)))
     }
@@ -166,6 +176,29 @@ fn seed(path: &Path, projects: &[Project]) {
     }
 }
 
+fn corrupt_environment_ciphertext(path: &Path, project_id: &str, instance_id: &str) {
+    let mut document: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let ciphertext = document["projects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|project| project["metadata"]["id"] == project_id)
+        .unwrap()["environments"][instance_id]["ciphertext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut changed = ciphertext.into_bytes();
+    changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
+    document["projects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|project| project["metadata"]["id"] == project_id)
+        .unwrap()["environments"][instance_id]["ciphertext"] =
+        String::from_utf8(changed).unwrap().into();
+    fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+}
+
 fn app(temp: &TempDir, projects: &[Project], backend: Arc<FakeBackend>) -> AppState {
     let store = temp.path().join("projects.json");
     seed(&store, projects);
@@ -208,6 +241,500 @@ fn one_running_app(temp: &TempDir, backend: Arc<FakeBackend>) -> AppState {
         )],
         backend,
     )
+}
+
+#[test]
+fn browser_open_prefers_manual_url_while_stopped() {
+    let temp = TempDir::new();
+    let mut configured = instance("one-instance", BTreeMap::new());
+    configured.manual_url = Some("http://192.168.1.20:4173/path".into());
+    let state = app(&temp, &[project("one", vec![configured])], Arc::default());
+    let mut opened = None;
+
+    state
+        .instance_open_browser("one", "one-instance", |url| {
+            opened = Some(url.to_owned());
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(opened.as_deref(), Some("http://192.168.1.20:4173/path"));
+}
+
+#[test]
+fn project_browser_opens_each_running_web_address_and_continues_after_failure() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project(
+            "one",
+            vec![
+                instance("first", BTreeMap::new()),
+                instance("second", BTreeMap::new()),
+            ],
+        )],
+        backend.clone(),
+    );
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().len() == 2);
+    send_line(&backend, "first", "Local: http://localhost:4173/");
+    send_line(&backend, "second", "Local: http://localhost:5173/");
+    wait_until(|| {
+        state
+            .project_detail("one")
+            .unwrap()
+            .instances
+            .iter()
+            .all(|i| i.can_open_browser)
+    });
+
+    let mut attempted = Vec::new();
+    assert_eq!(
+        state
+            .project_open_browser("one", |url| {
+                attempted.push(url.to_owned());
+                if url.contains("4173") {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err()
+            .code,
+        "browser_open_failed"
+    );
+    assert_eq!(attempted.len(), 2);
+    assert!(attempted.iter().any(|url| url == "http://localhost:4173/"));
+    assert!(attempted.iter().any(|url| url == "http://localhost:5173/"));
+}
+
+#[test]
+fn instance_logs_strip_ansi_csi_and_osc_hyperlink_controls() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project("saved", vec![instance("first", BTreeMap::new())])],
+        backend.clone(),
+    );
+    state.project_run("saved").unwrap();
+    send_line(
+        &backend,
+        "first",
+        "\u{1b}[32m  VITE\u{1b}[0m \u{1b}]8;;http://localhost:5173/\u{1b}\\Local: http://localhost:5173/\u{1b}]8;;\u{1b}\\",
+    );
+    wait_until(|| {
+        state
+            .instance_logs("saved", "first", "", false)
+            .is_ok_and(|lines| !lines.is_empty())
+    });
+
+    let text = state.instance_logs("saved", "first", "", false).unwrap()[0]
+        .text
+        .clone();
+    assert_eq!(text, "  VITE Local: http://localhost:5173/");
+    assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn browser_open_uses_current_line_url_and_clears_it_on_exit_and_restart() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = one_running_app(&temp, backend.clone());
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    send_line(&backend, "one-instance", "Local: http://localhost:4173/");
+    wait_until(|| {
+        state
+            .project_detail("one")
+            .unwrap()
+            .instances
+            .iter()
+            .any(|instance| instance.id == "one-instance" && instance.can_open_browser)
+    });
+    let mut opened = None;
+    state
+        .instance_open_browser("one", "one-instance", |url| {
+            opened = Some(url.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(opened.as_deref(), Some("http://localhost:4173/"));
+
+    let old_run = backend
+        .active
+        .lock()
+        .unwrap()
+        .remove("one-instance")
+        .unwrap();
+    old_run
+        .send(ProcessEvent::Exited {
+            instance_id: InstanceId::new("one-instance".into()).unwrap(),
+            exit: ProcessExit {
+                code: 0,
+                forced: false,
+                cause: ProcessExitCause::Unrequested,
+            },
+        })
+        .unwrap();
+    wait_until(|| {
+        state
+            .instance_open_browser("one", "one-instance", |_| Ok(()))
+            .is_err()
+    });
+
+    old_run
+        .send(ProcessEvent::Line {
+            instance_id: InstanceId::new("one-instance".into()).unwrap(),
+            line: LogLine {
+                stream: OutputStream::Stdout,
+                text: "Local: http://localhost:4174/".into(),
+            },
+        })
+        .unwrap();
+    drop(old_run);
+    wait_until(|| {
+        state
+            .instance_logs("one", "one-instance", "localhost:4174", false)
+            .unwrap()
+            .iter()
+            .any(|line| line.text.contains("localhost:4174"))
+    });
+
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    let mut called = false;
+    assert!(
+        state
+            .instance_open_browser("one", "one-instance", |_| {
+                called = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!called);
+    // A late line from the previous sender cannot restore the prior run's URL.
+    wait_until(|| {
+        state
+            .instance_logs("one", "one-instance", "localhost:4174", false)
+            .unwrap()
+            .iter()
+            .any(|line| line.text.contains("localhost:4174"))
+    });
+    let mut called = false;
+    assert!(
+        state
+            .instance_open_browser("one", "one-instance", |_| {
+                called = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!called);
+}
+
+#[test]
+fn browser_open_rejects_unsafe_manual_urls_without_calling_opener() {
+    for url in [
+        "javascript:alert(1)",
+        "file:///tmp/page",
+        "http://",
+        "https://user:pass@example.com/",
+        "http://example.com:bad/",
+    ] {
+        let temp = TempDir::new();
+        let mut configured = instance("one-instance", BTreeMap::new());
+        configured.manual_url = Some(url.into());
+        let state = app(&temp, &[project("one", vec![configured])], Arc::default());
+        let mut called = false;
+        assert!(
+            state
+                .instance_open_browser("one", "one-instance", |_| {
+                    called = true;
+                    Ok(())
+                })
+                .is_err(),
+            "accepted unsafe URL {url}"
+        );
+        assert!(!called, "opener called for {url}");
+    }
+}
+
+#[test]
+fn expo_http_fallback_yields_to_real_expo_url_and_clears_on_restart() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let mut expo = instance("one-instance", BTreeMap::new());
+    expo.stack = DetectedStack::Expo;
+    let state = app(&temp, &[project("one", vec![expo])], backend.clone());
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    wait_until(|| state.project_detail("one").unwrap().instances[0].can_open_browser);
+    let detail = state.project_detail("one").unwrap();
+    assert!(detail.instances[0].expo_url.is_none());
+    assert!(detail.instances[0].expo_qr.is_none());
+
+    send_line(
+        &backend,
+        "one-instance",
+        "Metro waiting on exp://192.168.1.25:8081",
+    );
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[0]
+            .expo_url
+            .is_some()
+    });
+    let detail = state.project_detail("one").unwrap();
+    assert_eq!(
+        detail.instances[0].expo_url.as_deref(),
+        Some("exp://192.168.1.25:8081")
+    );
+    assert!(detail.instances[0].expo_qr.is_some());
+    assert!(!detail.instances[0].can_open_browser);
+
+    let old_run = backend
+        .active
+        .lock()
+        .unwrap()
+        .remove("one-instance")
+        .unwrap();
+    old_run
+        .send(ProcessEvent::Exited {
+            instance_id: InstanceId::new("one-instance".into()).unwrap(),
+            exit: ProcessExit {
+                code: 0,
+                forced: false,
+                cause: ProcessExitCause::Unrequested,
+            },
+        })
+        .unwrap();
+    drop(old_run);
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[0]
+            .expo_url
+            .is_none()
+    });
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    let detail = state.project_detail("one").unwrap();
+    assert!(detail.instances[0].expo_url.is_none());
+    assert!(detail.instances[0].expo_qr.is_none());
+    assert!(!detail.instances[0].can_open_browser);
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    wait_until(|| state.project_detail("one").unwrap().instances[0].can_open_browser);
+    let detail = state.project_detail("one").unwrap();
+    assert!(detail.instances[0].expo_url.is_none());
+    assert!(detail.instances[0].expo_qr.is_none());
+    assert!(detail.instances[0].can_open_browser);
+}
+
+#[test]
+fn expo_readiness_discovers_loopback_address_and_qr() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let (ports_tx, ports_rx) = mpsc::channel();
+    let state = app(
+        &temp,
+        &[project("one", vec![expo_instance("one-instance", None)])],
+        backend.clone(),
+    )
+    .with_expo_discovery(move |port| {
+        ports_tx.send(port).unwrap();
+        Some("exp://192.168.1.24:8081".into())
+    });
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    assert_eq!(ports_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 8081);
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[0]
+            .expo_qr
+            .is_some()
+    });
+    let row = &state.project_detail("one").unwrap().instances[0];
+    assert_eq!(row.expo_url.as_deref(), Some("exp://192.168.1.24:8081"));
+    assert!(row.expo_qr.is_some());
+    assert!(!row.can_open_browser);
+}
+
+#[test]
+fn expo_discovery_only_runs_for_expo_readiness_without_manual_or_logged_url() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let (calls_tx, calls_rx) = mpsc::channel();
+    let state = app(
+        &temp,
+        &[project(
+            "one",
+            vec![
+                instance("node", BTreeMap::new()),
+                expo_instance("manual", Some("exp://192.168.1.20:8081")),
+                expo_instance("logged", None),
+                expo_instance("lookup", None),
+            ],
+        )],
+        backend.clone(),
+    )
+    .with_expo_discovery(move |port| {
+        calls_tx.send(port).unwrap();
+        Some("exp://192.168.1.24:8081".into())
+    });
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().len() == 4);
+    send_line(
+        &backend,
+        "logged",
+        "Metro waiting on exp://192.168.1.22:8081",
+    );
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[2]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.22:8081")
+    });
+    send_line(&backend, "node", "Waiting on http://localhost:8081");
+    wait_until(|| state.project_detail("one").unwrap().instances[0].can_open_browser);
+    send_line(&backend, "manual", "Waiting on http://localhost:8081");
+    send_line(&backend, "lookup", "Waiting on http://localhost:8081");
+    assert_eq!(calls_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 8081);
+    assert!(calls_rx.try_recv().is_err());
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[3]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.24:8081")
+    });
+    let rows = state.project_detail("one").unwrap().instances;
+    assert_eq!(rows[1].expo_url.as_deref(), Some("exp://192.168.1.20:8081"));
+    assert_eq!(rows[2].expo_url.as_deref(), Some("exp://192.168.1.22:8081"));
+    assert_eq!(rows[3].expo_url.as_deref(), Some("exp://192.168.1.24:8081"));
+}
+
+#[test]
+fn expo_discovery_ignores_invalid_result_and_keeps_http_fallback() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let (lookup_tx, lookup_rx) = mpsc::channel();
+    let state = app(
+        &temp,
+        &[project("one", vec![expo_instance("one-instance", None)])],
+        backend.clone(),
+    )
+    .with_expo_discovery(move |port| {
+        lookup_tx.send(port).unwrap();
+        Some("http://example.com/not-expo".into())
+    });
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    assert_eq!(
+        lookup_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        8081
+    );
+    wait_until(|| state.project_detail("one").unwrap().instances[0].can_open_browser);
+    let row = &state.project_detail("one").unwrap().instances[0];
+    assert!(row.expo_url.is_none());
+    assert!(row.expo_qr.is_none());
+    assert!(row.can_open_browser);
+}
+
+#[test]
+fn stale_expo_discovery_result_is_discarded_after_stop_and_restart() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let discoveries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let discovery_count = discoveries.clone();
+    let state = app(
+        &temp,
+        &[project("one", vec![expo_instance("one-instance", None)])],
+        backend.clone(),
+    )
+    .with_expo_discovery(move |_| {
+        if discovery_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            Some("exp://192.168.1.24:8081".into())
+        } else {
+            Some("exp://192.168.1.25:8081".into())
+        }
+    });
+    state.project_run("one").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    state.instance_stop("one", "one-instance").unwrap();
+    state.instance_start("one", "one-instance").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("one-instance"));
+    release_tx.send(()).unwrap();
+    send_line(&backend, "one-instance", "Waiting on http://localhost:8081");
+    wait_until(|| {
+        state.project_detail("one").unwrap().instances[0]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.25:8081")
+    });
+    let row = &state.project_detail("one").unwrap().instances[0];
+    assert_eq!(row.expo_url.as_deref(), Some("exp://192.168.1.25:8081"));
+}
+
+#[test]
+fn browser_open_does_not_open_expo_instances_or_invalid_instance_ids() {
+    let temp = TempDir::new();
+    let mut expo = instance("one-instance", BTreeMap::new());
+    expo.stack = DetectedStack::Expo;
+    expo.manual_url = Some("exp://192.168.1.25:8081".into());
+    let state = app(&temp, &[project("one", vec![expo])], Arc::default());
+    let detail = state.project_detail("one").unwrap();
+    assert!(detail.instances[0].expo_url.is_some());
+    assert!(detail.instances[0].expo_qr.is_some());
+    let mut called = false;
+    assert!(
+        state
+            .instance_open_browser("one", "one-instance", |_| {
+                called = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!called);
+    assert!(
+        state
+            .instance_open_browser("missing", "missing", |_| {
+                called = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!called);
+}
+
+#[test]
+fn stopped_expo_manual_http_url_can_open_browser() {
+    let temp = TempDir::new();
+    let mut expo = instance("one-instance", BTreeMap::new());
+    expo.stack = DetectedStack::Expo;
+    expo.manual_url = Some("http://localhost:8081".into());
+    let state = app(&temp, &[project("one", vec![expo])], Arc::default());
+    let mut opened = None;
+
+    state
+        .instance_open_browser("one", "one-instance", |url| {
+            opened = Some(url.to_owned());
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(opened.as_deref(), Some("http://localhost:8081"));
 }
 
 #[test]
@@ -258,7 +785,7 @@ fn active_project_cannot_be_removed_and_saved_entry_remains() {
 }
 
 #[test]
-fn locked_override_rejects_affected_instance_but_starts_unencrypted_peer() {
+fn locked_override_preflights_entire_project_without_partial_start() {
     let temp = TempDir::new();
     let backend = Arc::new(FakeBackend::default());
     let state = app(
@@ -279,8 +806,275 @@ fn locked_override_rejects_affected_instance_but_starts_unencrypted_peer() {
     let error = state.project_run("mixed").unwrap_err();
 
     assert_eq!(error.code, "vault_locked");
-    wait_until(|| !backend.starts.lock().unwrap().is_empty());
-    assert_eq!(*backend.starts.lock().unwrap(), ["plain"]);
+    assert!(backend.starts.lock().unwrap().is_empty());
+    let snapshot = state.projects_list().unwrap();
+    assert_eq!(snapshot.running_count, 0);
+    assert!(
+        snapshot
+            .projects
+            .iter()
+            .all(|project| project.status == ProjectStatus::Stopped)
+    );
+}
+
+#[test]
+fn vault_environment_controls_apply_only_to_next_launch_and_lock_preserves_running_worker() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project(
+            "environment",
+            vec![instance(
+                "server",
+                BTreeMap::from([("SYNTHETIC".into(), "old-marker".into())]),
+            )],
+        )],
+        backend.clone(),
+    );
+
+    let project_id = "environment";
+    let instance_id = "server";
+    let secret_marker = "next-marker";
+    assert!(state.vault_get_state().unwrap().configured);
+    assert!(!state.vault_get_state().unwrap().unlocked);
+    assert!(
+        state
+            .instance_environment_list(project_id, instance_id)
+            .is_err()
+    );
+    assert_eq!(
+        state
+            .vault_unlock("wrong synthetic passphrase".into())
+            .unwrap_err()
+            .code,
+        "vault_authentication_failed"
+    );
+    assert!(!state.vault_get_state().unwrap().unlocked);
+
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    assert!(state.vault_get_state().unwrap().unlocked);
+    let names = state
+        .instance_environment_list(project_id, instance_id)
+        .unwrap();
+    assert!(names.contains(&"SYNTHETIC".to_owned()));
+    let revealed = state
+        .instance_environment_reveal(project_id, instance_id, "SYNTHETIC")
+        .unwrap();
+    assert!(revealed == "old-marker");
+
+    state.project_run(project_id).unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+    state
+        .instance_environment_save(
+            project_id,
+            instance_id,
+            &[EnvironmentChange::Set {
+                key: "SYNTHETIC".into(),
+                value: secret_marker.into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(backend.starts.lock().unwrap().len(), 1);
+    assert!(backend.stops.lock().unwrap().is_empty());
+    state.vault_lock().unwrap();
+    assert!(!state.vault_get_state().unwrap().unlocked);
+    assert_eq!(state.projects_list().unwrap().running_count, 1);
+
+    state.project_stop(project_id).unwrap();
+    assert_eq!(
+        state.project_run(project_id).unwrap_err().code,
+        "vault_locked"
+    );
+    assert_eq!(backend.starts.lock().unwrap().len(), 1);
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state.project_run(project_id).unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 2);
+    assert_eq!(
+        *backend.started_with_expected_environment.lock().unwrap(),
+        [true, true]
+    );
+    state.vault_lock().unwrap();
+    state.project_stop(project_id).unwrap();
+}
+
+#[test]
+fn locked_vault_instance_append_preserves_existing_encrypted_record() {
+    let temp = TempDir::new();
+    let path = temp.path().join("projects.json");
+    seed(
+        &path,
+        &[project(
+            "locked-append",
+            vec![instance(
+                "saved",
+                BTreeMap::from([("SYNTHETIC".into(), "old-marker".into())]),
+            )],
+        )],
+    );
+    let before: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let ciphertext = before["projects"][0]["environments"]["saved"]["ciphertext"].clone();
+    let state = AppState::with_backend(
+        path.clone(),
+        temp.path().join("logs"),
+        Arc::new(FakeBackend::default()),
+    );
+    assert!(!state.vault_get_state().unwrap().unlocked);
+    let draft = InstanceDraft {
+        name: "added".into(),
+        working_dir: PathBuf::from("."),
+        executable: "node".into(),
+        args: vec!["server.js".into()],
+        stack: DraftStack::Node,
+        selected: true,
+        edited_command: None,
+    };
+    state.project_instance_add("locked-append", &draft).unwrap();
+
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        after["projects"][0]["environments"]["saved"]["ciphertext"],
+        ciphertext
+    );
+    assert!(
+        state
+            .vault_unlock("synthetic test passphrase".into())
+            .is_ok()
+    );
+    assert_eq!(
+        state
+            .instance_environment_reveal("locked-append", "saved", "SYNTHETIC")
+            .unwrap(),
+        "old-marker"
+    );
+}
+
+#[test]
+fn live_worker_addition_starts_and_stops_child_without_touching_running_sibling() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project(
+            "live-add",
+            vec![instance("sibling", BTreeMap::new())],
+        )],
+        backend.clone(),
+    );
+    state.project_run("live-add").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("sibling"));
+    let added = state
+        .project_instance_add(
+            "live-add",
+            &InstanceDraft {
+                name: "child".into(),
+                working_dir: PathBuf::from("."),
+                executable: "synthetic-test-command".into(),
+                args: Vec::new(),
+                stack: DraftStack::Node,
+                selected: true,
+                edited_command: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        format!(
+            "{:?}",
+            state
+                .project_detail("live-add")
+                .unwrap()
+                .instances
+                .iter()
+                .find(|row| row.id == added.as_str())
+                .unwrap()
+                .state
+        ),
+        "Idle"
+    );
+    state.instance_start("live-add", added.as_str()).unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key(added.as_str()));
+    state.instance_stop("live-add", added.as_str()).unwrap();
+    wait_until(|| !backend.active.lock().unwrap().contains_key(added.as_str()));
+    assert!(backend.active.lock().unwrap().contains_key("sibling"));
+    assert_eq!(*backend.stops.lock().unwrap(), [added.as_str().to_owned()]);
+    state.project_stop("live-add").unwrap();
+}
+
+#[test]
+fn project_run_preflights_later_corrupt_override_before_starting_plain_peer() {
+    let temp = TempDir::new();
+    let path = temp.path().join("projects.json");
+    let project = project(
+        "corrupt",
+        vec![
+            instance("plain", BTreeMap::new()),
+            instance(
+                "encrypted",
+                BTreeMap::from([("SYNTHETIC".into(), "not-a-real-secret".into())]),
+            ),
+        ],
+    );
+    seed(&path, &[project]);
+    corrupt_environment_ciphertext(&path, "corrupt", "encrypted");
+    let backend = Arc::new(FakeBackend::default());
+    let state = AppState::with_backend(path, temp.path().join("logs"), backend.clone());
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+
+    let error = state.project_run("corrupt").unwrap_err();
+
+    assert_ne!(error.code, "vault_locked");
+    assert!(backend.starts.lock().unwrap().is_empty());
+    assert_eq!(state.projects_list().unwrap().running_count, 0);
+}
+
+#[test]
+fn corrupted_saved_override_settings_update_reports_preflight_failure_without_stopping_run() {
+    let temp = TempDir::new();
+    let path = temp.path().join("projects.json");
+    let original = instance(
+        "target",
+        BTreeMap::from([("SYNTHETIC".into(), "not-a-real-secret".into())]),
+    );
+    seed(&path, &[project("corrupt-running", vec![original.clone()])]);
+    let backend = Arc::new(FakeBackend::default());
+    let state = AppState::with_backend(path.clone(), temp.path().join("logs"), backend.clone());
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state.project_run("corrupt-running").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+    state.vault_lock().unwrap();
+    corrupt_environment_ciphertext(&path, "corrupt-running", "target");
+
+    let result = state
+        .instance_settings_save(
+            "corrupt-running",
+            "target",
+            InstanceSettings {
+                command: SettingsCommand {
+                    executable: PathBuf::from("changed-synthetic-command"),
+                    args: Vec::new(),
+                },
+                working_directory: PathBuf::from("."),
+                flags: Vec::new(),
+                manual_url: None,
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        InstanceSettingsSaveResult::SavedButRuntimeError { ref stage, .. }
+            if stage == "preflight"
+    ));
+    assert_eq!(backend.starts.lock().unwrap().len(), 1);
+    assert!(backend.stops.lock().unwrap().is_empty());
     assert_eq!(state.projects_list().unwrap().running_count, 1);
 }
 
@@ -358,6 +1152,58 @@ fn shutdown_stops_owned_runs_and_rejects_later_actions() {
         state.project_stop("two").unwrap_err().code,
         "shutdown_failed"
     );
+}
+
+#[test]
+fn shutdown_if_idle_closes_when_workers_exist_but_no_runs_are_active() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project(
+            "one",
+            vec![instance("one-instance", BTreeMap::new())],
+        )],
+        backend.clone(),
+    );
+
+    assert!(state.shutdown_if_idle().unwrap());
+    assert!(backend.stops.lock().unwrap().is_empty());
+    assert_eq!(
+        state.project_run("one").unwrap_err().code,
+        "shutdown_failed"
+    );
+}
+
+#[test]
+fn shutdown_if_idle_refuses_running_jobs_without_changing_state_then_confirmed_shutdown_stops_all()
+{
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[
+            project("one", vec![instance("one-instance", BTreeMap::new())]),
+            project("two", vec![instance("two-instance", BTreeMap::new())]),
+        ],
+        backend.clone(),
+    );
+    state.project_run("one").unwrap();
+    state.project_run("two").unwrap();
+
+    assert!(!state.shutdown_if_idle().unwrap());
+    assert!(backend.stops.lock().unwrap().is_empty());
+    assert_eq!(state.projects_list().unwrap().running_count, 2);
+    state.project_stop("one").unwrap();
+    state.project_run("one").unwrap();
+    assert_eq!(state.projects_list().unwrap().running_count, 2);
+
+    state.shutdown().unwrap();
+
+    let mut stopped = backend.stops.lock().unwrap().clone();
+    stopped.sort();
+    assert_eq!(stopped, ["one-instance", "one-instance", "two-instance"]);
+    assert_eq!(state.projects_list().unwrap().running_count, 0);
 }
 
 #[test]
@@ -1027,4 +1873,198 @@ fn instance_log_path_tracks_selected_instance_after_stop_and_clear() {
 
     drop(state);
     backend.active.lock().unwrap().clear();
+}
+
+fn expo_instance(id: &str, manual_url: Option<&str>) -> Instance {
+    let mut instance = instance(id, BTreeMap::new());
+    instance.stack = DetectedStack::Expo;
+    instance.manual_url = manual_url.map(str::to_owned);
+    instance
+}
+
+#[test]
+fn expo_snapshot_prefers_valid_manual_url_and_includes_compact_qr() {
+    let temp = TempDir::new();
+    let state = app(
+        &temp,
+        &[project(
+            "expo",
+            vec![expo_instance("app", Some("exp://192.168.1.20:8081"))],
+        )],
+        Arc::default(),
+    );
+
+    let detail = state.project_detail("expo").unwrap();
+    let row = &detail.instances[0];
+
+    assert_eq!(row.expo_url.as_deref(), Some("exp://192.168.1.20:8081"));
+    let qr = row.expo_qr.as_ref().expect("valid Expo URL has QR");
+    assert!(qr.size > 0);
+    assert_eq!(qr.modules.len(), qr.size * qr.size);
+    assert!(!row.can_open_browser);
+}
+
+#[test]
+fn expo_snapshot_rejects_malformed_manual_and_non_expo_urls() {
+    for url in [
+        "http://localhost:8081",
+        "exp://",
+        "exp://user:pass@host",
+        "exp://host:bad",
+        "exp://host/path with-space",
+    ] {
+        let temp = TempDir::new();
+        let state = app(
+            &temp,
+            &[project("expo", vec![expo_instance("app", Some(url))])],
+            Arc::default(),
+        );
+        let row = &state.project_detail("expo").unwrap().instances[0];
+        assert_eq!(row.expo_url, None, "accepted invalid URL {url}");
+        assert_eq!(row.expo_qr, None, "generated QR for invalid URL {url}");
+    }
+
+    let temp = TempDir::new();
+    let mut ordinary = instance("app", BTreeMap::new());
+    ordinary.manual_url = Some("exp://192.168.1.20:8081".into());
+    let state = app(&temp, &[project("node", vec![ordinary])], Arc::default());
+    let row = &state.project_detail("node").unwrap().instances[0];
+    assert_eq!(row.expo_url, None);
+    assert_eq!(row.expo_qr, None);
+}
+
+#[test]
+fn expo_detected_url_and_qr_are_run_scoped_and_change_with_address() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project("expo", vec![expo_instance("app", None)])],
+        backend.clone(),
+    );
+    state.instance_start("expo", "app").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("app"));
+    send_line(&backend, "app", "Metro waiting on exp://192.168.1.20:8081");
+    wait_until(|| {
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.20:8081")
+    });
+    let first = state.project_detail("expo").unwrap().instances[0]
+        .expo_qr
+        .clone()
+        .expect("detected Expo URL has QR");
+    assert_eq!(first.size, first.modules.len().isqrt());
+
+    state.instance_stop("expo", "app").unwrap();
+    wait_until(|| backend.active.lock().unwrap().is_empty());
+    assert_eq!(
+        state.project_detail("expo").unwrap().instances[0].expo_url,
+        None
+    );
+
+    state.instance_start("expo", "app").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("app"));
+    send_line(&backend, "app", "Metro waiting on exp://192.168.1.21:8081");
+    wait_until(|| {
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.21:8081")
+    });
+    let detail = state.project_detail("expo").unwrap();
+    let second = detail.instances[0]
+        .expo_qr
+        .as_ref()
+        .expect("new detected Expo URL has QR");
+    assert_ne!(first.modules, second.modules);
+}
+
+#[test]
+fn expo_detected_url_and_qr_clear_after_natural_exit() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project("expo", vec![expo_instance("app", None)])],
+        backend.clone(),
+    );
+    state.instance_start("expo", "app").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("app"));
+    send_line(&backend, "app", "Metro waiting on exp://192.168.1.20:8081");
+    wait_until(|| {
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.20:8081")
+    });
+    assert!(
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_qr
+            .is_some()
+    );
+
+    let sender = backend.active.lock().unwrap().remove("app").unwrap();
+    sender
+        .send(ProcessEvent::Exited {
+            instance_id: InstanceId::new("app".into()).unwrap(),
+            exit: ProcessExit {
+                code: 1,
+                forced: false,
+                cause: ProcessExitCause::Unrequested,
+            },
+        })
+        .unwrap();
+    drop(sender);
+    wait_until(|| {
+        let detail = state.project_detail("expo").unwrap();
+        detail.instances[0].expo_url.is_none() && detail.instances[0].expo_qr.is_none()
+    });
+}
+
+#[test]
+fn expo_detected_url_and_qr_clear_when_running_instance_is_replaced() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project("expo", vec![expo_instance("app", None)])],
+        backend.clone(),
+    );
+    state.instance_start("expo", "app").unwrap();
+    wait_until(|| backend.active.lock().unwrap().contains_key("app"));
+    send_line(&backend, "app", "Metro waiting on exp://192.168.1.20:8081");
+    wait_until(|| {
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_url
+            .as_deref()
+            == Some("exp://192.168.1.20:8081")
+    });
+    assert!(
+        state.project_detail("expo").unwrap().instances[0]
+            .expo_qr
+            .is_some()
+    );
+
+    let result = state
+        .instance_settings_save(
+            "expo",
+            "app",
+            InstanceSettings {
+                command: SettingsCommand {
+                    executable: PathBuf::from("replacement-test-command"),
+                    args: Vec::new(),
+                },
+                working_directory: PathBuf::from("."),
+                flags: Vec::new(),
+                manual_url: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(result, InstanceSettingsSaveResult::Restarted));
+    wait_until(|| {
+        let detail = state.project_detail("expo").unwrap();
+        detail.instances[0].expo_url.is_none() && detail.instances[0].expo_qr.is_none()
+    });
 }

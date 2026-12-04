@@ -23,12 +23,63 @@ pub struct ProjectSummary {
     pub project: Project,
     pub has_saved_overrides: BTreeMap<InstanceId, bool>,
 }
+pub enum EnvironmentChange {
+    Set { key: String, value: String },
+    Remove { key: String },
+}
+
+impl Drop for EnvironmentChange {
+    fn drop(&mut self) {
+        match self {
+            Self::Set { key, value } => {
+                key.zeroize();
+                value.zeroize();
+            }
+            Self::Remove { key } => key.zeroize(),
+        }
+    }
+}
+
 pub struct ProjectStore {
     path: PathBuf,
     key: [u8; 32],
     salt: [u8; 16],
     initialized: bool,
     unlocked: bool,
+}
+
+fn environment_aad(project: &ProjectId, instance: &InstanceId) -> Vec<u8> {
+    let mut aad = b"StackPad\0environment\0v1\0".to_vec();
+    for part in [project.as_str().as_bytes(), instance.as_str().as_bytes()] {
+        aad.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        aad.extend_from_slice(part);
+    }
+    aad
+}
+
+fn valid_environment_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains(['=', '\0'])
+}
+
+fn same_environment_key(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::CompareStringOrdinal;
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(b);
+        }
+        let a: Vec<u16> = a.encode_utf16().collect();
+        let b: Vec<u16> = b.encode_utf16().collect();
+        let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+            return false;
+        };
+        // SAFETY: buffers remain alive for this call and lengths match their UTF-16 contents.
+        unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == 2 }
+    }
+    #[cfg(not(windows))]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
 }
 #[derive(Debug)]
 pub enum StoreError {
@@ -589,6 +640,296 @@ impl ProjectStore {
     pub fn is_unlocked(&self) -> bool {
         self.unlocked
     }
+    pub fn vault_configured(&self) -> Result<bool, StoreError> {
+        Ok(!load(&self.path)?["vault"].is_null())
+    }
+    pub fn initialize_vault(&mut self) -> Result<(), StoreError> {
+        let mut data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        if !self.initialized {
+            self.commit_vault(&mut data)?;
+            save(&self.path, &data)?;
+            self.initialized = true;
+        }
+        Ok(())
+    }
+    fn environment_record<'a>(
+        data: &'a Value,
+        project: &ProjectId,
+        instance: &InstanceId,
+    ) -> Result<(&'a Value, &'a Value), StoreError> {
+        let record = data["projects"]
+            .as_array()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter()
+            .find(|r| r["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        if !record["metadata"]["instances"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().any(|x| x["id"] == instance.as_str()))
+        {
+            return Err(StoreError::NotFound);
+        }
+        Ok((record, &record["environments"][instance.as_str()]))
+    }
+    fn decode_environment(
+        &self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        enc: &Value,
+    ) -> Result<WipeValue, StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        if !self.initialized {
+            return Err(StoreError::VaultAuthenticationFailed);
+        }
+        let nonce = decode_hex(
+            enc["nonce"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?,
+        )?;
+        let cipher = decode_hex(
+            enc["ciphertext"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?,
+        )?;
+        let aad = environment_aad(project, instance);
+        let plain = Zeroizing::new(
+            decrypt(&self.key, &nonce, &cipher, &aad)
+                .ok_or(StoreError::VaultAuthenticationFailed)?,
+        );
+        let value = WipeValue(
+            serde_json::from_slice(&plain).map_err(|_| StoreError::CorruptFile { backup: None })?,
+        );
+        if !value.0.is_object()
+            || value.0.as_object().is_some_and(|o| {
+                o.iter()
+                    .any(|(k, v)| !valid_environment_key(k) || !v.is_string())
+            })
+        {
+            return Err(StoreError::CorruptFile { backup: None });
+        }
+        Ok(value)
+    }
+    pub fn environment_names(
+        &self,
+        project: &ProjectId,
+        instance: &InstanceId,
+    ) -> Result<Vec<String>, StoreError> {
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let (_, enc) = Self::environment_record(&data, project, instance)?;
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        if enc.is_null() {
+            return Ok(Vec::new());
+        }
+        let values = self.decode_environment(project, instance, enc)?;
+        Ok(values
+            .0
+            .as_object()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .keys()
+            .cloned()
+            .collect())
+    }
+    pub fn environment_value(
+        &self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if !valid_environment_key(key) {
+            return Err(StoreError::InvalidProject);
+        }
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let (_, enc) = Self::environment_record(&data, project, instance)?;
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        if enc.is_null() {
+            return Ok(None);
+        }
+        let values = self.decode_environment(project, instance, enc)?;
+        let object = values
+            .0
+            .as_object()
+            .ok_or(StoreError::CorruptFile { backup: None })?;
+        if let Some(value) = object.get(key) {
+            return Ok(value.as_str().map(str::to_owned));
+        }
+        let mut matches = object.iter().filter(|(k, _)| same_environment_key(k, key));
+        let value = matches.next().map(|(_, value)| value);
+        if matches.next().is_some() {
+            return Err(StoreError::InvalidProject);
+        }
+        Ok(value.and_then(Value::as_str).map(str::to_owned))
+    }
+    pub fn resolve_launch_instance(
+        &self,
+        project_id: &ProjectId,
+        instance_id: &InstanceId,
+    ) -> Result<Instance, StoreError> {
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let (record, enc) = Self::environment_record(&data, project_id, instance_id)?;
+        let mut project = read_project(&record["metadata"])?;
+        let index = project
+            .instances
+            .iter()
+            .position(|i| i.id == *instance_id)
+            .ok_or(StoreError::NotFound)?;
+        let instance = &mut project.instances[index];
+        if !enc.is_null() {
+            let mut decoded = self.decode_environment(project_id, instance_id, enc)?;
+            instance.environment = std::mem::take(
+                decoded
+                    .0
+                    .as_object_mut()
+                    .ok_or(StoreError::CorruptFile { backup: None })?,
+            )
+            .into_iter()
+            .map(|(k, v)| match v {
+                Value::String(v) => (k, v),
+                _ => unreachable!(),
+            })
+            .collect();
+        }
+        Ok(project.instances.swap_remove(index))
+    }
+    pub fn update_environment(
+        &mut self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        changes: &[EnvironmentChange],
+    ) -> Result<(), StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for change in changes {
+            let key = match change {
+                EnvironmentChange::Set { key, value } => {
+                    if value.contains('\0') {
+                        return Err(StoreError::InvalidProject);
+                    }
+                    key
+                }
+                EnvironmentChange::Remove { key } => key,
+            };
+            if !valid_environment_key(key) || seen.iter().any(|old| same_environment_key(old, key))
+            {
+                return Err(StoreError::InvalidProject);
+            }
+            seen.push(key);
+        }
+        let mut data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        let enc = Self::environment_record(&data, project, instance)?
+            .1
+            .clone();
+        let mut env = if enc.is_null() {
+            WipeValue(json!({}))
+        } else {
+            self.decode_environment(project, instance, &enc)?
+        };
+        let values = env
+            .0
+            .as_object_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?;
+        let mut changed = false;
+        for change in changes {
+            match change {
+                EnvironmentChange::Set { key, value } => {
+                    if values
+                        .keys()
+                        .filter(|old| same_environment_key(old, key))
+                        .count()
+                        > 1
+                    {
+                        return Err(StoreError::InvalidProject);
+                    }
+                    let old = values
+                        .keys()
+                        .find(|old| same_environment_key(old, key))
+                        .cloned();
+                    if let Some(old) = old {
+                        changed |=
+                            old != *key || values.get(&old).and_then(Value::as_str) != Some(value);
+                        if let Some(Value::String(mut prior)) = values.remove(&old) {
+                            prior.zeroize();
+                        }
+                    } else {
+                        changed = true;
+                    }
+                    values.insert(key.clone(), Value::String(value.clone()));
+                }
+                EnvironmentChange::Remove { key } => {
+                    if values
+                        .keys()
+                        .filter(|old| same_environment_key(old, key))
+                        .count()
+                        > 1
+                    {
+                        return Err(StoreError::InvalidProject);
+                    }
+                    if let Some(old) = values
+                        .keys()
+                        .find(|old| same_environment_key(old, key))
+                        .cloned()
+                    {
+                        changed = true;
+                        if let Some(Value::String(mut prior)) = values.remove(&old) {
+                            prior.zeroize();
+                        }
+                    }
+                }
+            }
+        }
+        if values.len() > 10_000 {
+            return Err(StoreError::InvalidProject);
+        }
+        let empty = values.is_empty();
+        let _ = values;
+        if !changed {
+            return Ok(());
+        }
+        let plain =
+            Zeroizing::new(serde_json::to_vec(&env.0).map_err(|_| StoreError::InvalidProject)?);
+        if plain.len() > MAX_CIPHER_HEX_BYTES / 2 - CIPHER_TAG_BYTES {
+            return Err(StoreError::InvalidProject);
+        }
+        if !self.initialized {
+            self.commit_vault(&mut data)?;
+        }
+        let project_record = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|r| r["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        if empty {
+            project_record["environments"]
+                .as_object_mut()
+                .ok_or(StoreError::CorruptFile { backup: None })?
+                .remove(instance.as_str());
+        } else {
+            project_record["environments"][instance.as_str()] =
+                encrypt(&self.key, &plain, &environment_aad(project, instance))?;
+        }
+        save(&self.path, &data)?;
+        self.initialized = true;
+        Ok(())
+    }
     pub fn unlock(&mut self, passphrase: &str) -> Result<(), StoreError> {
         self.lock();
         if passphrase.is_empty() {
@@ -655,6 +996,15 @@ impl ProjectStore {
         self.salt.copy_from_slice(&*salt);
         self.initialized = initialized;
         self.unlocked = true;
+        Ok(())
+    }
+    pub fn unlock_for_desktop(&mut self, passphrase: String) -> Result<(), StoreError> {
+        let passphrase = Zeroizing::new(passphrase);
+        self.unlock(&passphrase)?;
+        if let Err(error) = self.initialize_vault() {
+            self.lock();
+            return Err(error);
+        }
         Ok(())
     }
     pub fn lock(&mut self) {

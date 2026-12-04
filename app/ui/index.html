@@ -62,16 +62,41 @@
         </section>
         <section id="project-detail-page" class="page" hidden aria-labelledby="detail-title">
           <button id="detail-back" class="button button-secondary button-back" type="button"><span aria-hidden="true">←</span> Back to Projects</button>
-          <div class="add-heading detail-heading"><div><div class="detail-title-line"><h1 id="detail-title"></h1><span id="detail-status" class="status-pill status-stopped">Stopped</span></div><p id="detail-path" class="page-description"></p></div><div class="detail-actions"><button id="detail-run-all" class="button button-primary button-group-action" type="button">Run all</button><button id="detail-stop-all" class="button button-secondary button-group-action" type="button" hidden>Stop all</button></div></div>
+          <div class="add-heading detail-heading"><div><div class="detail-title-line"><h1 id="detail-title"></h1><span id="detail-status" class="status-pill status-stopped">Stopped</span></div><p id="detail-path" class="page-description"></p></div><div class="detail-actions"><button id="detail-run-all" class="button button-primary button-group-action" type="button">Run all</button><button id="detail-open-browser" class="button button-primary" type="button" hidden>Open in browser</button><button id="detail-stop-all" class="button button-secondary button-group-action" type="button" hidden>Stop all</button></div></div>
           <div id="detail-stats" class="detail-stats"></div>
           <section aria-labelledby="instances-title">
-            <div class="instances-heading"><h2 id="instances-title">Instances</h2><p>Manage each process independently</p></div>
+            <div class="instances-heading"><h2 id="instances-title">Instances</h2><p>Manage each process independently</p><button id="add-instance" class="button button-secondary button-custom" type="button">+ Add instance</button></div>
             <div id="detail-instances" class="panel detail-instances-panel"></div>
           </section>
-           <section id="log-panel" class="panel log-panel" aria-label="Selected instance logs" hidden>
-             <div class="log-heading"><p id="log-title"></p><span id="log-stack" class="badge"></span><span id="log-status" hidden></span></div>
-             <h2 class="log-tab">Logs</h2>
-             <div class="log-toolbar">
+          <section id="inspector" class="panel settings-panel" aria-label="Selected instance" hidden>
+            <div class="settings-identity"><strong id="settings-instance"></strong><span id="settings-stack" class="badge"></span><span id="settings-state" class="status-pill"></span></div>
+            <div id="inspector-tabs" class="settings-tabs" role="tablist" aria-label="Instance detail"><button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="log-panel">Logs</button><button id="settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">Settings</button><button id="environment-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="environment-panel">Environment</button></div>
+            <div id="environment-panel" role="tabpanel" aria-labelledby="environment-tab" hidden>
+              <div id="environment-content">
+              <div class="settings-footer"><p>Instance overrides stay on this machine and apply on launch. Existing .env files are managed by your project.</p><div class="environment-actions"><button id="environment-unlock" class="button button-secondary environment-action" type="button">Unlock vault</button> <button id="environment-lock" class="button button-secondary environment-action" type="button">Lock vault</button> <button id="environment-add" class="button button-secondary environment-action" type="button">+ Add variable</button></div></div>
+              <p id="environment-status" role="status">Vault locked</p>
+              <p id="environment-error" role="alert" hidden></p><div id="environment-rows"></div>
+              <div class="settings-footer"><p>Changes apply on the next launch.</p><button id="environment-save" class="button button-primary button-save" type="button">Save changes</button></div>
+              </div>
+            </div>
+            <div id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" hidden>
+            <div id="settings-form">
+            <div class="settings-grid">
+              <div class="settings-field"><label for="settings-executable">Command</label><input id="settings-executable"><details id="args-details"><summary id="args-summary">Arguments</summary><div id="command-rows" class="token-rows"></div><button id="add-arg" class="button button-secondary token-add" type="button">Add argument</button></details></div>
+              <label>Working folder <input id="settings-folder" autocomplete="off"></label>
+              <div class="settings-field"><details id="flags-details"><summary id="flags-summary">Flags</summary><div id="flag-rows" class="token-rows"></div><button id="add-flag" class="button button-secondary token-add" type="button">Add flag</button></details></div>
+              <div class="settings-field"><label for="settings-url">URL</label><div class="settings-url-row"><input id="settings-url" autocomplete="url"><button id="settings-open-browser" class="button button-secondary" type="button">Open in browser</button></div></div>
+            </div>
+            <p id="settings-error" role="alert" hidden></p>
+            <div class="settings-footer"><p>Changes apply immediately to running instances.</p><button id="settings-save" class="button button-primary button-save" type="button">Save changes</button></div>
+            </div>
+          </div>
+             <section id="log-panel" class="log-panel" role="tabpanel" aria-labelledby="logs-tab" hidden>
+             <div id="expo-card" class="expo-card" hidden>
+               <div><h3>Expo</h3><p id="expo-status"></p><p id="expo-url" class="expo-url"></p><button id="expo-open-browser" class="button button-secondary" type="button">Open in browser</button><p id="expo-error" role="alert" hidden></p></div>
+               <svg id="expo-qr" role="img" shape-rendering="crispEdges"></svg>
+             </div>
+              <div class="log-toolbar">
                <label class="log-search-label"><span class="visually-hidden">Search logs</span><input id="log-search" type="search" aria-label="Search logs" placeholder="Search logs"></label>
               <label><input id="log-errors" type="checkbox"> Errors only</label>
               <label><input id="log-auto" type="checkbox" checked> Auto-scroll</label>
@@ -80,11 +105,24 @@
             </div>
             <p id="log-error" role="alert" hidden></p>
             <div id="log-output" class="log-output" role="log" aria-label="Log output" tabindex="0"></div>
+           </section>
           </section>
           <p id="detail-error" role="alert" hidden></p>
         </section>
       </section>
+      <dialog id="draft-guard" aria-labelledby="draft-guard-title" aria-describedby="draft-guard-description">
+        <h2 id="draft-guard-title">Unsaved settings</h2><p id="draft-guard-description">Save your changes before leaving, discard them, or keep editing.</p><p id="guard-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button id="guard-save" class="button button-primary" type="button">Save</button><button id="guard-discard" class="button button-secondary" type="button">Discard</button><button id="guard-keep" class="button button-secondary" type="button">Keep editing</button></div>
+      </dialog>
+      <dialog id="quit-dialog" aria-labelledby="quit-title" aria-describedby="quit-description">
+        <div class="quit-heading"><span class="quit-icon" aria-hidden="true">□</span><button id="quit-close" class="quit-close" type="button" aria-label="Cancel quit">×</button></div>
+        <h2 id="quit-title">Instances still running</h2>
+        <p id="quit-description">Instances are still running. Quitting will stop them and close StackPad.</p>
+        <p>Your projects and settings will be saved.</p>
+        <div class="dialog-actions"><button id="quit-cancel" class="button button-secondary" type="button">Cancel</button><button id="quit-confirm" class="button quit-confirm" type="button">Stop all and quit</button></div>
+      </dialog>
         </main>
+      <dialog id="vault-dialog" aria-labelledby="vault-title"><form id="vault-form"><svg class="vault-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><h2 id="vault-title">Unlock vault</h2><label for="vault-passphrase">Password</label><input id="vault-passphrase" type="password" autocomplete="off" required><p id="vault-error" role="alert" hidden></p><button id="vault-submit" class="button button-primary" type="submit">Unlock</button><button id="vault-cancel" class="button button-secondary" type="button">Cancel</button></form></dialog>
       </div>
       <footer class="status-bar" aria-label="Workspace status">
           <span class="status-count"><i aria-hidden="true"></i><span id="running-total">— instances running</span></span>

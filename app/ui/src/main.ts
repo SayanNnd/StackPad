@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+const eyeIcon = "./eye.svg", trashIcon = "./trash.svg";
 
 type Row = { id: string; name: string; path: string; stackBadges: string[]; instanceNames: string[]; instanceCount: number; runningCount: number; status: string; lastRunUnixSeconds: number | null };
 type Snapshot = { projects: Row[]; totalCount: number; runningCount: number; cpuPercent: number; memoryBytes: number };
-type Detail = { id: string; name: string; path: string; status: string; uptimeSeconds: number | null; instances: { id: string; name: string; stack: string; command: string; state: string; metrics: { cpuPercent: number | null; workingSetBytes: number } | null; loopbackPort: number | null; exitCode: number | null }[] };
+type Detail = { id: string; name: string; path: string; status: string; uptimeSeconds: number | null; instances: { id: string; name: string; stack: string; command: string; state: string; metrics: { cpuPercent: number | null; workingSetBytes: number } | null; loopbackPort: number | null; exitCode: number | null; canOpenBrowser: boolean; expoUrl: string | null; expoQr: { size: number; modules: boolean[] } | null }[] };
+type Settings = { command: { executable: string; args: string[] }; workingDirectory: string; flags: string[]; manualUrl: string | null };
 type DraftStack = "unknown" | "node" | "vite" | "expo" | "cargo";
 type DraftInstance = { name: string; workingDir: string; executable: string; args: string[]; stack: DraftStack; selected: boolean; commandText: string };
 type ProjectDraft = { folder: string; instances: Omit<DraftInstance, "commandText">[] };
@@ -20,8 +22,204 @@ const privacyNote = document.querySelector<HTMLElement>(".privacy-note")!;
 const page = document.querySelector<HTMLElement>(".page")!;
 const detailPage = document.querySelector<HTMLElement>("#project-detail-page")!;
 const detailBack = document.querySelector<HTMLButtonElement>("#detail-back")!;
-let selectedProject: string | undefined, detailGeneration = 0, detailBusy = new Set<string>();
+let selectedProject: string | undefined, detailGeneration = 0, selectionGeneration = 0, detailBusy = new Set<string>();
 let detail: Detail | undefined, detailRefreshBusy = false, detailDirty = false;
+let settings: Settings | undefined, settingsSaving = false, guardedAction: (() => void) | undefined, settingsGeneration = 0;
+let closeRequest: string | undefined;
+const settingsPanel = document.querySelector<HTMLElement>("#settings-panel")!;
+const settingsError = document.querySelector<HTMLElement>("#settings-error")!;
+const browserButton = document.querySelector<HTMLButtonElement>("#settings-open-browser")!;
+const expoBrowserButton = document.querySelector<HTMLButtonElement>("#expo-open-browser")!;
+let browserOpening = false;
+async function openBrowser() {
+  const projectId = selectedProject, instanceId = selectedInstance;
+  if (!projectId || !instanceId || browserOpening) return;
+  browserOpening = true; browserButton.disabled = true;
+  try { await invoke("instance_open_browser", { projectId, instanceId }); }
+  catch { if (selectedProject === projectId && selectedInstance === instanceId) { const error = settingsPanel.hidden ? document.querySelector<HTMLElement>("#expo-error")! : settingsError; error.textContent = "Could not open the browser."; error.hidden = false; } }
+  finally { browserOpening = false; if (detail) renderDetail(detail); }
+}
+browserButton.onclick = openBrowser;
+expoBrowserButton.onclick = openBrowser;
+const settingsDraft = (): Settings => ({
+  command: { executable: document.querySelector<HTMLInputElement>("#settings-executable")!.value, args: Array.from(document.querySelectorAll<HTMLInputElement>("#command-rows input")).map(input => input.value) },
+  workingDirectory: document.querySelector<HTMLInputElement>("#settings-folder")!.value,
+  flags: Array.from(document.querySelectorAll<HTMLInputElement>("#flag-rows input")).map(input => input.value),
+  manualUrl: document.querySelector<HTMLInputElement>("#settings-url")!.value || null
+});
+const settingsDirty = () => !!settings && JSON.stringify(settingsDraft()) !== JSON.stringify(settings);
+type EnvironmentRow = { key: string; original?: string; value?: string; revealed?: string; removed?: boolean };
+let environment: EnvironmentRow[] = [], environmentGeneration = 0, environmentBusy = false, environmentReady = false, vaultUnlocked: boolean | undefined;
+const environmentPanel = document.querySelector<HTMLElement>("#environment-panel")!;
+const environmentError = document.querySelector<HTMLElement>("#environment-error")!;
+const environmentDirty = () => environment.some(row => row.original === undefined || row.removed || row.value !== undefined);
+const clearEnvironment = () => { if (environmentUnlock && unlockResolve) finishUnlock(false); ++environmentGeneration; environmentReady = false; vaultUnlocked = undefined; environment = []; document.querySelector("#environment-rows")!.replaceChildren(); environmentError.hidden = true; };
+const vaultDialog = document.querySelector<HTMLDialogElement>("#vault-dialog")!;
+const vaultHome = vaultDialog.parentElement!;
+const environmentContent = document.querySelector<HTMLElement>("#environment-content")!;
+const passphrase = document.querySelector<HTMLInputElement>("#vault-passphrase")!;
+let unlockResolve: ((value: boolean) => void) | undefined, vaultBusy = false, environmentUnlock = false, unlockPending = false;
+const vaultBackground = [document.querySelector<HTMLElement>("main.app")!, document.querySelector<HTMLElement>(".side-nav")!];
+let backgroundInert: boolean[] = [];
+function restoreVaultBackground() { vaultBackground.forEach((element, index) => { element.inert = backgroundInert[index] ?? false; }); backgroundInert = []; }
+async function unlock(configured?: boolean, forEnvironment = false): Promise<boolean> {
+  if (unlockResolve || vaultBusy || unlockPending) return false;
+  unlockPending = true;
+  if (configured === undefined) {
+    try { configured = (await invoke<{ configured: boolean }>("vault_get_state")).configured; }
+    catch { unlockPending = false; return false; }
+  }
+  environmentUnlock = forEnvironment;
+  document.querySelector<HTMLElement>("#vault-title")!.textContent = configured ? "Unlock vault" : "Create password";
+  document.querySelector<HTMLButtonElement>("#vault-submit")!.textContent = configured ? "Unlock" : "Create password";
+  passphrase.autocomplete = configured ? "current-password" : "new-password";
+  document.querySelector<HTMLElement>("#vault-error")!.hidden = true; passphrase.value = "";
+  if (forEnvironment) {
+    environmentPanel.append(vaultDialog);
+    vaultDialog.classList.add("vault-in-environment");
+    backgroundInert = [environmentContent.inert];
+    environmentContent.inert = true;
+  } else {
+    backgroundInert = vaultBackground.map(element => element.inert);
+    vaultBackground.forEach(element => { element.inert = true; });
+  }
+  vaultDialog.show(); passphrase.focus();
+  unlockPending = false;
+  return new Promise(resolve => { unlockResolve = resolve; });
+}
+function finishUnlock(value: boolean) { passphrase.value = ""; vaultDialog.close(); if (vaultDialog.classList.contains("vault-in-environment")) { environmentContent.inert = backgroundInert[0] ?? false; backgroundInert = []; vaultDialog.classList.remove("vault-in-environment"); vaultHome.append(vaultDialog); } else restoreVaultBackground(); const resolve = unlockResolve; unlockResolve = undefined; environmentUnlock = false; resolve?.(value); }
+document.querySelector<HTMLFormElement>("#vault-form")!.onsubmit = async event => {
+  event.preventDefault(); if (vaultBusy) return;
+  vaultBusy = true; document.querySelector<HTMLButtonElement>("#vault-submit")!.disabled = true;
+  const value = passphrase.value; passphrase.value = "";
+  try { await invoke("vault_unlock", { passphrase: value }); if (unlockResolve) finishUnlock(true); }
+  catch { if (unlockResolve) { const error = document.querySelector<HTMLElement>("#vault-error")!; error.textContent = "Could not unlock vault. Try again."; error.hidden = false; passphrase.focus(); } }
+  finally { vaultBusy = false; document.querySelector<HTMLButtonElement>("#vault-submit")!.disabled = false; }
+};
+document.querySelector<HTMLButtonElement>("#vault-cancel")!.onclick = () => { if (!vaultBusy) finishUnlock(false); };
+vaultDialog.oncancel = event => { event.preventDefault(); if (!vaultBusy) finishUnlock(false); };
+vaultDialog.onkeydown = event => { if (event.key === "Escape") { event.preventDefault(); if (!vaultBusy) finishUnlock(false); } };
+async function launch(command: string, args: Record<string, string>, current: () => boolean) {
+  try { await invoke(command, args); }
+  catch (reason) {
+    if (!(typeof reason === "object" && reason !== null && "code" in reason && reason.code === "vault_locked")) throw reason;
+    if (!current() || !await unlock()) return;
+    if (!environmentPanel.hidden && !environmentReady && !environmentDirty() && !environmentBusy) void loadEnvironment(false);
+    if (!current()) return;
+    await invoke(command, args);
+  }
+}
+function renderEnvironment() {
+  const container = document.querySelector<HTMLElement>("#environment-rows")!;
+  container.replaceChildren();
+  environment.forEach((row, index) => {
+    if (row.removed) return;
+    const wrapper = document.createElement("div"); wrapper.className = "environment-row";
+    const key = document.createElement("input"); key.value = row.key; key.readOnly = row.original !== undefined; key.disabled = environmentBusy; key.setAttribute("aria-label", `Variable name ${index + 1}`); key.oninput = () => { row.key = key.value; };
+    const value = document.createElement("input"); value.type = row.revealed !== undefined ? "text" : "password"; value.value = row.value ?? row.revealed ?? ""; value.placeholder = row.original === undefined ? "Value" : "••••••••••••"; value.autocomplete = "off"; value.disabled = environmentBusy; value.setAttribute("aria-label", `Variable value ${index + 1}`); value.oninput = () => { row.value = value.value; row.revealed = undefined; };
+    const reveal = document.createElement("button"); reveal.type = "button"; reveal.className = "action-slot"; reveal.disabled = environmentBusy; reveal.setAttribute("aria-label", `${row.revealed !== undefined ? "Hide" : "Reveal"} variable ${index + 1}`); reveal.innerHTML = `<img src="${eyeIcon}" alt="">`;
+    reveal.onclick = async () => {
+      if (row.revealed !== undefined) { row.revealed = undefined; renderEnvironment(); return; }
+      if (row.value !== undefined) { row.revealed = row.value; renderEnvironment(); return; }
+      const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
+      if (!projectId || !instanceId || !row.original) return;
+      environmentBusy = true; renderEnvironment();
+      try { const result = await invoke<string>("instance_environment_reveal", { projectId, instanceId, key: row.original }); if (generation === environmentGeneration) row.revealed = result; }
+      catch { if (generation === environmentGeneration) { environmentError.textContent = "Could not reveal variable."; environmentError.hidden = false; } }
+      finally { environmentBusy = false; if (generation === environmentGeneration) renderEnvironment(); }
+    };
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "action-slot"; remove.disabled = environmentBusy; remove.setAttribute("aria-label", `Remove variable ${index + 1}`); remove.innerHTML = `<img src="${trashIcon}" alt="">`; remove.onclick = () => { if (row.original === undefined) environment.splice(index, 1); else { row.removed = true; row.value = undefined; row.revealed = undefined; } renderEnvironment(); };
+    wrapper.append(key, value, reveal, remove); container.append(wrapper);
+  });
+  for (const id of ["environment-add", "environment-save"]) document.querySelector<HTMLButtonElement>(`#${id}`)!.disabled = environmentBusy || !environmentReady;
+  document.querySelector<HTMLButtonElement>("#environment-lock")!.disabled = environmentBusy || !vaultUnlocked;
+  document.querySelector<HTMLButtonElement>("#environment-unlock")!.hidden = vaultUnlocked === true;
+  document.querySelector<HTMLButtonElement>("#environment-unlock")!.disabled = environmentBusy;
+  document.querySelector<HTMLElement>("#environment-status")!.textContent = environmentBusy ? "Checking vault…" : vaultUnlocked === undefined ? "Vault state unavailable" : vaultUnlocked ? "Vault unlocked" : "Vault locked";
+}
+async function loadEnvironment(prompt = true) {
+  const projectId = selectedProject, instanceId = selectedInstance;
+  if (!projectId || !instanceId || environmentDirty()) return;
+  const generation = ++environmentGeneration;
+  environmentBusy = true; renderEnvironment();
+  try {
+    const state = await invoke<{ configured: boolean; unlocked: boolean }>("vault_get_state");
+    environmentBusy = false;
+    if (generation !== environmentGeneration) return;
+    vaultUnlocked = state.unlocked;
+    if (!state.unlocked && (!prompt || !await unlock(state.configured, true))) return;
+    if (generation !== environmentGeneration) return;
+    vaultUnlocked = true;
+    environmentBusy = true; renderEnvironment();
+    const keys = await invoke<string[]>("instance_environment_list", { projectId, instanceId });
+    if (generation === environmentGeneration) { environment = keys.map(key => ({ key, original: key })); environmentReady = true; }
+  } catch { if (generation === environmentGeneration) { environmentError.textContent = "Could not load environment."; environmentError.hidden = false; } }
+  finally { environmentBusy = false; if (generation === environmentGeneration) renderEnvironment(); }
+}
+document.querySelector<HTMLButtonElement>("#environment-add")!.onclick = () => { if (!environmentBusy) { environment.push({ key: "", value: "" }); renderEnvironment(); document.querySelector<HTMLInputElement>(`[aria-label="Variable name ${environment.length}"]`)?.focus(); } };
+document.querySelector<HTMLButtonElement>("#environment-unlock")!.onclick = () => void loadEnvironment();
+document.querySelector<HTMLButtonElement>("#environment-lock")!.onclick = () => guardDraft(() => { void (async () => {
+  if (environmentBusy || vaultBusy) return;
+  clearEnvironment(); environmentBusy = true; renderEnvironment();
+  let failed = false;
+  try { await invoke("vault_lock"); vaultUnlocked = false; } catch { failed = true; }
+  finally { environmentBusy = false; renderEnvironment(); }
+  if (failed) {
+    await loadEnvironment(false);
+    environmentError.textContent = "Could not lock vault. Check vault state and try again."; environmentError.hidden = false;
+  }
+  else void loadEnvironment();
+})(); });
+document.querySelector<HTMLButtonElement>("#environment-save")!.onclick = async () => {
+  if (environmentBusy || !selectedProject || !selectedInstance) return;
+  const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
+  const changes = environment.flatMap(row => row.removed && row.original !== undefined ? [{ type: "remove", key: row.original }] : row.value !== undefined ? [{ type: "set", key: row.key, value: row.value }] : []);
+  environmentBusy = true; renderEnvironment(); const dialog = document.querySelector<HTMLDialogElement>("#draft-guard")!;
+  for (const button of dialog.querySelectorAll("button")) button.disabled = true;
+  let next: (() => void) | undefined;
+  try {
+    await invoke("instance_environment_save", { projectId, instanceId, changes });
+    if (generation !== environmentGeneration) return;
+    environment = environment.filter(row => !row.removed).map(row => ({ key: row.key, original: row.key }));
+    environmentError.hidden = true;
+    if (guardedAction) { next = guardedAction; guardedAction = undefined; dialog.close(); }
+    if (closeRequest) { clearEnvironment(); void proceedClose(); }
+  } catch {
+    if (generation === environmentGeneration) { environmentError.textContent = "Could not save environment. Your edits are still here."; environmentError.hidden = false; const error = document.querySelector<HTMLElement>("#guard-error")!; error.textContent = environmentError.textContent; error.hidden = !dialog.open; }
+  } finally { environmentBusy = false; for (const button of dialog.querySelectorAll("button")) button.disabled = false; if (generation === environmentGeneration) renderEnvironment(); next?.(); }
+};
+function tokenRows(container: HTMLElement, values: string[], label: string) {
+  container.replaceChildren(...values.map((value, index) => {
+    const row = document.createElement("div"); row.className = "token-row";
+    const input = document.createElement("input"); input.value = value; input.setAttribute("aria-label", `${label} ${index + 1}`); input.oninput = () => { settingsError.hidden = true; };
+    if (!settingsSaving) { const remove = document.createElement("button"); remove.className = "button button-secondary token-remove"; remove.type = "button"; remove.textContent = "Remove"; remove.setAttribute("aria-label", `Remove ${label.toLowerCase()} ${index + 1}`);
+    remove.onclick = () => { if (settingsSaving) return; const draft = settingsDraft(); if (label === "Argument") draft.command.args.splice(index, 1); else draft.flags.splice(index, 1); renderSettings(draft, false); };
+    row.append(input, remove); } else row.append(input);
+    return row;
+  }));
+}
+function renderSettings(value: Settings, baseline = true) {
+  if (baseline) settings = structuredClone(value);
+  const command = document.querySelector<HTMLElement>("#command-rows")!;
+  document.querySelector<HTMLInputElement>("#settings-executable")!.value = value.command.executable;
+  tokenRows(command, value.command.args, "Argument");
+  tokenRows(document.querySelector<HTMLElement>("#flag-rows")!, value.flags, "Flag");
+  document.querySelector<HTMLInputElement>("#settings-folder")!.value = value.workingDirectory;
+  document.querySelector<HTMLInputElement>("#settings-url")!.value = value.manualUrl ?? "";
+  for (const input of settingsPanel.querySelectorAll<HTMLInputElement>("input")) input.oninput = () => { settingsError.hidden = true; };
+  for (const input of settingsPanel.querySelectorAll<HTMLInputElement>("input, button")) input.disabled = settingsSaving;
+  settingsPanel.hidden = document.querySelector("#settings-tab")!.getAttribute("aria-selected") !== "true";
+}
+function guardDraft(next: () => void) {
+  if (settingsSaving || environmentBusy) return;
+  if (!settingsDirty() && !environmentDirty()) { next(); return; }
+  if (guardedAction) return;
+  guardedAction = next;
+  const dialog = document.querySelector<HTMLDialogElement>("#draft-guard")!;
+  dialog.showModal(); document.querySelector<HTMLButtonElement>("#guard-keep")!.focus();
+}
+document.querySelector<HTMLButtonElement>("#add-arg")!.onclick = () => { if (settingsSaving) return; const draft = settingsDraft(); draft.command.args.push(""); renderSettings(draft, false); Array.from(document.querySelectorAll<HTMLInputElement>("#command-rows input")).at(-1)?.focus(); };
+document.querySelector<HTMLButtonElement>("#add-flag")!.onclick = () => { if (settingsSaving) return; const draft = settingsDraft(); draft.flags.push(""); renderSettings(draft, false); Array.from(document.querySelectorAll<HTMLInputElement>("#flag-rows input")).at(-1)?.focus(); };
 let detailBulkBusy = false;
 type LogLine = { stream: string; timestamp: string; errorLooking: boolean; text: string };
 let selectedInstance: string | undefined, logGeneration = 0, logBusy = false, logDirty = false, logSnapshot = "";
@@ -72,8 +270,14 @@ async function refreshLogs() {
   }
 }
 function selectInstance(id: string) {
-  if (id === selectedInstance) return;
+  if (id === selectedInstance && settings) return;
+  if (settingsDirty() || environmentDirty() || environmentBusy) { guardDraft(() => selectInstance(id)); return; }
+  if (id !== selectedInstance) { ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs"); ++settingsGeneration; settingsPanel.hidden = true; settings = undefined; }
   selectedInstance = id; ++logGeneration; logSnapshot = ""; logOpen.disabled = true; logOutput.replaceChildren(); clearLogError();
+  const projectId = selectedProject, generation = ++settingsGeneration;
+  if (projectId) void invoke<Settings>("instance_settings_get", { projectId, instanceId: id }).then(value => {
+    if (generation === settingsGeneration && selectedProject === projectId && selectedInstance === id && !settingsDirty()) renderSettings(value);
+  }).catch(() => { if (generation === settingsGeneration && selectedProject === projectId && selectedInstance === id) { settingsError.textContent = "Settings could not be loaded."; settingsError.hidden = false; } });
   if (detail) { renderDetail(detail); void refreshLogs(); }
 }
 logSearch.oninput = () => { ++logGeneration; void refreshLogs(); };
@@ -93,9 +297,12 @@ logOpen.onclick = async () => {
 };
 async function showDetail(id: string) {
   const navigating = selectedProject !== id;
+  if (navigating && (settingsDirty() || environmentDirty() || environmentBusy)) { guardDraft(() => { void showDetail(id); }); return; }
   selectedProject = id;
   if (navigating) {
-    ++detailGeneration; ++logGeneration; logSnapshot = ""; logOpen.disabled = true; detail = undefined; selectedInstance = undefined; logPanel.hidden = true; logOutput.replaceChildren(); clearLogError();
+    ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
+    ++detailGeneration; ++logGeneration; ++settingsGeneration; logSnapshot = ""; logOpen.disabled = true; detail = undefined; selectedInstance = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; logOutput.replaceChildren(); clearLogError();
+    document.querySelector<HTMLElement>("#inspector")!.hidden = true;
     detailPage.hidden = false; page.classList.add("is-detail"); search.closest("label")!.hidden = false;
     document.querySelector<HTMLElement>("#detail-error")!.hidden = true;
     detailBack.focus();
@@ -107,7 +314,8 @@ async function showDetail(id: string) {
     const result = await invoke<Detail>("project_detail", { projectId: id });
     if (generation !== detailGeneration || selectedProject !== id) return;
     detail = result;
-    if (!result.instances.some(item => item.id === selectedInstance)) selectedInstance = result.instances[0]?.id;
+    if (!result.instances.some(item => item.id === selectedInstance)) { ++selectionGeneration; clearEnvironment(); selectedInstance = result.instances[0]?.id; }
+    if (selectedInstance && !settings) selectInstance(selectedInstance);
     renderDetail(result); void refreshLogs();
   } catch {
     if (generation === detailGeneration) {
@@ -124,9 +332,11 @@ async function showDetail(id: string) {
   }
 }
 function leaveDetail() {
+  if (settingsDirty() || environmentDirty() || environmentBusy) { guardDraft(leaveDetail); return; }
+  ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
   const projectId = selectedProject;
-  ++detailGeneration; ++logGeneration; selectedProject = undefined; selectedInstance = undefined; detail = undefined; detailPage.hidden = true; logPanel.hidden = true;
-  page.classList.remove("is-detail"); search.closest("label")!.hidden = false; render();
+  ++detailGeneration; ++logGeneration; ++settingsGeneration; selectedProject = undefined; selectedInstance = undefined; detail = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; document.querySelector<HTMLElement>("#inspector")!.hidden = true;
+  detailPage.hidden = true; page.classList.remove("is-detail"); search.closest("label")!.hidden = false; render();
   const opener = region.querySelector<HTMLButtonElement>(`.project-open[data-project-id="${CSS.escape(projectId ?? "")}"]`);
   (opener ?? document.querySelector<HTMLButtonElement>("#add-project"))?.focus();
 }
@@ -142,8 +352,11 @@ function renderDetail(detail: Detail) {
   const runningNow = detail.instances.some(item => item.state === "running" || item.state === "starting");
   const runAll = document.querySelector<HTMLButtonElement>("#detail-run-all")!;
   const stopAll = document.querySelector<HTMLButtonElement>("#detail-stop-all")!;
+  const openAll = document.querySelector<HTMLButtonElement>("#detail-open-browser")!;
   runAll.hidden = runningNow;
   stopAll.hidden = !runningNow;
+  openAll.hidden = !runningNow;
+  openAll.disabled = browserOpening || !detail.instances.some(item => item.state === "running" && item.canOpenBrowser && !(item.stack === "Expo" && item.expoUrl && item.expoQr));
   runAll.disabled = detail.instances.length === 0 || detailBusy.size > 0 || detailBulkBusy || detail.status === "stopping";
   stopAll.disabled = !runningNow || detailBusy.size > 0 || detailBulkBusy || detail.status === "stopping";
   const running = detail.instances.filter(item => item.state === "running");
@@ -186,7 +399,8 @@ function renderDetail(detail: Detail) {
      button.disabled = detailBusy.has(item.id) || detailBulkBusy; button.setAttribute("aria-label", `${button.textContent} ${item.name}`);
     button.onclick = async () => {
       if (detailBusy.has(item.id)) return; detailBusy.add(item.id); renderDetail(detail);
-      try { await invoke(button.textContent === "Stop" ? "instance_stop" : "instance_start", { projectId: detail.id, instanceId: item.id }); }
+      const generation = detailGeneration, selection = selectionGeneration;
+      try { if (button.textContent === "Stop") await invoke("instance_stop", { projectId: detail.id, instanceId: item.id }); else await launch("instance_start", { projectId: detail.id, instanceId: item.id }, () => selectedProject === detail.id && generation === detailGeneration && selection === selectionGeneration); }
       catch { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = `Could not ${button.textContent!.toLowerCase()} ${item.name}.`; error.hidden = false; }
       finally { detailBusy.delete(item.id); if (selectedProject === detail.id) void showDetail(detail.id); requestSnapshot(); }
     };
@@ -197,13 +411,40 @@ function renderDetail(detail: Detail) {
     focused.label ? button.getAttribute("aria-label") === focused.label : button.classList.contains("log-select") && button.textContent === focused.name
   )?.focus();
   const selected = detail.instances.find(item => item.id === selectedInstance);
-  logPanel.hidden = !selected;
-  document.querySelector<HTMLElement>("#log-title")!.textContent = selected ? `${selected.name} logs` : "";
-  document.querySelector<HTMLElement>("#log-stack")!.textContent = selected?.stack ?? "";
-  const logStatus = document.querySelector<HTMLElement>("#log-status")!;
-  logStatus.hidden = selected?.state.toLowerCase() !== "failed";
-  logStatus.textContent = selected && !logStatus.hidden ? (selected.exitCode === null ? "Failed" : `Exit ${selected.exitCode}`) : "";
-  logStatus.className = `status-pill status-${selected?.state.toLowerCase() ?? "stopped"} log-status`;
+  const expoCard = document.querySelector<HTMLElement>("#expo-card")!;
+  const expoQr = document.querySelector<SVGSVGElement>("#expo-qr")!;
+  expoCard.hidden = selected?.stack !== "Expo";
+  document.querySelector<HTMLElement>("#expo-status")!.textContent = selected?.expoUrl && selected.expoQr ? "Scan the QR code in Expo Go. Connect your phone to the same Wi-Fi as this computer." : selected?.canOpenBrowser ? "No Expo Go address detected. A browser address is available." : "No Expo Go or browser address detected yet.";
+  document.querySelector<HTMLElement>("#expo-url")!.textContent = selected?.expoUrl ?? "";
+  expoQr.replaceChildren();
+  expoQr.style.display = selected?.expoQr ? "" : "none";
+  if (selected?.expoUrl && selected.expoQr) {
+    const { size, modules } = selected.expoQr;
+    const dimension = size + 8;
+    expoQr.setAttribute("viewBox", `0 0 ${dimension} ${dimension}`);
+    expoQr.setAttribute("width", String(dimension * 4));
+    expoQr.setAttribute("height", String(dimension * 4));
+    expoQr.setAttribute("aria-label", `Expo Go QR code for ${selected.expoUrl}`);
+    const background = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    background.setAttribute("width", String(dimension)); background.setAttribute("height", String(dimension)); background.setAttribute("fill", "white");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("fill", "black");
+    path.setAttribute("d", modules.flatMap((dark, index) => dark ? [`M${index % size + 4} ${Math.floor(index / size) + 4}h1v1h-1z`] : []).join(""));
+    expoQr.append(background, path);
+  }
+  browserButton.disabled = browserOpening || !selected?.canOpenBrowser;
+  expoBrowserButton.hidden = !selected?.canOpenBrowser;
+  expoBrowserButton.disabled = browserOpening || !selected?.canOpenBrowser;
+  if (selected && selectedInstance && !settings && !settingsPanel.hidden) selectInstance(selectedInstance);
+  if (selected) {
+    document.querySelector<HTMLElement>("#settings-instance")!.textContent = selected.name;
+    document.querySelector<HTMLElement>("#settings-stack")!.textContent = selected.stack;
+    const state = document.querySelector<HTMLElement>("#settings-state")!;
+    state.textContent = selected.state; state.className = `status-pill status-${selected.state.toLowerCase()}`;
+  }
+  document.querySelector<HTMLElement>("#inspector")!.hidden = !selected;
+  logPanel.hidden = !selected || document.querySelector("#logs-tab")!.getAttribute("aria-selected") !== "true";
+  settingsPanel.hidden = !selected || !settings || document.querySelector("#settings-tab")!.getAttribute("aria-selected") !== "true";
 }
 const addPage = document.querySelector<HTMLElement>("#add-project-page")!;
 const addError = document.querySelector<HTMLElement>("#draft-error")!;
@@ -217,9 +458,13 @@ let draft: { folder: string; instances: DraftInstance[] } | undefined;
 let saving = false, draftFields: Record<string, string> = {};
 let picking = false, pickerGeneration = 0;
 let addOpener: HTMLElement | null = null;
+let addInstanceProject: string | undefined;
 function showAdd() {
   if (saving) return;
   draft = undefined; draftFields = {}; save.disabled = true; addError.hidden = true; pickerGeneration++;
+  document.querySelector<HTMLElement>("#add-title")!.textContent = addInstanceProject ? "Add instance" : "Add project";
+  document.querySelector<HTMLElement>("#add-back")!.textContent = addInstanceProject ? "← Back to project" : "← Back to Projects";
+  save.textContent = addInstanceProject ? "Save instance" : "Save project";
   page.classList.add("is-adding"); addPage.hidden = false; search.closest("label")!.hidden = false;
   renderDraft();
   browse.disabled = picking; browse.textContent = picking ? "Opening…" : "Browse folder";
@@ -230,6 +475,7 @@ function leaveAdd() {
   pickerGeneration++; draft = undefined; addPage.hidden = true;
   browse.disabled = false; browse.textContent = "Browse folder";
   page.classList.remove("is-adding"); search.closest("label")!.hidden = false;
+  addInstanceProject = undefined;
   (addOpener?.isConnected ? addOpener : document.querySelector<HTMLButtonElement>("#add-project"))?.focus();
 }
 function commandText(instance: ProjectDraft["instances"][number]) {
@@ -260,7 +506,7 @@ function renderDraft() {
   setupCards.replaceChildren();
   for (const [index, item] of (draft?.instances ?? []).entries()) {
     const card = document.createElement("article"); card.className = "setup-card";
-    const check = document.createElement("input"); check.type = "checkbox"; check.checked = item.selected; check.setAttribute("aria-label", `Select instance ${index + 1}: ${item.name}`); check.onchange = () => { if (saving || picking) return; item.selected = check.checked; delete draftFields.instances; if (!Object.keys(draftFields).length) addError.hidden = true; renderDraft(); setupCards.querySelector<HTMLInputElement>(`input[aria-label="${CSS.escape(check.getAttribute("aria-label")!)}"]`)?.focus(); };
+    const check = document.createElement("input"); check.type = addInstanceProject ? "radio" : "checkbox"; check.name = addInstanceProject ? "selected-instance" : ""; check.checked = item.selected; check.setAttribute("aria-label", `Select instance ${index + 1}: ${item.name}`); check.onchange = () => { if (saving || picking) return; if (addInstanceProject) draft?.instances.forEach(row => row.selected = false); item.selected = check.checked; delete draftFields.instances; if (!Object.keys(draftFields).length) addError.hidden = true; renderDraft(); setupCards.querySelector<HTMLInputElement>(`input[aria-label="${CSS.escape(check.getAttribute("aria-label")!)}"]`)?.focus(); };
     const details = document.createElement("div"); details.className = "setup-details";
     const field = (key: "name" | "folder", label: string, value: string, oninput: (value: string) => void) => {
       const wrapper = document.createElement("label"); wrapper.className = "draft-field";
@@ -288,7 +534,7 @@ async function pickFolder() {
   try {
     const result = await invoke<ProjectDraft | null>("add_project_pick_folder");
     if (generation !== pickerGeneration) return;
-    if (result) { draftFields = {}; draft = { folder: result.folder, instances: result.instances.map(item => ({ ...item, commandText: commandText(item) })) }; renderDraft(); }
+    if (result) { draftFields = {}; draft = { folder: result.folder, instances: result.instances.map((item, index) => ({ ...item, selected: addInstanceProject ? index === 0 : item.selected, commandText: commandText(item) })) }; renderDraft(); }
   } catch (reason) {
     if (generation === pickerGeneration) {
       const code = typeof reason === "object" && reason !== null && "code" in reason ? String(reason.code) : "";
@@ -421,8 +667,9 @@ function action(label: keyof typeof actionIcons, row: Row, command: string, disa
 }
 async function runAction(row: Row, command: string) {
   if (pending.has(row.id)) return;
+  const project = selectedProject, generation = detailGeneration;
   pending.add(row.id); render();
-  try { await invoke(command, { projectId: row.id }); actionError.hidden = true; }
+  try { if (command === "project_run") await launch(command, { projectId: row.id }, () => selectedProject === project && detailGeneration === generation && !!snapshot?.projects.some(item => item.id === row.id)); else await invoke(command, { projectId: row.id }); actionError.hidden = true; }
   catch (reason) {
     const code = typeof reason === "object" && reason !== null && "code" in reason ? String(reason.code) : "";
     actionError.textContent = code === "vault_locked" ? "Unlock saved project settings before running this project." : "The project action failed. You can retry.";
@@ -432,16 +679,121 @@ async function runAction(row: Row, command: string) {
 }
 retry.onclick = requestSnapshot;
 document.querySelector<HTMLButtonElement>("#add-project")!.onclick = event => { addOpener = event.currentTarget as HTMLElement; showAdd(); };
+document.querySelector<HTMLButtonElement>("#add-instance")!.onclick = event => {
+  if (!selectedProject) return;
+  if (settingsDirty() || environmentDirty() || environmentBusy) { guardDraft(() => document.querySelector<HTMLButtonElement>("#add-instance")!.click()); return; }
+  addInstanceProject = selectedProject; addOpener = event.currentTarget as HTMLElement; showAdd();
+  const generation = pickerGeneration, projectId = selectedProject;
+  picking = true; updateAddControls();
+  void invoke<ProjectDraft>("project_instance_detect", { projectId }).then(result => {
+    if (generation !== pickerGeneration) return;
+    draft = { folder: result.folder, instances: result.instances.map((item, index) => ({ ...item, selected: index === 0, commandText: commandText(item) })) };
+    renderDraft();
+  }).catch(() => {
+    if (generation === pickerGeneration) { addError.textContent = "Could not detect instances. Browse for a folder to continue."; addError.hidden = false; }
+  }).finally(() => { picking = false; if (!addPage.hidden) updateAddControls(); });
+};
 detailBack.onclick = leaveDetail;
 document.querySelector<HTMLButtonElement>(".nav-item")!.onclick = () => {
   if (!addPage.hidden) leaveAdd();
   else if (!detailPage.hidden) leaveDetail();
 };
+document.querySelector<HTMLInputElement>("#settings-folder")!.oninput = () => { settingsError.hidden = true; };
+document.querySelector<HTMLInputElement>("#settings-url")!.oninput = () => { settingsError.hidden = true; };
+document.querySelector<HTMLButtonElement>("#settings-save")!.onclick = async () => {
+  if (!settings || settingsSaving || !selectedProject || !selectedInstance) return;
+  settingsSaving = true; const draft = settingsDraft(); const projectId = selectedProject, instanceId = selectedInstance;
+  const guardError = document.querySelector<HTMLElement>("#guard-error")!;
+  guardError.hidden = true;
+  renderSettings(draft, false);
+  const dialog = document.querySelector<HTMLDialogElement>("#draft-guard")!;
+  for (const control of dialog.querySelectorAll<HTMLButtonElement>("button")) control.disabled = true;
+  let afterSave: (() => void) | undefined, runtimeFailed = false;
+  try {
+    const result = await invoke<string | { savedButRuntimeError: { stage: string; message: string } }>("instance_settings_save", { projectId, instanceId, settings: draft });
+    if (selectedProject !== projectId || selectedInstance !== instanceId) return;
+    settings = structuredClone(draft);
+    if (typeof result === "object") {
+      runtimeFailed = true;
+      settingsError.textContent = result.savedButRuntimeError.message; settingsError.hidden = false;
+      guardedAction = undefined; document.querySelector<HTMLDialogElement>("#draft-guard")!.close();
+      if (closeRequest) { const requestId = closeRequest; closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
+    } else {
+      settingsError.hidden = true;
+      if (guardedAction) { afterSave = guardedAction; guardedAction = undefined; document.querySelector<HTMLDialogElement>("#draft-guard")!.close(); }
+      if (closeRequest) { clearEnvironment(); void proceedClose(); }
+    }
+  } catch (reason) {
+    const value = typeof reason === "object" && reason !== null ? reason as { message?: string } : {};
+    settingsError.textContent = value.message ?? "Settings could not be saved. Your edits are still here.";
+    settingsError.hidden = false;
+    guardError.textContent = settingsError.textContent; guardError.hidden = !document.querySelector<HTMLDialogElement>("#draft-guard")!.open;
+    if (closeRequest && !dialog.open) { const requestId = closeRequest; closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
+  } finally {
+    settingsSaving = false;
+    if (selectedProject === projectId && selectedInstance === instanceId) renderSettings(settingsDraft(), false);
+    for (const control of dialog.querySelectorAll<HTMLButtonElement>("button")) control.disabled = false;
+    if (afterSave && !runtimeFailed) afterSave();
+  }
+};
+const inspectorTabs = ["logs", "settings", "environment"] as const;
+function setInspectorTab(active: typeof inspectorTabs[number]) {
+  for (const tab of inspectorTabs) {
+    const button = document.querySelector<HTMLButtonElement>(`#${tab}-tab`)!;
+    button.setAttribute("aria-selected", String(tab === active));
+    button.tabIndex = tab === active ? 0 : -1;
+  }
+}
+document.querySelector<HTMLElement>("#inspector-tabs")!.onkeydown = event => {
+  const index = inspectorTabs.findIndex(tab => document.activeElement === document.querySelector(`#${tab}-tab`));
+  if (index < 0 || !["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? inspectorTabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + inspectorTabs.length) % inspectorTabs.length;
+  const button = document.querySelector<HTMLButtonElement>(`#${inspectorTabs[next]}-tab`)!;
+  button.click();
+  if (button.getAttribute("aria-selected") === "true") button.focus();
+};
+setInspectorTab("logs");
+document.querySelector<HTMLButtonElement>("#logs-tab")!.onclick = () => guardDraft(() => {
+  clearEnvironment(); environmentPanel.hidden = true;
+  settingsPanel.hidden = true; logPanel.hidden = false;
+  setInspectorTab("logs");
+});
+document.querySelector<HTMLButtonElement>("#settings-tab")!.onclick = () => guardDraft(() => {
+  clearEnvironment(); environmentPanel.hidden = true;
+  logPanel.hidden = true; settingsPanel.hidden = !settings;
+  setInspectorTab("settings");
+});
+document.querySelector<HTMLButtonElement>("#environment-tab")!.onclick = () => guardDraft(() => {
+  if (document.querySelector("#environment-tab")!.getAttribute("aria-selected") === "true") return;
+  logPanel.hidden = true; settingsPanel.hidden = true; environmentPanel.hidden = false;
+  setInspectorTab("environment");
+  void loadEnvironment();
+});
+document.querySelector<HTMLButtonElement>("#guard-save")!.onclick = () => { if (!settingsSaving && !environmentBusy) document.querySelector<HTMLButtonElement>(environmentDirty() ? "#environment-save" : "#settings-save")!.click(); };
+document.querySelector<HTMLButtonElement>("#guard-discard")!.onclick = () => {
+  if (settingsSaving || environmentBusy) return;
+  const next = guardedAction; guardedAction = undefined; document.querySelector<HTMLDialogElement>("#draft-guard")!.close();
+  if (settings) renderSettings(settings, false);
+  clearEnvironment();
+  if (closeRequest) void proceedClose();
+  next?.();
+};
+document.querySelector<HTMLButtonElement>("#guard-keep")!.onclick = () => {
+  if (settingsSaving || environmentBusy) return;
+  guardedAction = undefined; document.querySelector<HTMLDialogElement>("#draft-guard")!.close();
+  if (closeRequest) { const requestId = closeRequest; closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
+  document.querySelector<HTMLInputElement>("#command-rows input")?.focus();
+};
+document.querySelector<HTMLDialogElement>("#draft-guard")!.addEventListener("cancel", event => {
+  event.preventDefault();
+  document.querySelector<HTMLButtonElement>("#guard-keep")!.click();
+});
 document.querySelector<HTMLButtonElement>("#detail-run-all")!.onclick = async () => {
   if (!selectedProject || detailBusy.size) return;
-  const projectId = selectedProject, generation = detailGeneration;
+  const projectId = selectedProject, generation = detailGeneration, selection = selectionGeneration;
   detailBulkBusy = true; renderDetail(detail!);
-  try { await invoke("project_run", { projectId }); }
+  try { await launch("project_run", { projectId }, () => selectedProject === projectId && detailGeneration === generation && selectionGeneration === selection); }
   catch { if (selectedProject === projectId && detailGeneration === generation) { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = "Could not start all project instances."; error.hidden = false; } }
   finally { detailBulkBusy = false; if (selectedProject === projectId && detailGeneration === generation) void showDetail(projectId); requestSnapshot(); }
 };
@@ -458,6 +810,7 @@ document.querySelector<HTMLButtonElement>("#add-cancel")!.onclick = () => leaveA
 document.querySelector<HTMLButtonElement>("#add-back")!.onclick = () => leaveAdd();
 customButton.onclick = () => {
   if (!draft || picking || saving) return;
+  if (addInstanceProject) draft.instances.forEach(item => item.selected = false);
   draft.instances.push({ name: "Custom instance", workingDir: draft.folder, executable: "", args: [], stack: "unknown", selected: true, commandText: "" });
   renderDraft(); setupCards.querySelector<HTMLInputElement>(`input[aria-label="Instance ${draft.instances.length} name"]`)?.focus();
 };
@@ -466,14 +819,23 @@ save.onclick = async () => {
   saving = true; draftFields = {}; addError.hidden = true;
   updateAddControls();
   try {
-    await invoke<string>("project_add", { draft: { folder: draft.folder, instances: draft.instances.map(({ commandText: _text, ...item }) => ({ ...item, editedCommand: commandText(item) === _text ? null : _text })) } });
+    const projectId = addInstanceProject;
+    const rows = draft.instances.map(({ commandText: _text, ...item }) => ({ ...item, editedCommand: commandText(item) === _text ? null : _text }));
+    const index = rows.findIndex(item => item.selected);
+    if (projectId && index < 0) throw { fields: { instances: "Select an instance." } };
+    const id = projectId ? await invoke<string>("project_instance_add", { projectId, draft: rows[index] }) : await invoke<string>("project_add", { draft: { folder: draft.folder, instances: rows } });
     saving = false; search.value = ""; leaveAdd(); requestSnapshot();
+    if (projectId) { selectInstance(id); void showDetail(projectId); }
   } catch (reason) {
     const value = typeof reason === "object" && reason !== null ? reason as { fields?: Record<string, string>; message?: string } : {};
     draftFields = value.fields ?? {};
+    if (addInstanceProject) {
+      const index = draft.instances.findIndex(item => item.selected);
+      for (const key of ["name", "folder", "command"]) if (draftFields[key]) { draftFields[`${index}.${key}`] = draftFields[key]; delete draftFields[key]; }
+    }
     const summary = draftFields.folder ?? draftFields.instances;
     if (summary) { addError.textContent = summary; addError.hidden = false; }
-    else if (!Object.keys(draftFields).length) { addError.textContent = "The project could not be saved. Your changes are still here; try again."; addError.hidden = false; }
+    else if (!Object.keys(draftFields).length) { addError.textContent = value.message ?? "Could not save. Your changes are still here; try again."; addError.hidden = false; }
     saving = false;
     renderDraft();
     const first = Object.keys(draftFields)[0];
@@ -487,6 +849,53 @@ void listen("stackpad://shutdown-error", () => { shutdownError.hidden = false; }
   shutdownError.textContent = "Unable to monitor shutdown status. Close StackPad again to retry.";
   shutdownError.hidden = false;
 });
+const quitDialog = document.querySelector<HTMLDialogElement>("#quit-dialog")!;
+async function proceedClose() {
+  const requestId = closeRequest;
+  if (!requestId) return;
+  try {
+    const closed = await invoke<boolean>("close_handshake_check", { requestId });
+    if (closeRequest !== requestId) return;
+    if (closed) closeRequest = undefined;
+    else { quitDialog.showModal(); document.querySelector<HTMLButtonElement>("#quit-cancel")!.focus(); }
+  } catch {
+    if (closeRequest === requestId) closeRequest = undefined;
+    shutdownError.hidden = false;
+  }
+}
+function cancelQuit() {
+  const requestId = closeRequest;
+  closeRequest = undefined;
+  if (quitDialog.open) quitDialog.close();
+  if (requestId) void invoke("close_handshake_reply", { requestId, allow: false }).catch(() => { shutdownError.hidden = false; });
+}
+document.querySelector<HTMLButtonElement>("#quit-cancel")!.onclick = cancelQuit;
+document.querySelector<HTMLButtonElement>("#quit-close")!.onclick = cancelQuit;
+quitDialog.addEventListener("cancel", event => { event.preventDefault(); cancelQuit(); });
+document.querySelector<HTMLButtonElement>("#quit-confirm")!.onclick = () => {
+  const requestId = closeRequest;
+  if (!requestId) return;
+  closeRequest = undefined;
+  quitDialog.close();
+  void invoke("close_handshake_confirm", { requestId }).catch(() => { shutdownError.hidden = false; });
+};
+document.querySelector<HTMLButtonElement>("#detail-open-browser")!.onclick = async () => {
+  if (!selectedProject || browserOpening) return;
+  const projectId = selectedProject, generation = detailGeneration;
+  browserOpening = true; if (detail) renderDetail(detail);
+  try { await invoke("project_open_browser", { projectId }); }
+  catch { if (selectedProject === projectId && detailGeneration === generation) { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = "Could not open all browser addresses."; error.hidden = false; } }
+  finally { browserOpening = false; if (detail && selectedProject === projectId) renderDetail(detail); }
+};
+void listen<string>("stackpad://close-request", event => {
+  const requestId = event.payload;
+  if (closeRequest === requestId) return;
+  if (guardedAction || closeRequest) { void invoke("close_handshake_reply", { requestId, allow: false }); return; }
+  closeRequest = requestId;
+  if (environmentBusy || settingsSaving || vaultBusy || unlockResolve || unlockPending) { closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
+  else if (settingsDirty() || environmentDirty()) guardDraft(() => {});
+  else { clearEnvironment(); void proceedClose(); }
+}).then(() => invoke("close_handshake_ready")).catch(() => {});
 search.addEventListener("input", render);
 window.setInterval(() => {
   if (!addPage.hidden) return;

@@ -109,6 +109,23 @@ struct Run {
     drain: JoinHandle<()>,
 }
 
+pub struct PreparedLaunch(Instance);
+
+impl PreparedLaunch {
+    pub fn new(instance: Instance) -> Self {
+        Self(instance)
+    }
+}
+
+impl Drop for PreparedLaunch {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for value in self.0.environment.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
 pub struct Session<'a> {
     backend: &'a dyn ProcessBackend,
     _services: (&'a LogStore, &'a mut ProjectStore),
@@ -202,13 +219,33 @@ impl<'a> Session<'a> {
     }
 
     pub fn start(&mut self, id: &InstanceId) -> Result<(), SessionError> {
-        let instance = self
-            .project
-            .instances
-            .iter()
-            .find(|instance| &instance.id == id)
-            .cloned()
-            .ok_or(SessionError::Unsupported)?;
+        self.start_resolved(id, None)
+    }
+
+    pub fn start_prepared(
+        &mut self,
+        id: &InstanceId,
+        prepared: PreparedLaunch,
+    ) -> Result<(), SessionError> {
+        if &prepared.0.id != id {
+            return Err(SessionError::Unsupported);
+        }
+        self.start_resolved(id, Some(prepared))
+    }
+
+    fn start_resolved(
+        &mut self,
+        id: &InstanceId,
+        prepared: Option<PreparedLaunch>,
+    ) -> Result<(), SessionError> {
+        let instance = PreparedLaunch(
+            self.project
+                .instances
+                .iter()
+                .find(|instance| &instance.id == id)
+                .cloned()
+                .ok_or(SessionError::Unsupported)?,
+        );
         let Some(status) = self.statuses.get(id) else {
             return Err(SessionError::Unsupported);
         };
@@ -240,8 +277,14 @@ impl<'a> Session<'a> {
         }
         self.statuses.insert(id.clone(), starting);
         self.emit_status(id);
-        let instance = match self.saved_instance(id) {
-            Ok(Some(instance)) => instance,
+        let mut instance = match prepared.map_or_else(
+            || {
+                self.saved_instance(id)
+                    .map(|value| value.map(PreparedLaunch))
+            },
+            |value| Ok(Some(value)),
+        ) {
+            Ok(Some(resolved)) => resolved,
             Ok(None) => instance,
             Err(error) => {
                 if let Some(status) = self.statuses.get(id) {
@@ -266,7 +309,7 @@ impl<'a> Session<'a> {
             });
         }
         let (sender, receiver) = mpsc::channel();
-        let handle = match self.backend.start(&instance, sender) {
+        let handle = match self.backend.start(&instance.0, sender) {
             Ok(handle) => handle,
             Err(_) => {
                 if let Some(status) = self.statuses.get(id) {
@@ -289,13 +332,13 @@ impl<'a> Session<'a> {
         let events = self.events.clone();
         let instance_id = id.clone();
         let status = self.statuses.get(id).map(InstanceStatus::share);
-        let secrets: Vec<String> = instance
-            .environment
-            .values()
-            .filter(|value| !value.is_empty())
-            .cloned()
-            .collect();
-        let manual_url = instance.manual_url.clone();
+        let secrets = zeroize::Zeroizing::new(
+            std::mem::take(&mut instance.0.environment)
+                .into_values()
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<String>>(),
+        );
+        let manual_url = instance.0.manual_url.clone();
         let drain = thread::spawn(move || {
             let mut log = log.take();
             let mut urls = UrlScanner::new(manual_url);
@@ -483,6 +526,13 @@ impl<'a> Session<'a> {
                     .add_instance_metadata(&self.project.id, &instance)
                     .map_err(|_| SessionError::Unsupported)?;
             }
+        }
+        self.insert_instance(instance)
+    }
+
+    pub fn insert_instance(&mut self, instance: Instance) -> Result<(), SessionError> {
+        if self.statuses.contains_key(&instance.id) {
+            return Err(SessionError::Unsupported);
         }
         self.project.instances.push(instance.clone());
         self.statuses
