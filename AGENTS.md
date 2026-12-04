@@ -76,7 +76,7 @@ Use the dark desktop dashboard in [the visual brief](PROJECT_BRIEF.md#4-visual-d
 
 Compare rendered screens and affected states with the exports at 1440×900; verify fit and controls at the minimum and normal window sizes in `app/tauri.conf.json`. Record screenshots or measurements and intentional deviations in the phase review note.
 
-Use `agent-desktop` for native UI verification when available. Load its skill, run `agent-desktop status`, and verify in headless mode unless the maintainer explicitly requests headed mode. Use an isolated test profile and synthetic inputs. Close the app, terminals, and Chromium instances you started when checks finish, including on failure. Leave user-opened sessions alone unless the maintainer explicitly requests cleanup.
+Before closing every phase, use `agent-desktop` to inspect the running app and verify the appearance and controls of affected screens (smoke-check Projects if the phase has no UI changes). Load its skill, run `agent-desktop status`, and verify headlessly unless the maintainer explicitly requests headed mode. Record screenshots or measurements and any blocked checks in the phase review note. Use an isolated profile and synthetic inputs. Close the app, terminals, and Chromium instances you started, including on failure. Leave user-opened sessions alone unless the maintainer explicitly requests cleanup.
 
 Buttons keep fixed dimensions for their shared variant or action slot; changing a label must not resize or shift a control. Size each variant for its longest current label and reuse it consistently. For UI copy, typography, or visual-cleanup work, load and follow the `de-slop` skill when available; do not install it without approval.
 
@@ -201,5 +201,6 @@ Stop and ask the maintainer (do not guess) if:
 - [ ] Full suite green, no warnings, nothing skipped
 - [ ] Reviewer approved
 - [ ] Phase review note written
+- [ ] Phase-end `agent-desktop` verification recorded (section 5)
 - [ ] No public contracts, existing fixtures, or plan text changed without approval
 - [ ] Each task's checkbox ticked in `PLAN.md` as soon as it passed tests and review; phase checkpoint applied

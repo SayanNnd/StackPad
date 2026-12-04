@@ -419,6 +419,51 @@ async fn open_instance_log(
 }
 
 #[tauri::command]
+async fn app_settings_get(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::AppSettings, stackpad_app::CommandError> {
+    state.app_settings_get()
+}
+
+#[tauri::command]
+async fn app_settings_set_default_add_project_folder(
+    folder: Option<std::path::PathBuf>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    state.app_settings_set_default_add_project_folder(folder)
+}
+
+#[tauri::command]
+async fn app_settings_open_logs_folder(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    state.open_logs_folder(|path| {
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| log_error())
+    })
+}
+
+#[tauri::command]
+async fn app_settings_pick_folder(
+    window: tauri::WebviewWindow,
+) -> Result<Option<std::path::PathBuf>, stackpad_app::CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .blocking_pick_folder()
+            .map(|path| path.into_path())
+            .transpose()
+            .map_err(|_| stackpad_app::CommandError {
+                code: "invalid_request".into(),
+                message: "Choose an existing folder.".into(),
+            })
+    })
+    .await
+    .map_err(|_| log_error())?
+}
+
+#[tauri::command]
 async fn project_open_browser(
     project_id: String,
     state: tauri::State<'_, Arc<AppState>>,
@@ -535,14 +580,18 @@ async fn instance_stop(
 #[tauri::command]
 async fn add_project_pick_folder(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Option<stackpad_app::ProjectDraft>, stackpad_app::CommandError> {
+    let start = state
+        .app_settings_get()
+        .ok()
+        .and_then(|settings| settings.default_add_project_folder);
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(folder) = window
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .blocking_pick_folder()
-        else {
+        let mut dialog = window.dialog().file().set_parent(&window);
+        if let Some(start) = start.filter(|path| path.is_dir()) {
+            dialog = dialog.set_directory(start);
+        }
+        let Some(folder) = dialog.blocking_pick_folder() else {
             return Ok(None);
         };
         let folder = folder.into_path().map_err(|_| stackpad_app::CommandError {
@@ -697,6 +746,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let receiver = state.subscribe_invalidations();
             app.manage(state.clone());
+            #[cfg(windows)]
+            window_chrome::install(app.handle())?;
             app.manage(Arc::new(AtomicBool::new(false)));
             app.manage(Arc::new(CloseHandshake::default()));
             let handle = app.handle().clone();
@@ -745,6 +796,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_log_available,
             clear_instance_logs,
             open_instance_log,
+            app_settings_get,
+            app_settings_set_default_add_project_folder,
+            app_settings_open_logs_folder,
+            app_settings_pick_folder,
             instance_open_browser,
             project_open_browser,
             instance_start,
@@ -752,6 +807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_settings_get,
             instance_settings_save,
             add_project_pick_folder,
+            add_project_detect_dropped_folder,
             project_add,
             project_instance_detect,
             project_instance_add,
@@ -761,7 +817,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             close_handshake_ready,
             close_handshake_reply,
             close_handshake_check,
-            close_handshake_confirm
+            close_handshake_confirm,
+            window_control,
+            window_control_state,
+            window_control_bounds
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -791,6 +850,250 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .run(tauri::generate_context!())?;
     Ok(())
+}
+
+#[tauri::command]
+fn window_control(action: String, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("invalid window".into());
+    }
+    match action.as_str() {
+        "minimize" => {
+            #[cfg(windows)]
+            return window_chrome::minimize(window);
+            #[cfg(not(windows))]
+            return window.minimize().map_err(|_| "window unavailable".into());
+        }
+        "close" => window.close().map_err(|_| "window unavailable".into()),
+        "toggle-maximize" => {
+            if window.is_maximized().map_err(|_| "window unavailable")? {
+                window.unmaximize().map_err(|_| "window unavailable".into())
+            } else {
+                window.maximize().map_err(|_| "window unavailable".into())
+            }
+        }
+        _ => Err("invalid action".into()),
+    }
+}
+
+#[tauri::command]
+fn window_control_bounds(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("invalid window".into());
+    }
+    let size = window.inner_size().map_err(|_| "window unavailable")?;
+    let width = right - left;
+    let height = bottom - top;
+    if ![left, top, right, bottom].into_iter().all(f64::is_finite)
+        || left < 0.0
+        || top < 0.0
+        || right <= left
+        || bottom <= top
+        || !(12.0..=400.0).contains(&width)
+        || !(12.0..=240.0).contains(&height)
+        || right > f64::from(i32::MAX)
+        || right > f64::from(size.width) + 16.0
+        || bottom > f64::from(size.height) + 16.0
+    {
+        return Err("invalid window control bounds".into());
+    }
+    #[cfg(windows)]
+    window_chrome::set_bounds([
+        left.round() as i32,
+        top.round() as i32,
+        right.round() as i32,
+        bottom.round() as i32,
+    ])?;
+    Ok(())
+}
+
+#[tauri::command]
+fn window_control_state(window: tauri::WebviewWindow) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("invalid window".into());
+    }
+    window
+        .is_maximized()
+        .map_err(|_| "window unavailable".into())
+}
+
+#[cfg(windows)]
+mod window_chrome {
+    use std::sync::{Mutex, OnceLock};
+    use tauri::Manager;
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::ScreenToClient,
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
+                HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SM_CXSIZEFRAME,
+                SM_CYSIZEFRAME, SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SetWindowPos, ShowWindow, WM_NCHITTEST,
+            },
+        },
+    };
+
+    static CONTROL_BOUNDS: OnceLock<Mutex<Option<[i32; 4]>>> = OnceLock::new();
+    const SUBCLASS_ID: usize = 0x5354_4143_4b50_4144;
+    fn bounds() -> &'static Mutex<Option<[i32; 4]>> {
+        CONTROL_BOUNDS.get_or_init(|| Mutex::new(None))
+    }
+    pub fn set_bounds(value: [i32; 4]) -> Result<(), String> {
+        *bounds().lock().map_err(|_| "window unavailable")? = Some(value);
+        Ok(())
+    }
+
+    pub fn install(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(window) = app.get_webview_window("main") else {
+            return Err("main window unavailable".into());
+        };
+        let hwnd = window.hwnd()?.0;
+        // SAFETY: hwnd is Tauri's live main-window handle and this call runs during setup on its owning UI thread.
+        if unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: hwnd is the live subclassed window on its owning UI thread; flags preserve size, position, and z-order.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn minimize(window: tauri::WebviewWindow) -> Result<(), String> {
+        let hwnd = window.hwnd().map_err(|_| "window unavailable")?.0 as usize;
+        window
+            .run_on_main_thread(move || {
+                let hwnd = hwnd as HWND;
+                // SAFETY: hwnd is the live main window; all style and show operations run on its owning UI thread.
+                unsafe {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            })
+            .map_err(|_| "window unavailable".into())
+    }
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _subclass_id: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        if message == WM_NCHITTEST {
+            // SAFETY: WM_NCHITTEST lParam packs signed physical screen coordinates per Win32.
+            // SAFETY: RECT is a plain C output structure and all-zero is a valid initial value.
+            let mut window_rect: RECT = unsafe { std::mem::zeroed() };
+            // SAFETY: hwnd is the subclassed live window and window_rect is writable storage.
+            if unsafe { GetWindowRect(hwnd, &mut window_rect) } != 0 {
+                // SAFETY: hwnd is the live window receiving this subclass callback.
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let scale = f64::from(dpi) / 96.0;
+                // SAFETY: the metric indices and current window DPI are valid Win32 inputs.
+                let border_x = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) }.max(1);
+                // SAFETY: same validated metric/DPI inputs; obtains the vertical resize border.
+                let border_y = unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) }.max(1);
+                let x = i32::from((lparam as u32 as u16) as i16);
+                let y = i32::from(((lparam as u32 >> 16) as u16) as i16);
+                let left = x < window_rect.left + border_x;
+                let right = x >= window_rect.right - border_x;
+                let top = y < window_rect.top + border_y;
+                let bottom = y >= window_rect.bottom - border_y;
+                // SAFETY: hwnd is the live window receiving this subclass callback.
+                let maximized = unsafe { IsZoomed(hwnd) } != 0;
+                let resize_hit = if maximized {
+                    None
+                } else {
+                    match (left, right, top, bottom) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (_, true, true, _) => Some(HTTOPRIGHT),
+                        (true, _, _, true) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTLEFT),
+                        (_, true, _, _) => Some(HTRIGHT),
+                        (_, _, true, _) => Some(HTTOP),
+                        (_, _, _, true) => Some(HTBOTTOM),
+                        _ => None,
+                    }
+                };
+                if let Some(hit) = resize_hit {
+                    return hit as LRESULT;
+                }
+                // SAFETY: RECT is a plain C output structure and all-zero is a valid initial value.
+                let mut client_rect: RECT = unsafe { std::mem::zeroed() };
+                // SAFETY: hwnd is the live subclassed window and client_rect is writable storage.
+                if unsafe { GetClientRect(hwnd, &mut client_rect) } == 0 {
+                    // SAFETY: forwards this message to the next subclass/default window procedure.
+                    return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                }
+                let mut client_point = POINT { x, y };
+                // SAFETY: hwnd is this live window and client_point stores a screen coordinate.
+                if unsafe { ScreenToClient(hwnd, &mut client_point) } == 0 {
+                    // SAFETY: forwards this message to the next subclass/default window procedure.
+                    return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                }
+                let reported = bounds().lock().ok().and_then(|value| *value);
+                let [left, top, right, bottom] = reported
+                    .filter(|[left, top, right, bottom]| {
+                        *left >= 0
+                            && *top >= 0
+                            && *right <= client_rect.right
+                            && *bottom <= client_rect.bottom
+                    })
+                    .unwrap_or_else(|| {
+                        let width = (108.0 * scale) as i32;
+                        let button = (54.0 * scale) as i32;
+                        [
+                            client_rect.right - width,
+                            0,
+                            client_rect.right - button,
+                            (72.0 * scale) as i32,
+                        ]
+                    });
+                if client_point.x >= left
+                    && client_point.x < right
+                    && client_point.y >= top
+                    && client_point.y < bottom
+                {
+                    return HTMAXBUTTON as LRESULT;
+                }
+            }
+        }
+        // SAFETY: forwards unhandled native messages to the next window subclass.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+}
+
+#[tauri::command]
+async fn add_project_detect_dropped_folder(
+    paths: Vec<std::path::PathBuf>,
+) -> Result<stackpad_app::ProjectDraft, stackpad_app::CommandError> {
+    tauri::async_runtime::spawn_blocking(move || stackpad_app::detect_dropped_project(&paths))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "detection_failed".into(),
+                message: "Could not read project metadata. Check folder permissions and try again."
+                    .into(),
+            })
+        })
 }
 
 #[cfg(not(windows))]

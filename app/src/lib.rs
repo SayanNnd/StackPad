@@ -59,6 +59,7 @@ pub struct InstanceDetail {
     pub loopback_port: Option<u16>,
     pub exit_code: Option<u32>,
     pub can_open_browser: bool,
+    pub environment_available: bool,
     pub expo_url: Option<String>,
     pub expo_qr: Option<ExpoQr>,
 }
@@ -247,14 +248,14 @@ fn validate_settings(
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDraft {
     pub folder: PathBuf,
     pub instances: Vec<InstanceDraft>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceDraft {
     pub name: String,
@@ -370,6 +371,16 @@ pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
         folder: folder.to_path_buf(),
         instances,
     })
+}
+
+pub fn detect_dropped_project(paths: &[PathBuf]) -> Result<ProjectDraft, CommandError> {
+    if paths.len() != 1 || !paths[0].is_dir() {
+        return Err(CommandError {
+            code: "invalid_request".to_owned(),
+            message: "Drop exactly one project folder.".to_owned(),
+        });
+    }
+    detect_project(&paths[0])
 }
 
 enum WorkerCommand {
@@ -632,6 +643,70 @@ pub struct VaultState {
     pub unlocked: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_add_project_folder: Option<PathBuf>,
+}
+
+fn app_settings_path(store_path: &Path) -> PathBuf {
+    store_path.with_extension("settings.json")
+}
+
+fn load_app_settings(store_path: &Path) -> Result<AppSettings, CommandError> {
+    match std::fs::read(app_settings_path(store_path)) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| CommandError::new("settings_corrupt"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
+        Err(_) => Err(CommandError::new("settings_unavailable")),
+    }
+}
+
+fn save_app_settings(store_path: &Path, settings: &AppSettings) -> Result<(), CommandError> {
+    let path = app_settings_path(store_path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|_| CommandError::new("store_unavailable"))?;
+    let bytes =
+        serde_json::to_vec(settings).map_err(|_| CommandError::new("settings_unavailable"))?;
+    let (temp, mut file) = (0..100)
+        .find_map(|_| {
+            let temp = parent.join(format!(
+                ".stackpad-settings-{}-{}.tmp",
+                std::process::id(),
+                SETTINGS_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => Some(Ok((temp, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(_) => Some(Err(CommandError::new("settings_unavailable"))),
+            }
+        })
+        .unwrap_or_else(|| Err(CommandError::new("settings_unavailable")))?;
+    use std::io::Write;
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(CommandError::new("settings_unavailable"));
+    }
+    if std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(CommandError::new("settings_unavailable"));
+    }
+    Ok(())
+}
+
+static SETTINGS_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
 pub struct AppState {
     store: Arc<Mutex<ProjectStore>>,
     store_path: PathBuf,
@@ -667,6 +742,43 @@ impl AppState {
             invalidations: Arc::new(Mutex::new(Vec::new())),
             expo_discovery: None,
         }
+    }
+
+    pub fn app_settings_get(&self) -> Result<AppSettings, CommandError> {
+        let mut settings = load_app_settings(&self.store_path)?;
+        if settings
+            .default_add_project_folder
+            .as_ref()
+            .is_some_and(|path| !path.is_dir())
+        {
+            settings.default_add_project_folder = None;
+        }
+        Ok(settings)
+    }
+
+    pub fn app_settings_set_default_add_project_folder(
+        &self,
+        folder: Option<PathBuf>,
+    ) -> Result<(), CommandError> {
+        if folder.as_ref().is_some_and(|path| !path.is_dir()) {
+            return Err(CommandError {
+                code: "invalid_request".into(),
+                message: "Choose an existing folder.".into(),
+            });
+        }
+        let settings = AppSettings {
+            default_add_project_folder: folder,
+        };
+        save_app_settings(&self.store_path, &settings)
+    }
+
+    pub fn open_logs_folder(
+        &self,
+        open: impl FnOnce(&Path) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        std::fs::create_dir_all(self.logs.directory())
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        open(self.logs.directory())
     }
 
     pub fn with_expo_discovery(
@@ -970,6 +1082,11 @@ impl AppState {
                             .collect(),
                     })
                 });
+                let working_dir = project.root.join(&instance.working_dir);
+                let environment_available = working_dir.is_dir()
+                    && [".env", ".env.example"]
+                        .iter()
+                        .any(|name| working_dir.join(name).is_file());
                 InstanceDetail {
                     id: instance.id.to_string(),
                     name: instance.name.clone(),
@@ -994,6 +1111,7 @@ impl AppState {
                     loopback_port: view.and_then(|v| v.ports.get(instance.id.as_str()).copied()),
                     exit_code: view.and_then(|v| v.exits.get(instance.id.as_str()).copied()),
                     can_open_browser: browser_url(instance, view).is_some(),
+                    environment_available,
                     expo_url: expo_url.map(str::to_owned),
                     expo_qr,
                 }

@@ -131,6 +131,55 @@ fn initial_populated_snapshot_projects_saved_metadata_without_runtime_data() {
 }
 
 #[test]
+fn project_detail_environment_availability_is_per_instance_working_directory_and_marker_file() {
+    let temp = TempDir::new();
+    let store_path = temp.path().join("projects.json");
+    let root = temp.path().join("project");
+    let peer = root.join("peer");
+    let missing = root.join("missing");
+    fs::create_dir_all(&peer).unwrap();
+    fs::create_dir_all(&missing).unwrap();
+    // Synthetic marker bytes verify presence only; these must never be imported or exposed.
+    fs::write(root.join(".env"), b"SYNTHETIC=do-not-read").unwrap();
+    fs::write(peer.join(".env.example"), b"SYNTHETIC=example-only").unwrap();
+    fs::create_dir(missing.join(".env")).unwrap();
+    let mut root_instance = instance("root", "Root", DetectedStack::Vite);
+    root_instance.working_dir = PathBuf::from(".");
+    let mut peer_instance = instance("peer", "Peer", DetectedStack::Vite);
+    peer_instance.working_dir = PathBuf::from("peer");
+    let mut missing_instance = instance("missing", "Missing", DetectedStack::Vite);
+    missing_instance.working_dir = PathBuf::from("missing");
+    let mut no_marker_instance = instance("no-marker", "No marker", DetectedStack::Vite);
+    no_marker_instance.working_dir = PathBuf::from("empty");
+    fs::create_dir(root.join("empty")).unwrap();
+    let mut synthetic_project = project(
+        "p1",
+        "StackPad",
+        vec![
+            root_instance,
+            peer_instance,
+            missing_instance,
+            no_marker_instance,
+        ],
+        None,
+    );
+    synthetic_project.root = root;
+    seed(&store_path, &[synthetic_project]);
+    let state = AppState::open(store_path);
+
+    let detail = state.project_detail("p1").unwrap();
+
+    assert_eq!(
+        detail
+            .instances
+            .iter()
+            .map(|instance| instance.environment_available)
+            .collect::<Vec<_>>(),
+        [true, true, false, false],
+    );
+}
+
+#[test]
 fn missing_project_delete_returns_typed_error_and_preserves_project_files() {
     let temp = TempDir::new();
     let project_dir = temp.path().join("user-project");

@@ -10,9 +10,21 @@
       h1 { font-size: 24px; }
       p { color: #a4b3c6; }
       code { color: #e5ebf3; }
+      .window-controls { position: fixed; top: 0; right: 0; display: flex; height: 72px; }
+      .window-control { display: grid; width: 54px; height: 72px; place-items: center; border: 0; background: transparent; color: #a4b3c6; cursor: pointer; }
+      .window-control svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.2; }
+      .window-control:hover { background: #263446; color: #e5ebf3; }
+      .window-control-close:hover { background: #c42b1c; color: white; }
+      .window-control:focus-visible { outline: 2px solid #a9cbff; outline-offset: -3px; }
     </style>
+    <script src="./window-controls.js" defer></script>
   </head>
   <body>
+    <nav class="window-controls" aria-label="Window controls">
+      <button class="window-control" type="button" aria-label="Minimize" title="Minimize" data-window-action="minimize"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+      <button class="window-control" type="button" aria-label="Maximize" title="Maximize" data-window-action="toggle-maximize"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button>
+      <button class="window-control window-control-close" type="button" aria-label="Close" title="Close" data-window-action="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+    </nav>
     <main>
       <h1>StackPad UI setup required</h1>
       <p>This Cargo build opens a setup page because the TypeScript frontend has not been built.</p>

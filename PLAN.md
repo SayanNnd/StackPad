@@ -13,7 +13,7 @@ Workflow: [AGENTS.md](AGENTS.md). Product and visual direction: [PROJECT_BRIEF.m
 | ADR-001 | UI-free Rust core; Tauri desktop app. Core and CLI build without Tauri. |
 | ADR-002 | Project data in `%APPDATA%\stackpad\projects.json`; encrypted environment overrides and readable metadata. |
 | ADR-003 | Nonzero exit means Failed unless intentionally stopped. Keyword matching only highlights log lines. |
-| ADR-004 | Closing stops all instances; confirmation for active runs is planned in Phase 13. |
+| ADR-004 | Closing stops all instances; active runs require quit confirmation. |
 | ADR-005 | First stacks: Node, Vite, and Expo. Phase 12B adds Cargo. |
 | ADR-006 | Named profiles and `.env` onboarding are pre-MVP. Review and refine the complete app before packaging. Public sharing stays post-MVP. |
 | ADR-007 | Windows first; Linux backend after MVP. |
@@ -24,7 +24,7 @@ Workflow: [AGENTS.md](AGENTS.md). Product and visual direction: [PROJECT_BRIEF.m
 
 The Cargo workspace contains `crates/stackpad-core`, `crates/stackpad-cli`, `app`, and `tests/helpers/testhelper`. The desktop controller owns project sessions independently of frontend screens. Core uses threads and channels; the Tauri app exposes commands and events. Tests share the sample projects and captured logs in `tests/fixtures/`.
 
-The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) covers three screens plus states and a dialog. Projects and its empty state share a screen. Project Detail has one selected-instance inspector; Logs is implemented, with Settings and Environment planned. Reference size is 1440×900; normal and minimum windows must also work. Projects is the only sidebar destination until App Settings in Phase 13A. The product name is **StackPad**.
+The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) covers three screens plus states and a dialog. Projects and its empty state share a screen. Project Detail has one selected-instance inspector with Logs, Settings, and Environment tabs; Environment appears only for instances with a marker file in their working folder. Reference size is 1440×900; normal and minimum windows must also work. The sidebar opens Projects and App Settings. The product name is **StackPad**.
 
 ## Completed phases
 
@@ -45,56 +45,28 @@ The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untit
 | [12 — Detail and logs](docs/review-notes/012-phase-12.md) | [x] Session-backed detail and actions, instance metrics, bounded and searchable scrollback, saved-log opening, and failure isolation. |
 | [12A — Visual consistency](docs/review-notes/012a-phase-12a.md) | [x] Fixed action sizes, Projects and Add Project alignment, one selected-instance Logs panel, and minimum/normal/reference-size checks. |
 | [12B — Extensible stack detection](docs/review-notes/012b-phase-12b.md) | [x] Shared stack detection, Cargo discovery and saved commands, and desktop Cargo terminals with interactive input, mirrored logs, and isolated stop behavior. |
+| [13 — Instance settings, browser button, Expo QR](docs/review-notes/013-phase-13.md) | [x] Editable instance settings, vault controls, browser and Expo QR actions, instance creation from Project Detail, and quit confirmation with process cleanup. |
+| [13A — Pre-MVP cleanup](docs/review-notes/013a-phase-13a.md) | [x] Single-folder drag-and-drop, custom Windows controls, App Settings, responsive sizing, and per-instance Environment visibility. |
 
-## Phase 12B: Extensible stack detection
+## Phase 14: Named environment profiles (pre-MVP)
 
-Goal: add new toolchains without changing how StackPad starts, stops, or monitors processes. Keep custom commands working for projects that have no built-in detector.
+- [ ] **14.1 [A] Named profiles:** save multiple named environment configurations in the encrypted vault, including a default profile. Mask saved values by default and never log them.
+- [ ] **14.2 [A] Per-instance selection:** inject the selected profile at launch without rewriting `.env`. Instances in the same folder can use different profiles concurrently. Changes apply on next launch; users can explicitly restart to apply them now.
 
-- [x] **12B.1 [A] Propose the detector and storage contracts.** Define what each toolchain rule receives and returns, how multiple matches are resolved, and how new stack IDs are stored. Preserve existing saved IDs and encrypted records. Stop for maintainer approval before changing public contracts or adding a dependency.
-- [x] **12B.2 [A] Separate directory scanning from toolchain rules.** Keep traversal, exclusions, ordering, and error handling shared. Move Node, Vite, and Expo detection and command selection behind the same detector interface. Existing fixtures and CLI/UI suggestions must remain equivalent.
-- [x] **12B.3 [A] Add Cargo as the first non-Node rule.** Use `Cargo.toml` to identify runnable packages and suggest `cargo run` with package or binary arguments where needed. Cover a single binary, a workspace, multiple binaries, a library-only package, and a folder that also matches a Node rule. When a target is ambiguous, preserve the choice for the user rather than guessing. Detection does not run builds or require installed toolchains.
-- [x] **12B.4 [A] Verify the normal flow.** Check that a Cargo suggestion appears in Add Project, survives save and reload, and reaches the existing process backend as an executable, arguments, and working directory. Verify mixed-toolchain projects, existing saved projects, and manual commands. Use fixtures and the compiled helper for automated tests; smoke-test a real Cargo binary on Windows.
+## Phase 15: `.env` onboarding (pre-MVP)
 
-- [x] **12B.5 [A] Run desktop Cargo instances in interactive terminals.** Open one Windows terminal per Cargo instance for keyboard input and mirror program output into StackPad Logs, including prompts without a newline. Closing the terminal stops only its instance and reports it as Stopped. Stop in StackPad closes the terminal and cleans up its owned process tree. Keep Node and CLI launch behavior unchanged. Verify with a Cargo program that prompts for input and with Windows process lifecycle tests. Stop for maintainer approval of any public contract or module boundary change before implementation.
+- [ ] **15.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
+- [ ] **15.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
+- [ ] **15.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
 
-CMake can follow under “More stacks”: selecting a configure/build preset and resolving a built target is separate work. Reuse the interactive launch mode when CMake support is added. No plugin system is needed for Phase 12B.
+## Phase 16: Release review and UI refinement
 
-## Phase 13: Instance settings, browser button, Expo QR
-
-- [x] **13.1 [A] Settings tab:** edit command, working folder, flags, manual URL; saved through the store. When leaving an instance with unsaved edits, offer Save, Discard, or Keep editing.
-- [x] **13.2 [A] Environment tab and vault controls:** key-value table with values masked by default and an eye toggle; never log values. Unlock on demand to view or change secrets or launch an instance that needs them. Lock manually or on app exit. Locking leaves project metadata accessible and does not affect running instances.
-- [x] **13.3 [A] Open-in-browser button** using the detected or manual URL.
-- [x] **13.4 [A] Expo card:** QR code and the `exp://` address instead of the browser button. Get approval for any QR dependency.
-- [x] **13.5 [A] Add instance from the project screen,** including a second copy of an existing folder.
-- [x] **13.6 [A] Quit confirmation:** dialog when instances are running; "Stop all and quit" ends every job, verified with the compiled helper.
-
-## Phase 13A: Pre-MVP cleanup
-
-- [ ] **13A.1 [A] Folder drag-and-drop:** accept a local folder on Add Project and reuse the folder picker's detection and validation. Keep Browse Folder available.
-- [ ] **13A.2 [A] Custom window controls:** match the minimize, maximize/restore, and close buttons in the visual reference. Keep keyboard access, resize, and Windows snap working.
-- [ ] **13A.3 [A] App Settings:** add a sidebar destination for a saved default Add Project browse folder (does not scan automatically) and an action that opens StackPad's logs folder in Windows Explorer. Use the existing shell, spacing, and theme; no new mockup required.
-- [ ] **13A.4 [A] Scale the UI with the window:** across MVP screens, adapt text, spacing, and control sizes as the window grows or shrinks. Keep layouts readable and controls usable without clipping or overlap at the minimum, normal, and maximized sizes. Use shared theme sizing and verify at all three sizes. Animation polish is not required for MVP.
-- [ ] **13A.5 [A] Show vault controls only where needed:** show Environment when the project root or an instance working folder contains `.env` or `.env.example`, when overrides are already saved, or when the user explicitly enables overrides. Check file presence only; do not read or import values. Projects without these signals should not see a vault password prompt. Saved overrides still require unlock when launching.
-
-## Phase 15: Named environment profiles (pre-MVP)
-
-- [ ] **15.1 [A] Named profiles:** save multiple named environment configurations in the encrypted vault, including a default profile. Mask saved values by default and never log them.
-- [ ] **15.2 [A] Per-instance selection:** inject the selected profile at launch without rewriting `.env`. Instances in the same folder can use different profiles concurrently. Changes apply on next launch; users can explicitly restart to apply them now.
-
-## Phase 16: `.env` onboarding (pre-MVP)
-
-- [ ] **16.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
-- [ ] **16.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
-- [ ] **16.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
-
-## Phase 16A: Release review and UI refinement
-
-- [ ] **16A.1 [M] Release review:** after all pre-MVP features are implemented, exercise the full app with real projects and review every screen and key state at minimum, normal, and maximized sizes. Record issues in `docs/dogfood.md` and agree on the UI changes.
-- [ ] **16A.2 [A] Release fixes and UI refinement:** apply the agreed changes, rerun the affected workflows, and complete maintainer review before starting packaging.
+- [ ] **16.1 [M] Release review:** after all pre-MVP features are implemented, exercise the full app with real projects and review every screen and key state at minimum, normal, and maximized sizes. Record issues in `docs/dogfood.md` and agree on the UI changes.
+- [ ] **16.2 [A] Release fixes and UI refinement:** apply the agreed changes, rerun the affected workflows, and complete maintainer review before starting packaging.
 
 ## Phase 17: Packaging and polish
 
-Start after Phase 16A finishes. Complete packaging before beginning post-MVP work.
+Start after Phase 16 finishes. Complete packaging before beginning post-MVP work.
 
 - [ ] **17.1 [A] Windows deployment:** build a portable zip and an approved Tauri installer format (e.g. NSIS or WiX). Decide how the installer provisions WebView2 and any required runtime. Verify the installer on Windows without developer tools.
 - [ ] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
@@ -112,7 +84,7 @@ Start after Phase 16A finishes. Complete packaging before beginning post-MVP wor
   - **Monorepos:** Detect Turborepo, Nx, and npm/Yarn/pnpm workspaces. Use declared workspace packages and configured tasks to suggest either a root orchestration command or independently runnable apps. Avoid starting the same app both ways.
   - **Web backends:** Detect Django, FastAPI, Flask, Laravel, Ruby on Rails, and runnable Go projects, including Gin, Echo, and Fiber. Keep ambiguous entry points editable. Support Laravel plus its Vite asset runner, and optional Air for projects that configure it.
   - **Local infrastructure and web-adjacent tools:** Detect Docker Compose manifests, Wrangler/Cloudflare Workers, Supabase local projects, Firebase Emulators, and Plasmo/WXT browser extensions. Define start/stop behavior for services whose lifetimes can outlive the launcher, and only stop services StackPad started.
-  - **Mobile and desktop toolchains:** Detect bare React Native, Flutter, Ionic/Capacitor, NativeScript, Kotlin Multiplatform/Compose, and .NET MAUI, plus Tauri, Electron, Wails, Neutralinojs, and PySide6. Offer target selection where supported (web, desktop, device, or emulator); show host/toolchain constraints before launch. For CMake, resolve configure/build presets and runnable targets explicitly.
+  - **Mobile and desktop toolchains:** Detect bare React Native, Flutter, Ionic/Capacitor, NativeScript, Kotlin Multiplatform/Compose, and .NET MAUI, plus Tauri, Electron, Wails, Neutralinojs, and PySide6. Offer target selection where supported (web, desktop, device, or emulator); show host/toolchain constraints before launch. For CMake, resolve configure/build presets and runnable targets explicitly, and reuse the interactive launch mode.
   - **Game and creative tools:** Detect Godot, Bevy, and LÖVE projects and suggest their local run commands.
 - **Cargo and CMake targets, tests, and presets** (after CMake support ships):
   - Discover runnable executables and offer a separate editable instance for each. Include Cargo workspace members, convention-based binaries and `[[bin]]` targets, and CMake executable targets from the configured build. Skip libraries, deduplicate targets, and preserve user-edited instances on refresh.

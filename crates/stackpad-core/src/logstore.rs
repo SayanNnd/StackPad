@@ -26,6 +26,9 @@ impl LogStore {
     pub fn new(directory: PathBuf) -> Self {
         Self { directory }
     }
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
     pub fn open(
         &self,
         project: &ProjectId,

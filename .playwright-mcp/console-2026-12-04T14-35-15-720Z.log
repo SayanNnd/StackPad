@@ -1,0 +1,2 @@
+[  519953ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_RESET @ http://127.0.0.1:1420/src/theme.css?t=1796395435658:1
+[  519953ms] [LOG] [vite] server connection lost. Polling for restart... @ http://127.0.0.1:1420/@vite/client:1078

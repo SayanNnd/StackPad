@@ -12,8 +12,10 @@
   "app": {
     "windows": [
       {
-        "url": "setup.html",
+        "url": "index.html",
         "title": "StackPad",
+        "decorations": false,
+        "minimizable": true,
         "width": 1100,
         "height": 720,
         "minWidth": 720,
