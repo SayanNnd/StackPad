@@ -13,6 +13,7 @@ use stackpad_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -62,6 +63,565 @@ pub struct InstanceDetail {
     pub environment_available: bool,
     pub expo_url: Option<String>,
     pub expo_qr: Option<ExpoQr>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentExampleEntry {
+    pub key: String,
+    pub placeholder: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentExample {
+    pub exists: bool,
+    pub has_env: bool,
+    pub git_tracking: &'static str,
+    pub entries: Vec<EnvironmentExampleEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentFilePreview {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub revision: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentMigrationSources {
+    pub encrypted_default: bool,
+    pub legacy_overrides: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvironmentFileIntent {
+    Create,
+    Edit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvironmentMigrationSource {
+    EncryptedDefault,
+    LegacyOverrides,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnvironmentFileChange {
+    Set { key: String, value: String },
+    Remove { key: String },
+}
+
+const ENV_FILE_LIMIT: u64 = 1024 * 1024;
+
+fn valid_environment_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn environment_revision(
+    state: &std::hash::RandomState,
+    path: &Path,
+    contents: Option<&[u8]>,
+) -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut state = state.build_hasher();
+    path.hash(&mut state);
+    contents.hash(&mut state);
+    format!("{:016x}", state.finish())
+}
+
+fn inspect_environment_file(path: &Path) -> Result<Option<Vec<u8>>, CommandError> {
+    use std::io::Read;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= ENV_FILE_LIMIT => {
+            let file = std::fs::File::open(path)
+                .map_err(|_| CommandError::new("environment_file_unavailable"))?;
+            let mut contents = Vec::with_capacity(metadata.len() as usize);
+            file.take(ENV_FILE_LIMIT + 1)
+                .read_to_end(&mut contents)
+                .map_err(|_| CommandError::new("environment_file_unavailable"))?;
+            if contents.len() as u64 > ENV_FILE_LIMIT {
+                return Err(CommandError::new("environment_file_unavailable"));
+            }
+            Ok(Some(contents))
+        }
+        Ok(_) => Err(CommandError::new("environment_file_unavailable")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CommandError::new("environment_file_unavailable")),
+    }
+}
+
+fn publish_environment_file(
+    path: &Path,
+    contents: &[u8],
+    create: bool,
+    expected_revision: &str,
+    revision_key: &std::hash::RandomState,
+) -> Result<(), CommandError> {
+    use std::fs::OpenOptions;
+
+    let mut temp = None;
+    for _ in 0..100 {
+        let id = SETTINGS_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            path.with_file_name(format!(".stackpad-env-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                #[cfg(windows)]
+                if !create && let Err(error) = copy_environment_dacl(path, &candidate) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                if file
+                    .write_all(contents)
+                    .and_then(|_| file.sync_all())
+                    .is_err()
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(candidate);
+                    return Err(CommandError::new("environment_file_unavailable"));
+                }
+                temp = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(CommandError::new("environment_file_unavailable")),
+        }
+    }
+    let temp = temp.ok_or_else(|| CommandError::new("environment_file_unavailable"))?;
+    let result = if create {
+        std::fs::hard_link(&temp, path).map(|()| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    } else {
+        let current = inspect_environment_file(path);
+        match current {
+            Ok(Some(current))
+                if environment_revision(revision_key, path, Some(&current))
+                    == expected_revision =>
+            {
+                std::fs::rename(&temp, path)
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(CommandError::new("environment_file_stale"));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+        }
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(CommandError::new("environment_file_unavailable"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_environment_dacl(source: &Path, destination: &Path) -> Result<(), CommandError> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
+        Security::{
+            DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+            OBJECT_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            SECURITY_DESCRIPTOR_CONTROL, SetFileSecurityW, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        },
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut required = 0u32;
+    // SAFETY: source is NUL-terminated; the null descriptor and zero size request the required buffer length.
+    unsafe {
+        if GetFileSecurityW(
+            source.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        ) != 0
+            || GetLastError() != ERROR_INSUFFICIENT_BUFFER
+            || required == 0
+        {
+            return Err(CommandError::new("environment_file_unavailable"));
+        }
+    }
+    let words = (required as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut descriptor = vec![0u64; words];
+    // SAFETY: descriptor has the required aligned writable size returned by GetFileSecurityW.
+    unsafe {
+        if GetFileSecurityW(
+            source.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_mut_ptr().cast::<c_void>(),
+            (descriptor.len() * std::mem::size_of::<u64>()) as u32,
+            &mut required,
+        ) == 0
+        {
+            return Err(CommandError::new("environment_file_unavailable"));
+        }
+    }
+    let mut control: SECURITY_DESCRIPTOR_CONTROL = 0;
+    let mut revision = 0u32;
+    // SAFETY: descriptor contains the valid self-relative descriptor returned above.
+    unsafe {
+        if GetSecurityDescriptorControl(descriptor.as_mut_ptr().cast(), &mut control, &mut revision)
+            == 0
+        {
+            return Err(CommandError::new("environment_file_unavailable"));
+        }
+    }
+    let protection = if control & windows_sys::Win32::Security::SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    let information: OBJECT_SECURITY_INFORMATION = DACL_SECURITY_INFORMATION | protection;
+    // SAFETY: both paths are NUL-terminated and descriptor remains valid for the call.
+    unsafe {
+        if SetFileSecurityW(
+            destination.as_ptr(),
+            information,
+            descriptor.as_mut_ptr().cast(),
+        ) == 0
+        {
+            return Err(CommandError::new("environment_file_unavailable"));
+        }
+    }
+    Ok(())
+}
+
+fn merge_environment_file(
+    original: &[u8],
+    changes: &[EnvironmentFileChange],
+) -> Result<Vec<u8>, CommandError> {
+    let text = std::str::from_utf8(original).map_err(|_| CommandError::new("invalid_request"))?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    if original.is_empty()
+        && !changes
+            .iter()
+            .any(|change| matches!(change, EnvironmentFileChange::Set { .. }))
+    {
+        return Err(CommandError::new("invalid_request"));
+    }
+    let mut edits = BTreeMap::<String, Option<String>>::new();
+    for change in changes {
+        let (key, value) = match change {
+            EnvironmentFileChange::Set { key, value } => (key, Some(value)),
+            EnvironmentFileChange::Remove { key } => (key, None),
+        };
+        if !valid_environment_key(key)
+            || edits.contains_key(key)
+            || value.is_some_and(|value| {
+                value.trim().is_empty()
+                    || value
+                        .chars()
+                        .any(|character| matches!(character, '\n' | '\r' | '\0'))
+            })
+        {
+            return Err(CommandError::new("invalid_request"));
+        }
+        edits.insert(key.clone(), value.cloned());
+    }
+    for (key, value) in &edits {
+        let mut found = false;
+        for line in &mut lines {
+            if let Some((prefix, suffix)) = environment_assignment(line, key) {
+                if !found {
+                    *line = match value {
+                        Some(value) => {
+                            format!("{prefix}{}{suffix}", serialize_environment_value(value))
+                        }
+                        None => String::new(),
+                    };
+                    found = true;
+                } else {
+                    *line = String::new();
+                }
+            }
+        }
+        if !found && let Some(value) = value {
+            if !lines.is_empty() && !lines.last().is_some_and(|line| line.ends_with('\n')) {
+                lines.push(newline.to_owned());
+            }
+            lines.push(format!("{key}={value}{newline}"));
+        }
+    }
+    Ok(lines.concat().into_bytes())
+}
+
+fn merge_migrated_environment_file(
+    original: &[u8],
+    values: &[(String, String)],
+) -> Result<Vec<u8>, CommandError> {
+    let text = std::str::from_utf8(original).map_err(|_| CommandError::new("invalid_request"))?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let mut existing = BTreeSet::new();
+    for line in &lines {
+        let body = line
+            .trim_start()
+            .strip_prefix("export ")
+            .unwrap_or(line.trim_start());
+        if let Some((key, _)) = body.split_once('=') {
+            let key = key.trim();
+            if valid_environment_key(key) {
+                existing.insert(key.to_ascii_lowercase());
+            }
+        }
+    }
+    for (key, value) in values {
+        if !valid_environment_key(key) || value.contains(['\n', '\r', '\0']) {
+            return Err(CommandError::new("environment_migration_invalid"));
+        }
+        if existing.insert(key.to_ascii_lowercase()) {
+            if !lines.is_empty() && !lines.last().is_some_and(|line| line.ends_with('\n')) {
+                lines.push(newline.to_owned());
+            }
+            lines.push(format!(
+                "{key}={}{newline}",
+                serialize_environment_value(value)
+            ));
+        }
+    }
+    Ok(lines.concat().into_bytes())
+}
+
+fn environment_assignment<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+    let ending_len = if line.ends_with("\r\n") {
+        2
+    } else if line.ends_with('\n') {
+        1
+    } else {
+        0
+    };
+    let body = &line[..line.len() - ending_len];
+    let start = body
+        .find(|character: char| !character.is_whitespace())
+        .unwrap_or(body.len());
+    let mut assignment_start = start;
+    if body[assignment_start..].starts_with("export ") {
+        assignment_start += "export ".len();
+    }
+    let equals = body[assignment_start..].find('=')? + assignment_start;
+    if body[assignment_start..equals].trim() != key {
+        return None;
+    }
+    let value_start = equals + 1;
+    let raw = &body[value_start..];
+    let value = raw.trim_start();
+    let leading_space = raw.len() - value.len();
+    let raw = &raw[leading_space..];
+    let value_end = if raw.starts_with('"') {
+        quoted_environment_end(raw, '"').unwrap_or(raw.len())
+    } else if raw.starts_with('\'') {
+        quoted_environment_end(raw, '\'').unwrap_or(raw.len())
+    } else {
+        let end = raw
+            .find('#')
+            .filter(|index| *index > 0 && raw[..*index].ends_with(char::is_whitespace))
+            .unwrap_or(raw.len());
+        raw[..end].trim_end().len()
+    };
+    let prefix = &line[..value_start + leading_space];
+    let suffix_start = value_start + leading_space + value_end;
+    Some((prefix, &line[suffix_start..]))
+}
+
+fn quoted_environment_end(value: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, character) in value.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' && quote == '"' {
+            escaped = true;
+        } else if character == quote {
+            return Some(index + character.len_utf8());
+        }
+    }
+    None
+}
+
+fn serialize_environment_value(value: &str) -> String {
+    if value.chars().any(|character| {
+        character.is_whitespace() || matches!(character, '#' | '$' | '\\' | '"' | '\'')
+    }) {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+fn environment_file(folder: &Path) -> Option<PathBuf> {
+    let path = folder.join(".env");
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+        .then_some(path)
+}
+
+fn git_tracks_environment_file(folder: &Path) -> &'static str {
+    use std::process::Command;
+
+    let mut git = Command::new("git");
+    git.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=NUL",
+        "ls-files",
+        "-z",
+        "--",
+        ".env",
+    ])
+    .current_dir(folder)
+    .stdin(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_EXEC_PATH",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ] {
+        git.env_remove(variable);
+    }
+    git.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(0x08000000);
+    }
+    match git.output() {
+        Ok(output) if output.status.success() => {
+            if output
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|path| path == b".env")
+            {
+                "tracked"
+            } else {
+                "untracked"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
+fn read_environment_example(folder: &Path) -> Result<EnvironmentExample, CommandError> {
+    let example_path = folder.join(".env.example");
+    let metadata = match std::fs::symlink_metadata(&example_path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        Ok(_) => return Err(CommandError::new("environment_example_unavailable")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EnvironmentExample {
+                exists: false,
+                has_env: environment_file(folder).is_some(),
+                git_tracking: git_tracks_environment_file(folder),
+                entries: Vec::new(),
+            });
+        }
+        Err(_) => return Err(CommandError::new("environment_example_unavailable")),
+    };
+    if metadata.len() > 1024 * 1024 {
+        return Err(CommandError::new("environment_example_unavailable"));
+    }
+    let contents = match std::fs::read_to_string(example_path) {
+        Ok(contents) => contents,
+        Err(_) => return Err(CommandError::new("environment_example_unavailable")),
+    };
+    let mut entries = Vec::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            continue;
+        }
+        let placeholder = value
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_owned();
+        if !entries
+            .iter()
+            .any(|entry: &EnvironmentExampleEntry| entry.key == key)
+        {
+            entries.push(EnvironmentExampleEntry {
+                key: key.to_owned(),
+                placeholder,
+            });
+        }
+    }
+    Ok(EnvironmentExample {
+        exists: true,
+        has_env: environment_file(folder).is_some(),
+        git_tracking: git_tracks_environment_file(folder),
+        entries,
+    })
+}
+
+fn canonical_draft_folder(root: &Path, working_dir: &Path) -> Result<PathBuf, CommandError> {
+    let root = comparable_path(
+        root.canonicalize()
+            .map_err(|_| CommandError::new("environment_example_unavailable"))?,
+    );
+    if !root.is_dir() {
+        return Err(CommandError::new("environment_example_unavailable"));
+    }
+    let folder = if working_dir.is_absolute() {
+        working_dir.to_path_buf()
+    } else {
+        root.join(working_dir)
+    };
+    let folder = comparable_path(
+        folder
+            .canonicalize()
+            .map_err(|_| CommandError::new("environment_example_unavailable"))?,
+    );
+    if !folder.is_dir() || !folder.starts_with(&root) {
+        return Err(CommandError::new("environment_example_unavailable"));
+    }
+    Ok(folder)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -184,6 +744,7 @@ impl CommandError {
                 }
                 "dependency_setup_busy" => "A dependency setup is already running.",
                 "invalid_settings" => "Review the instance settings.",
+                "environment_example_unavailable" => "Example variables are unavailable.",
                 "project_active" => "Stop the project before removing it.",
                 "action_in_progress" => "Another project action is in progress.",
                 "no_instances" => "Project has no runnable instances.",
@@ -662,19 +1223,155 @@ fn epoch_millis() -> String {
         .to_string()
 }
 
+const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
+
+fn read_launch_env(path: &Path) -> BTreeMap<String, String> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return BTreeMap::new(),
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_ENV_FILE_BYTES => metadata,
+        _ => return BTreeMap::new(),
+    };
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    if file
+        .take(MAX_ENV_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_ENV_FILE_BYTES
+    {
+        return BTreeMap::new();
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return BTreeMap::new();
+    };
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|character| !(character.is_ascii_alphanumeric() || character == '_'))
+        {
+            continue;
+        }
+        let value = match parse_environment_value(value.trim()) {
+            Some(value) => value,
+            None => continue,
+        };
+        if let Some(existing) = values
+            .iter()
+            .find(|(existing, _)| env_key_eq(existing, key))
+            .map(|(existing, _)| existing.clone())
+        {
+            values.remove(&existing);
+        }
+        values.insert(key.to_owned(), value);
+    }
+    values
+}
+
+fn parse_environment_value(value: &str) -> Option<String> {
+    if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+        let end = quoted_environment_end(value, quote)?;
+        let remainder = value[end..].trim();
+        if !remainder.is_empty() && !remainder.starts_with('#') {
+            return None;
+        }
+        let inner = &value[quote.len_utf8()..end - quote.len_utf8()];
+        if quote == '"' {
+            let mut decoded = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(character) = chars.next() {
+                if character == '\\' {
+                    match chars.next() {
+                        Some(escaped @ ('\\' | '"')) => decoded.push(escaped),
+                        Some(other) => {
+                            decoded.push('\\');
+                            decoded.push(other);
+                        }
+                        None => decoded.push('\\'),
+                    }
+                } else {
+                    decoded.push(character);
+                }
+            }
+            Some(decoded)
+        } else {
+            Some(inner.to_owned())
+        }
+    } else {
+        Some(
+            value
+                .split_once('#')
+                .filter(|(before, _)| before.ends_with(char::is_whitespace))
+                .map_or(value, |(before, _)| before)
+                .trim_end()
+                .to_owned(),
+        )
+    }
+}
+
+fn env_key_eq(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.eq_ignore_ascii_case(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn prepare_launches(
     store: &Mutex<ProjectStore>,
     project: &ProjectId,
     targets: &[InstanceId],
+    root: &Path,
+    selections: &BTreeMap<String, Option<String>>,
 ) -> Result<Vec<PreparedLaunch>, bool> {
     let store = store.lock().map_err(|_| false)?;
     targets
         .iter()
         .map(|id| {
-            store
-                .resolve_launch_instance(project, id)
-                .map(PreparedLaunch::new)
-                .map_err(|error| matches!(error, StoreError::VaultLocked))
+            let mut instance = selections
+                .get(id.as_str())
+                .map_or_else(
+                    || {
+                        store.resolve_launch_instance_with_profile(
+                            project,
+                            id,
+                            Some(Some("Default")),
+                        )
+                    },
+                    |profile| {
+                        store.resolve_launch_instance_with_profile(
+                            project,
+                            id,
+                            Some(profile.as_deref()),
+                        )
+                    },
+                )
+                .map_err(|error| matches!(error, StoreError::VaultLocked))?;
+            let file_values = read_launch_env(&root.join(&instance.working_dir).join(".env"));
+            for (key, value) in file_values {
+                if !instance
+                    .environment
+                    .keys()
+                    .any(|existing| env_key_eq(existing, &key))
+                {
+                    instance.environment.insert(key, value);
+                }
+            }
+            Ok(PreparedLaunch::new(instance))
         })
         .collect()
 }
@@ -1129,6 +1826,8 @@ fn expected_regular_lock_names(step: &DependencySetupStep) -> &'static [&'static
 
 static SETTINGS_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+type LaunchProfileSelections = BTreeMap<(String, String), Option<String>>;
+
 pub struct AppState {
     store: Arc<Mutex<ProjectStore>>,
     store_path: PathBuf,
@@ -1139,8 +1838,10 @@ pub struct AppState {
     operations: Mutex<()>,
     shutting_down: Mutex<bool>,
     dependency_setup: Mutex<DependencySetupState>,
+    launch_profiles: Arc<Mutex<LaunchProfileSelections>>,
     invalidations: Arc<Mutex<Vec<mpsc::SyncSender<()>>>>,
     expo_discovery: Option<Arc<dyn Fn(u16) -> Option<String> + Send + Sync>>,
+    environment_revision_key: std::hash::RandomState,
 }
 
 impl AppState {
@@ -1384,8 +2085,10 @@ impl AppState {
             operations: Mutex::new(()),
             shutting_down: Mutex::new(false),
             dependency_setup: Mutex::new(DependencySetupState::default()),
+            launch_profiles: Arc::new(Mutex::new(BTreeMap::new())),
             invalidations: Arc::new(Mutex::new(Vec::new())),
             expo_discovery: None,
+            environment_revision_key: std::hash::RandomState::new(),
         }
     }
 
@@ -1543,6 +2246,28 @@ impl AppState {
         Ok((saved.id, folder))
     }
 
+    pub fn environment_migration_sources(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<EnvironmentMigrationSources, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let (encrypted_default, legacy_overrides) = store
+            .environment_migration_sources(&project, &instance, &folder)
+            .map_err(CommandError::from)?;
+        Ok(EnvironmentMigrationSources {
+            encrypted_default,
+            legacy_overrides,
+        })
+    }
+
     pub fn environment_profile_create(
         &self,
         project: &str,
@@ -1620,6 +2345,184 @@ impl AppState {
             .map_err(CommandError::from)
     }
 
+    pub fn default_environment_keys(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let root = self.load_project(&project)?.root;
+        Ok(environment_file(&root.join(folder))
+            .map(|path| read_launch_env(&path).into_keys().collect())
+            .unwrap_or_default())
+    }
+
+    pub fn environment_file_preview(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<EnvironmentFilePreview, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let path = self.load_project(&project)?.root.join(folder).join(".env");
+        let contents = inspect_environment_file(&path)?;
+        Ok(EnvironmentFilePreview {
+            path: path.clone(),
+            exists: contents.is_some(),
+            revision: environment_revision(
+                &self.environment_revision_key,
+                &path,
+                contents.as_deref(),
+            ),
+        })
+    }
+
+    pub fn environment_file_save(
+        &self,
+        project: &str,
+        instance: &str,
+        intent: EnvironmentFileIntent,
+        expected_revision: &str,
+        changes: &[EnvironmentFileChange],
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let path = self.load_project(&project)?.root.join(folder).join(".env");
+        let original = inspect_environment_file(&path)?;
+        if environment_revision(&self.environment_revision_key, &path, original.as_deref())
+            != expected_revision
+            || matches!(intent, EnvironmentFileIntent::Create) && original.is_some()
+            || matches!(intent, EnvironmentFileIntent::Edit) && original.is_none()
+        {
+            return Err(CommandError::new("environment_file_stale"));
+        }
+        let contents = match (intent, original.as_deref()) {
+            (EnvironmentFileIntent::Create, None) => merge_environment_file(&[], changes)?,
+            (EnvironmentFileIntent::Edit, Some(original)) => {
+                merge_environment_file(original, changes)?
+            }
+            _ => return Err(CommandError::new("environment_file_stale")),
+        };
+        if contents.len() as u64 > ENV_FILE_LIMIT {
+            return Err(CommandError::new("invalid_request"));
+        }
+        publish_environment_file(
+            &path,
+            &contents,
+            matches!(intent, EnvironmentFileIntent::Create),
+            expected_revision,
+            &self.environment_revision_key,
+        )
+    }
+
+    pub fn environment_file_migrate(
+        &self,
+        project: &str,
+        instance: &str,
+        source: EnvironmentMigrationSource,
+        expected_revision: &str,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project_id, folder) = self.profile_folder(project, instance)?;
+        let path = self
+            .load_project(&project_id)?
+            .root
+            .join(folder.clone())
+            .join(".env");
+        let original = inspect_environment_file(&path)?;
+        if environment_revision(&self.environment_revision_key, &path, original.as_deref())
+            != expected_revision
+        {
+            return Err(CommandError::new("environment_file_stale"));
+        }
+
+        let instance_id = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let values = match source {
+            EnvironmentMigrationSource::EncryptedDefault => {
+                let keys = store
+                    .environment_profile_keys(&project_id, &folder, "Default")
+                    .map_err(CommandError::from)?;
+                keys.into_iter()
+                    .map(|key| {
+                        store
+                            .environment_profile_value(&project_id, &folder, "Default", &key)
+                            .map_err(CommandError::from)?
+                            .map(|value| (key, value))
+                            .ok_or_else(|| CommandError::new("invalid_request"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            EnvironmentMigrationSource::LegacyOverrides => {
+                let keys = store
+                    .environment_names(&project_id, &instance_id)
+                    .map_err(CommandError::from)?;
+                keys.into_iter()
+                    .map(|key| {
+                        store
+                            .environment_value(&project_id, &instance_id, &key)
+                            .map_err(CommandError::from)?
+                            .map(|value| (key, value))
+                            .ok_or_else(|| CommandError::new("invalid_request"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let existing = original.as_deref().unwrap_or_default();
+        let merged = merge_migrated_environment_file(existing, &values)?;
+        if merged.len() as u64 > ENV_FILE_LIMIT {
+            return Err(CommandError::new("invalid_request"));
+        }
+        if merged != existing {
+            publish_environment_file(
+                &path,
+                &merged,
+                original.is_none(),
+                expected_revision,
+                &self.environment_revision_key,
+            )?;
+        }
+
+        let removals: Vec<_> = values
+            .iter()
+            .map(|(key, _)| EnvironmentChange::Remove { key: key.clone() })
+            .collect();
+        let clear_result = match source {
+            EnvironmentMigrationSource::EncryptedDefault => {
+                store.update_environment_profile(&project_id, &folder, "Default", &removals)
+            }
+            EnvironmentMigrationSource::LegacyOverrides => {
+                store.update_environment(&project_id, &instance_id, &removals)
+            }
+        };
+        clear_result.map_err(|_| CommandError::new("environment_migration_partial"))?;
+        Ok(())
+    }
+
+    pub fn default_environment_reveal(
+        &self,
+        project: &str,
+        instance: &str,
+        key: &str,
+    ) -> Result<String, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let root = self.load_project(&project)?.root;
+        environment_file(&root.join(folder))
+            .and_then(|path| {
+                read_launch_env(&path)
+                    .into_iter()
+                    .find(|(existing, _)| env_key_eq(existing, key))
+                    .map(|(_, value)| value)
+            })
+            .ok_or_else(|| CommandError::new("invalid_request"))
+    }
+
     pub fn instance_environment_profile(
         &self,
         project: &str,
@@ -1630,11 +2533,16 @@ impl AppState {
             ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
         let instance = InstanceId::new(instance.to_owned())
             .map_err(|_| CommandError::new("invalid_request"))?;
-        self.store
+        self.load_saved_instance(project.as_str(), instance.as_str())?;
+        let key = (project.to_string(), instance.to_string());
+        let mut selections = self
+            .launch_profiles
             .lock()
-            .map_err(|_| CommandError::new("store_unavailable"))?
-            .environment_profile_selection(&project, &instance)
-            .map_err(CommandError::from)
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        Ok(selections
+            .entry(key)
+            .or_insert_with(|| Some("Default".to_owned()))
+            .clone())
     }
 
     pub fn instance_environment_profile_select(
@@ -1648,11 +2556,29 @@ impl AppState {
             ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
         let instance = InstanceId::new(instance.to_owned())
             .map_err(|_| CommandError::new("invalid_request"))?;
-        self.store
+        let (_, folder) = self.profile_folder(project.as_str(), instance.as_str())?;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        if let Some(name) = profile
+            && !name.eq_ignore_ascii_case("Default")
+            && !store
+                .environment_profile_names(&project, &folder)
+                .map_err(CommandError::from)?
+                .iter()
+                .any(|item| item == name)
+        {
+            return Err(CommandError::new("invalid_request"));
+        }
+        drop(store);
+        self.launch_profiles
             .lock()
             .map_err(|_| CommandError::new("store_unavailable"))?
-            .set_environment_profile_selection(&project, &instance, profile)
-            .map_err(CommandError::from)?;
+            .insert(
+                (project.to_string(), instance.to_string()),
+                profile.map(str::to_owned),
+            );
         self.invalidate();
         Ok(())
     }
@@ -1712,11 +2638,15 @@ impl AppState {
             return Err(CommandError::new("invalid_settings"));
         }
         apply_settings(instance, &settings);
+        let folder_changed = previous.working_directory != settings.working_directory;
         store
             .update_metadata(&project)
             .map_err(CommandError::from)?;
         drop(store);
         drop(project);
+        if folder_changed && let Ok(mut profiles) = self.launch_profiles.lock() {
+            profiles.remove(&(project_id.to_string(), instance_id.to_string()));
+        }
         self.invalidate();
         let Ok(tx) = self.worker_tx(project_id.as_str()) else {
             return Ok(InstanceSettingsSaveResult::SavedOnly);
@@ -1827,6 +2757,21 @@ impl AppState {
         let project_id =
             ProjectId::new(id.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
         let project = self.load_project(&project_id)?;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let migration_sources = project
+            .instances
+            .iter()
+            .map(|instance| {
+                store
+                    .environment_migration_sources(&project.id, &instance.id, &instance.working_dir)
+                    .map(|sources| (instance.id.clone(), sources.0 || sources.1))
+                    .map_err(CommandError::from)
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        drop(store);
         let views = self
             .views
             .lock()
@@ -1860,7 +2805,11 @@ impl AppState {
                 let environment_available = working_dir.is_dir()
                     && [".env", ".env.example"]
                         .iter()
-                        .any(|name| working_dir.join(name).is_file());
+                        .any(|name| working_dir.join(name).is_file())
+                    || migration_sources
+                        .get(&instance.id)
+                        .copied()
+                        .unwrap_or(false);
                 InstanceDetail {
                     id: instance.id.to_string(),
                     name: instance.name.clone(),
@@ -1902,6 +2851,112 @@ impl AppState {
                 .map(|started| started.elapsed().as_secs()),
             instances,
         })
+    }
+
+    pub fn environment_example(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<Vec<EnvironmentExampleEntry>, CommandError> {
+        let id = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&id)?;
+        let instance = project
+            .instances
+            .iter()
+            .find(|item| item.id.as_str() == instance_id)
+            .ok_or_else(|| CommandError::new("instance_not_found"))?;
+        Ok(read_environment_example(&project.root.join(&instance.working_dir))?.entries)
+    }
+
+    pub fn environment_example_info(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<EnvironmentExample, CommandError> {
+        let id = ProjectId::new(project_id.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&id)?;
+        let instance = project
+            .instances
+            .iter()
+            .find(|item| item.id.as_str() == instance_id)
+            .ok_or_else(|| CommandError::new("instance_not_found"))?;
+        read_environment_example(&project.root.join(&instance.working_dir))
+    }
+
+    pub fn draft_environment_example(
+        &self,
+        folder: &Path,
+    ) -> Result<Vec<EnvironmentExampleEntry>, CommandError> {
+        Ok(read_environment_example(folder)?.entries)
+    }
+
+    pub fn draft_environment_example_at(
+        &self,
+        root: &Path,
+        working_dir: &Path,
+    ) -> Result<EnvironmentExample, CommandError> {
+        let folder = canonical_draft_folder(root, working_dir)?;
+        read_environment_example(&folder)
+    }
+
+    pub fn draft_environment_file_preview(
+        &self,
+        root: &Path,
+        working_dir: &Path,
+    ) -> Result<EnvironmentFilePreview, CommandError> {
+        let _operation = self.operation_guard()?;
+        let folder = canonical_draft_folder(root, working_dir)?;
+        let path = folder.join(".env");
+        let contents = inspect_environment_file(&path)?;
+        Ok(EnvironmentFilePreview {
+            path: path.clone(),
+            exists: contents.is_some(),
+            revision: environment_revision(
+                &self.environment_revision_key,
+                &path,
+                contents.as_deref(),
+            ),
+        })
+    }
+
+    pub fn draft_environment_file_save(
+        &self,
+        root: &Path,
+        working_dir: &Path,
+        intent: EnvironmentFileIntent,
+        expected_revision: &str,
+        changes: &[EnvironmentFileChange],
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let folder = canonical_draft_folder(root, working_dir)?;
+        let path = folder.join(".env");
+        let original = inspect_environment_file(&path)?;
+        if environment_revision(&self.environment_revision_key, &path, original.as_deref())
+            != expected_revision
+            || matches!(intent, EnvironmentFileIntent::Create) && original.is_some()
+            || matches!(intent, EnvironmentFileIntent::Edit) && original.is_none()
+        {
+            return Err(CommandError::new("environment_file_stale"));
+        }
+        let contents = match (intent, original.as_deref()) {
+            (EnvironmentFileIntent::Create, None) => merge_environment_file(&[], changes)?,
+            (EnvironmentFileIntent::Edit, Some(original)) => {
+                merge_environment_file(original, changes)?
+            }
+            _ => return Err(CommandError::new("environment_file_stale")),
+        };
+        if contents.len() as u64 > ENV_FILE_LIMIT {
+            return Err(CommandError::new("invalid_request"));
+        }
+        publish_environment_file(
+            &path,
+            &contents,
+            matches!(intent, EnvironmentFileIntent::Create),
+            expected_revision,
+            &self.environment_revision_key,
+        )
     }
 
     pub fn project_add(&self, draft: &ProjectDraft) -> Result<String, AddProjectError> {
@@ -2742,9 +3797,11 @@ impl AppState {
         let views = self.views.clone();
         let invalidations = self.invalidations.clone();
         let shared_store = self.store.clone();
+        let launch_profiles = self.launch_profiles.clone();
         let event_store = self.store.clone();
         let expo_discovery = self.expo_discovery.clone();
         let shared_project_id = project.id.clone();
+        let project_root = project.root.clone();
         let worker_id = id.to_owned();
         let mut instances = project
             .instances
@@ -3013,14 +4070,33 @@ impl AppState {
                             })
                             .cloned()
                             .collect();
-                        let prepared =
-                            match prepare_launches(&shared_store, &shared_project_id, &targets) {
-                                Ok(prepared) => prepared,
-                                Err(locked) => {
-                                    let _ = reply.send(Err(locked));
-                                    continue;
-                                }
-                            };
+                        let selections = launch_profiles
+                            .lock()
+                            .map(|profiles| {
+                                profiles
+                                    .iter()
+                                    .filter(|((project, _), _)| {
+                                        project == shared_project_id.as_str()
+                                    })
+                                    .map(|((_, instance), profile)| {
+                                        (instance.clone(), profile.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let prepared = match prepare_launches(
+                            &shared_store,
+                            &shared_project_id,
+                            &targets,
+                            &project_root,
+                            &selections,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(locked) => {
+                                let _ = reply.send(Err(locked));
+                                continue;
+                            }
+                        };
                         if let Ok(mut all) = views.lock()
                             && let Some(view) = all.get_mut(&worker_id)
                         {
@@ -3050,10 +4126,26 @@ impl AppState {
                         let _ = reply.send(result);
                     }
                     WorkerCommand::Start(id, reply) => {
+                        let selections = launch_profiles
+                            .lock()
+                            .map(|profiles| {
+                                profiles
+                                    .iter()
+                                    .filter(|((project, _), _)| {
+                                        project == shared_project_id.as_str()
+                                    })
+                                    .map(|((_, instance), profile)| {
+                                        (instance.clone(), profile.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let mut prepared = match prepare_launches(
                             &shared_store,
                             &shared_project_id,
                             std::slice::from_ref(&id),
+                            &project_root,
+                            &selections,
                         ) {
                             Ok(prepared) => prepared,
                             Err(locked) => {
@@ -3084,10 +4176,26 @@ impl AppState {
                         let _ = reply.send(result);
                     }
                     WorkerCommand::RestartInstance(id, reply) => {
+                        let selections = launch_profiles
+                            .lock()
+                            .map(|profiles| {
+                                profiles
+                                    .iter()
+                                    .filter(|((project, _), _)| {
+                                        project == shared_project_id.as_str()
+                                    })
+                                    .map(|((_, instance), profile)| {
+                                        (instance.clone(), profile.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let mut prepared = match prepare_launches(
                             &shared_store,
                             &shared_project_id,
                             std::slice::from_ref(&id),
+                            &project_root,
+                            &selections,
                         ) {
                             Ok(prepared) => prepared,
                             Err(locked) => {
@@ -3146,7 +4254,21 @@ impl AppState {
                         let outcome = if !active {
                             InstanceSettingsSaveResult::SavedOnly
                         } else {
-                            match prepare_launches(&shared_store, &shared_project_id, std::slice::from_ref(&id))
+                            let selections = launch_profiles
+                                .lock()
+                                .map(|profiles| {
+                                    profiles
+                                        .iter()
+                                        .filter(|((project, _), _)| {
+                                            project == shared_project_id.as_str()
+                                        })
+                                        .map(|((_, instance), profile)| {
+                                            (instance.clone(), profile.clone())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            match prepare_launches(&shared_store, &shared_project_id, std::slice::from_ref(&id), &project_root, &selections)
                                 .and_then(|mut prepared| prepared.pop().ok_or(false)) {
                                 Err(locked) => InstanceSettingsSaveResult::SavedButRuntimeError {
                                     stage: "preflight".into(),

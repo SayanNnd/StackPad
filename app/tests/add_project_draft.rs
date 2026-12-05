@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use stackpad_app::{CommandError, DraftStack, detect_project};
+use stackpad_app::{AppState, CommandError, DraftStack, detect_project};
 
 struct TempDir(PathBuf);
 
@@ -58,6 +58,111 @@ fn monorepo_draft_contains_ordered_detected_instances_with_defaults() {
     assert_eq!(frontend.args, ["run", "dev"]);
     assert_eq!(frontend.stack, DraftStack::Vite);
     assert!(frontend.selected);
+}
+
+#[test]
+fn add_project_example_reads_requested_folder_and_accepts_empty_template_without_writing() {
+    let temp = TempDir::new();
+    let selected = temp.path().join("selected");
+    let sibling = temp.path().join("sibling");
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(selected.join(".env.example"), "TOKEN=placeholder\nEMPTY=\n").unwrap();
+    std::fs::write(sibling.join(".env.example"), "SIBLING=not-selected\n").unwrap();
+    let state = AppState::open(temp.path().join("projects.json"));
+    let original = std::fs::read(selected.join(".env.example")).unwrap();
+
+    let entries = state.draft_environment_example(&selected).unwrap();
+
+    assert_eq!(entries.len(), 2, "wrong number of template entries");
+    assert_eq!(entries[0].key, "TOKEN", "requested key missing");
+    assert_eq!(entries[0].placeholder, "placeholder", "placeholder missing");
+    assert_eq!(entries[1].key, "EMPTY", "empty example key missing");
+    assert_eq!(
+        entries[1].placeholder, "",
+        "empty example was not preserved"
+    );
+    assert!(
+        entries.iter().all(|entry| entry.key != "SIBLING"),
+        "sibling folder example leaked"
+    );
+    assert_eq!(
+        std::fs::read(selected.join(".env.example")).unwrap(),
+        original,
+        "reading draft example modified its source"
+    );
+    assert!(
+        !selected.join(".env").exists(),
+        "reading draft example created a real environment file"
+    );
+
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(empty.join(".env.example"), "").unwrap();
+    assert!(
+        state.draft_environment_example(&empty).unwrap().is_empty(),
+        "empty template should return no entries"
+    );
+}
+
+#[test]
+fn draft_environment_example_at_allows_folders_within_root() {
+    let temp = TempDir::new();
+    let root = temp.path().join("chosen");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(root.join(".env.example"), "ROOT_KEY=root-placeholder\n").unwrap();
+    std::fs::write(
+        nested.join(".env.example"),
+        "NESTED_KEY=nested-placeholder\n",
+    )
+    .unwrap();
+    let state = AppState::open(temp.path().join("projects.json"));
+
+    let root_result = state.draft_environment_example_at(&root, Path::new("."));
+    let nested_absolute = state.draft_environment_example_at(&root, &nested);
+    let nested_relative = state.draft_environment_example_at(&root, Path::new("nested"));
+
+    assert!(
+        matches!(root_result, Ok(ref example) if example.entries.iter().any(|entry| entry.key == "ROOT_KEY")),
+        "root folder example should be accepted"
+    );
+    assert!(
+        matches!(nested_absolute, Ok(ref example) if example.entries.iter().any(|entry| entry.key == "NESTED_KEY")),
+        "absolute nested folder example should be accepted"
+    );
+    assert!(
+        matches!(nested_relative, Ok(ref example) if example.entries.iter().any(|entry| entry.key == "NESTED_KEY")),
+        "relative nested folder example should be accepted"
+    );
+}
+
+#[test]
+fn draft_environment_example_at_rejects_sibling_outside_root_without_content() {
+    let temp = TempDir::new();
+    let root = temp.path().join("chosen");
+    let sibling = temp.path().join("sibling");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(
+        sibling.join(".env.example"),
+        "PRIVATE_KEY=must-not-return\n",
+    )
+    .unwrap();
+    let state = AppState::open(temp.path().join("projects.json"));
+
+    let absolute = state.draft_environment_example_at(&root, &sibling);
+    let relative = state.draft_environment_example_at(&root, Path::new("../sibling"));
+
+    for result in [absolute, relative] {
+        match result {
+            Err(error) => assert_eq!(
+                error.message, "Example variables are unavailable.",
+                "outside-folder error must be generic"
+            ),
+            Ok(_) => panic!("outside folder example unexpectedly returned content"),
+        }
+    }
 }
 
 #[test]

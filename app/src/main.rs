@@ -249,6 +249,139 @@ async fn environment_profile_reveal(
 }
 
 #[tauri::command]
+async fn default_environment_keys(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.default_environment_keys(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn default_environment_reveal(
+    project_id: String,
+    instance_id: String,
+    key: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.default_environment_reveal(&project_id, &instance_id, &key)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_file_preview(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentFilePreview, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_file_preview(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EnvironmentFileIntentInput {
+    Create,
+    Edit,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EnvironmentMigrationSourceInput {
+    EncryptedDefault,
+    LegacyOverrides,
+}
+
+#[tauri::command]
+async fn environment_file_migrate(
+    project_id: String,
+    instance_id: String,
+    source: EnvironmentMigrationSourceInput,
+    expected_revision: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let source = match source {
+        EnvironmentMigrationSourceInput::EncryptedDefault => {
+            stackpad_app::EnvironmentMigrationSource::EncryptedDefault
+        }
+        EnvironmentMigrationSourceInput::LegacyOverrides => {
+            stackpad_app::EnvironmentMigrationSource::LegacyOverrides
+        }
+    };
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_file_migrate(&project_id, &instance_id, source, &expected_revision)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_migration_sources(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentMigrationSources, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_migration_sources(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_file_save(
+    project_id: String,
+    instance_id: String,
+    intent: EnvironmentFileIntentInput,
+    expected_revision: String,
+    changes: Vec<EnvironmentChangeInput>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let intent = match intent {
+        EnvironmentFileIntentInput::Create => stackpad_app::EnvironmentFileIntent::Create,
+        EnvironmentFileIntentInput::Edit => stackpad_app::EnvironmentFileIntent::Edit,
+    };
+    let changes = changes
+        .into_iter()
+        .map(|change| match change {
+            EnvironmentChangeInput::Set { key, value } => {
+                stackpad_app::EnvironmentFileChange::Set { key, value }
+            }
+            EnvironmentChangeInput::Remove { key } => {
+                stackpad_app::EnvironmentFileChange::Remove { key }
+            }
+        })
+        .collect::<Vec<_>>();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_file_save(
+            &project_id,
+            &instance_id,
+            intent,
+            &expected_revision,
+            &changes,
+        )
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
 async fn environment_profile_save(
     project_id: String,
     instance_id: String,
@@ -481,6 +614,96 @@ async fn project_detail(
                 message: "Projects are temporarily unavailable.".into(),
             })
         })
+}
+
+#[tauri::command]
+async fn instance_environment_example(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentExample, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_example_info(&project_id, &instance_id)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(stackpad_app::CommandError {
+            code: "environment_example_unavailable".into(),
+            message: "Example variables are unavailable.".into(),
+        })
+    })
+}
+
+#[tauri::command]
+async fn draft_environment_example(
+    folder: std::path::PathBuf,
+    working_dir: std::path::PathBuf,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentExample, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.draft_environment_example_at(&folder, &working_dir)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(stackpad_app::CommandError {
+            code: "environment_example_unavailable".into(),
+            message: "Example variables are unavailable.".into(),
+        })
+    })
+}
+
+#[tauri::command]
+async fn draft_environment_file_preview(
+    folder: std::path::PathBuf,
+    working_dir: std::path::PathBuf,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentFilePreview, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.draft_environment_file_preview(&folder, &working_dir)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn draft_environment_file_save(
+    folder: std::path::PathBuf,
+    working_dir: std::path::PathBuf,
+    intent: EnvironmentFileIntentInput,
+    expected_revision: String,
+    changes: Vec<EnvironmentChangeInput>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let intent = match intent {
+        EnvironmentFileIntentInput::Create => stackpad_app::EnvironmentFileIntent::Create,
+        EnvironmentFileIntentInput::Edit => stackpad_app::EnvironmentFileIntent::Edit,
+    };
+    let changes = changes
+        .into_iter()
+        .map(|change| match change {
+            EnvironmentChangeInput::Set { key, value } => {
+                stackpad_app::EnvironmentFileChange::Set { key, value }
+            }
+            EnvironmentChangeInput::Remove { key } => {
+                stackpad_app::EnvironmentFileChange::Remove { key }
+            }
+        })
+        .collect::<Vec<_>>();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.draft_environment_file_save(
+            &folder,
+            &working_dir,
+            intent,
+            &expected_revision,
+            &changes,
+        )
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
 }
 
 #[tauri::command]
@@ -962,11 +1185,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             environment_profile_create,
             environment_profile_keys,
             environment_profile_reveal,
+            default_environment_keys,
+            default_environment_reveal,
+            environment_file_preview,
+            environment_file_save,
+            environment_file_migrate,
+            environment_migration_sources,
             environment_profile_save,
             instance_environment_profile,
             instance_environment_profile_select,
             projects_list,
             project_detail,
+            instance_environment_example,
+            draft_environment_example,
+            draft_environment_file_preview,
+            draft_environment_file_save,
             instance_logs,
             instance_log_available,
             clear_instance_logs,

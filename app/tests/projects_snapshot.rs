@@ -8,7 +8,7 @@ use std::{
 use stackpad_app::{AppState, CommandError};
 use stackpad_core::{
     model::{Command, DetectedStack, Instance, InstanceId, Project, ProjectId},
-    store::ProjectStore,
+    store::{EnvironmentChange, ProjectStore},
 };
 
 struct TempDir(PathBuf);
@@ -176,6 +176,109 @@ fn project_detail_environment_availability_is_per_instance_working_directory_and
             .map(|instance| instance.environment_available)
             .collect::<Vec<_>>(),
         [true, true, false, false],
+    );
+}
+
+#[test]
+fn encrypted_environment_migration_keeps_environment_available_without_markers_while_locked() {
+    let temp = TempDir::new();
+    let store_path = temp.path().join("projects.json");
+    let root = temp.path().join("project");
+    let empty = root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let mut saved = project(
+        "migration-project",
+        "Migration",
+        vec![instance("server", "Server", DetectedStack::Node)],
+        None,
+    );
+    saved.root = root;
+    seed(&store_path, &[saved]);
+
+    let state = AppState::open(store_path);
+    state
+        .vault_unlock("synthetic migration passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_save(
+            "migration-project",
+            "server",
+            "Default",
+            &[EnvironmentChange::Set {
+                key: "SYNTHETIC_KEY".into(),
+                value: "synthetic-value".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .instance_environment_save(
+            "migration-project",
+            "server",
+            &[EnvironmentChange::Set {
+                key: "LEGACY_KEY".into(),
+                value: "synthetic-legacy-value".into(),
+            }],
+        )
+        .unwrap();
+    state.vault_lock().unwrap();
+
+    let detail = state.project_detail("migration-project").unwrap();
+    assert!(
+        detail.instances[0].environment_available,
+        "encrypted values must keep Environment reachable for migration without marker files, including while vault is locked"
+    );
+}
+
+#[test]
+fn environment_example_reads_only_the_requested_instance_folder_without_writing_files() {
+    let temp = TempDir::new();
+    let store_path = temp.path().join("projects.json");
+    let root = temp.path().join("project");
+    let selected = root.join("selected");
+    let other = root.join("other");
+    fs::create_dir_all(&selected).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        selected.join(".env.example"),
+        "API_URL=https://example.invalid\nEMPTY_KEY=\nINLINE=value # comment\nQUOTED=\"literal # value\"\n",
+    )
+    .unwrap();
+    fs::write(other.join(".env.example"), "OTHER_KEY=other-example\n").unwrap();
+    let mut first = instance("selected", "Selected", DetectedStack::Vite);
+    first.working_dir = PathBuf::from("selected");
+    let mut second = instance("other", "Other", DetectedStack::Vite);
+    second.working_dir = PathBuf::from("other");
+    let mut seeded = project("p1", "Project", vec![first, second], None);
+    seeded.root = root;
+    seed(&store_path, &[seeded]);
+
+    let state = AppState::open(store_path);
+    let before = fs::read(selected.join(".env.example")).unwrap();
+    let entries = state.environment_example("p1", "selected").unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["API_URL", "EMPTY_KEY", "INLINE", "QUOTED"],
+        "requested example keys were not parsed"
+    );
+    assert_eq!(entries[0].placeholder, "https://example.invalid");
+    assert_eq!(entries[1].placeholder, "");
+    assert_eq!(entries[2].placeholder, "value # comment");
+    assert_eq!(entries[3].placeholder, "literal # value");
+    assert!(
+        entries.iter().all(|entry| entry.key != "OTHER_KEY"),
+        "example from sibling instance folder leaked"
+    );
+    assert_eq!(
+        fs::read(selected.join(".env.example")).unwrap(),
+        before,
+        "reading example modified its source file"
+    );
+    assert!(
+        !selected.join(".env").exists(),
+        "reading example created a real environment file"
     );
 }
 

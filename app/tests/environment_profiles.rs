@@ -305,3 +305,43 @@ fn default_profile_starts_empty_is_permanent_and_is_shared_only_with_same_folder
         "Default values must not cross working folders"
     );
 }
+
+#[test]
+fn default_profile_lists_file_keys_masked_reveals_only_on_request_and_never_changes_env() {
+    let temp = TempDir::new();
+    let working = temp.0.join("working");
+    fs::create_dir(&working).unwrap();
+    let env_file = working.join(".env");
+    let contents = "FILE_TOKEN=synthetic-file-secret\nEMPTY_KEY=\n";
+    fs::write(&env_file, contents).unwrap();
+    let store_path = temp.0.join("projects.json");
+    let mut store = ProjectStore::open(store_path.clone());
+    store
+        .add_metadata(&project(
+            "project",
+            temp.0.clone(),
+            vec![instance("server", PathBuf::from("working"))],
+        ))
+        .unwrap();
+    drop(store);
+    let state = AppState::open(store_path);
+    let keys = state.default_environment_keys("project", "server").unwrap();
+    assert!(
+        keys == ["EMPTY_KEY", "FILE_TOKEN"],
+        "Default editor must list keys from the actual .env"
+    );
+    assert!(
+        !format!("{keys:?}").contains("synthetic-file-secret"),
+        "key metadata must not expose file values"
+    );
+    assert!(
+        state
+            .default_environment_reveal("project", "server", "FILE_TOKEN")
+            .is_ok_and(|value| value == "synthetic-file-secret"),
+        "explicit Default reveal must return the actual working-folder value"
+    );
+    assert!(
+        fs::read_to_string(env_file).is_ok_and(|after| after == contents),
+        "opening and revealing Default must leave .env unchanged"
+    );
+}

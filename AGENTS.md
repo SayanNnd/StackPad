@@ -94,6 +94,7 @@ Every task follows **Red, Green, Refactor**, performed by different roles (secti
 8. **Flaky tests are bugs.** No `sleep(N)` guessing: poll with a timeout and a clear failure message.
 9. **UI work is TDD too:** test the Rust controller first. Cover frontend behavior with browser checks where practical, and document native WebView2 checks in the phase note.
 10. After each task and before ticking its checkbox: full suite green, no warnings at the strict level set in task 1.1, nothing skipped.
+11. **Clean up test windows immediately.** Record which windows the test run opens. On failure, timeout, or cancellation, close its app and terminal windows, including Windows Terminal launch-error windows, before retrying or moving on. Verify they are gone; leave unrelated windows alone.
 
 ## 7. Subagent workflow
 

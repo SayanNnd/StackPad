@@ -1162,6 +1162,30 @@ impl ProjectStore {
             .collect())
     }
 
+    pub fn environment_migration_sources(
+        &self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        folder: &Path,
+    ) -> Result<(bool, bool), StoreError> {
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let (_, legacy) = Self::environment_record(&data, project, instance)?;
+        let profiles = Self::profile_record(&data, project, &profile_folder(folder))?;
+        let default = profiles.get("Default").or_else(|| {
+            profiles.as_object().and_then(|profiles| {
+                profiles
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("Default"))
+                    .map(|(_, value)| value)
+            })
+        });
+        let has_default = default.is_some_and(|profile| profile["empty"].as_bool() != Some(true));
+        Ok((has_default, !legacy.is_null()))
+    }
+
     fn decode_profile(
         &self,
         project: &ProjectId,
@@ -1350,6 +1374,14 @@ impl ProjectStore {
         project_id: &ProjectId,
         instance_id: &InstanceId,
     ) -> Result<Instance, StoreError> {
+        self.resolve_launch_instance_with_profile(project_id, instance_id, None)
+    }
+    pub fn resolve_launch_instance_with_profile(
+        &self,
+        project_id: &ProjectId,
+        instance_id: &InstanceId,
+        session_profile: Option<Option<&str>>,
+    ) -> Result<Instance, StoreError> {
         let data = load(&self.path)?;
         if self.unlocked {
             verify_write_state(self, &data)?;
@@ -1362,13 +1394,72 @@ impl ProjectStore {
             .position(|i| i.id == *instance_id)
             .ok_or(StoreError::NotFound)?;
         let instance = &mut project.instances[index];
-        let selection = &record["environment_profile_selections"][instance_id.as_str()];
-        if !selection.is_null() {
-            let selected_folder = selection["folder"]
+        let stored_selection = &record["environment_profile_selections"][instance_id.as_str()];
+        let session_folder = profile_folder(&instance.working_dir);
+        let session_selection = session_profile.is_some();
+        let session_profile = session_profile.flatten();
+        if session_selection
+            && session_profile.is_some_and(|name| !name.eq_ignore_ascii_case("Default"))
+        {
+            let name = session_profile.unwrap_or("Default");
+            if !valid_selected_profile(name) {
+                return Err(StoreError::InvalidProject);
+            }
+            let folder = session_folder.clone();
+            let name = name.to_owned();
+            let name = if name.eq_ignore_ascii_case("Default") {
+                "Default".to_owned()
+            } else {
+                name
+            };
+            let profile = record["environment_profiles"][&folder].get(&name);
+            match profile {
+                None if name == "Default" => instance.environment.clear(),
+                None => instance.environment.clear(),
+                Some(profile) if !self.unlocked && profile["empty"].as_bool() != Some(true) => {
+                    return Err(StoreError::VaultLocked);
+                }
+                Some(_) if !self.unlocked => instance.environment.clear(),
+                Some(profile) => {
+                    let mut decoded = self.decode_profile(project_id, &folder, &name, profile)?;
+                    instance.environment = std::mem::take(
+                        decoded
+                            .0
+                            .as_object_mut()
+                            .ok_or(StoreError::CorruptFile { backup: None })?,
+                    )
+                    .into_iter()
+                    .map(|(key, value)| match value {
+                        Value::String(value) => (key, value),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                }
+            }
+        } else if session_selection || !stored_selection.is_null() {
+            if session_selection {
+                if !enc.is_null() {
+                    let mut decoded = self.decode_environment(project_id, instance_id, enc)?;
+                    instance.environment = std::mem::take(
+                        decoded
+                            .0
+                            .as_object_mut()
+                            .ok_or(StoreError::CorruptFile { backup: None })?,
+                    )
+                    .into_iter()
+                    .map(|(key, value)| match value {
+                        Value::String(value) => (key, value),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                }
+                return Ok(project.instances.swap_remove(index));
+            }
+            let selected_folder = stored_selection["folder"]
                 .as_str()
                 .ok_or(StoreError::CorruptFile { backup: None })?;
             let folder = profile_folder(&instance.working_dir);
-            let name = selection["profile"]
+            let name = stored_selection["profile"]
                 .as_str()
                 .ok_or(StoreError::CorruptFile { backup: None })?;
             if selected_folder != folder || !valid_selected_profile(name) {

@@ -60,14 +60,19 @@ The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untit
 
 ## Phase 15: `.env` onboarding (pre-MVP)
 
-- [ ] **15.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
-- [ ] **15.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
-- [ ] **15.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
+- [x] **15.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
+- [x] **15.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
+- [x] **15.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
 
-## Phase 16: Release review and UI refinement
+## Phase 16: Clone from Git, UI refinement, and release review
 
-- [ ] **16.1 [M] Release review:** after all pre-MVP features are implemented, exercise the full app with real projects and review every screen and key state at minimum, normal, and maximized sizes. Record issues in `docs/dogfood.md` and agree on the UI changes.
-- [ ] **16.2 [A] Release fixes and UI refinement:** apply the agreed changes, rerun the affected workflows, and complete maintainer review before starting packaging.
+- [ ] **16.1 [M] Design and safety review:** review the Charcoal redesign and Clone from URL flow. Approve the Git invocation, credential handling, destination and cleanup rules, and confirm scope before implementation.
+- [ ] **16.2 [A] Clone from URL:** add a GitHub clone option to Add Project next to Browse folder and drag-and-drop. Accept HTTPS and SSH repository URLs, and resolve supported GitHub `/tree/<branch>` links to a repository and branch. Choose the destination parent folder (default from App Settings), confirm the folder name, and show progress and cancellation. After cloning, run detection and open the existing editable setup and `.env` onboarding. Do not install dependencies, build, or start instances without an explicit user action.
+- [ ] **16.3 [A] Clone safety and recovery:** use the user's installed `git` with its credential helper or SSH keys; StackPad does not store credentials or install Git. Show distinct errors for missing Git, authentication, repository not found, network failure, and destination conflicts. Never overwrite or merge into a non-empty folder. On failure or cancellation, clean up only the partial clone created by this operation. Test with a local bare repository; core tests stay offline.
+- [ ] **16.4 [A] UI refinement:** apply the approved redesign across the current app and clone flow. Verify the shared sidebar, active local runs, controls, spacing, and key states at minimum, normal, and maximized sizes.
+- [ ] **16.5 [M] Release review:** exercise all pre-MVP workflows with real projects, including clone-to-review. Record issues in `docs/dogfood.md`, rerun affected workflows after fixes, and complete maintainer review before packaging.
+
+Clone decisions for 16.1: full history versus shallow clone, opt-in submodules and Git LFS, and whether Git output supports determinate progress. A GitHub account picker is not part of this phase.
 
 ## Phase 17: Packaging and polish
 
@@ -86,16 +91,6 @@ Ship Phases 15 to 17 first and collect real usage feedback. Everything below is 
 
 **Auto-update (do right after the first release):** add the Tauri updater with signed releases. Open questions: update channel, signing key storage, and behavior when instances are running.
 
-### Early target: Clone from Git on Add Project (provisional; right after the first release, before item 1)
-
-Add a **Clone from URL** option to the Add Project screen, next to Browse Folder and drag-and-drop. The user pastes a GitHub link, picks a destination folder, and StackPad clones the repository and adds it as a project in one flow, without leaving the GUI. After the clone, the existing detection runs and the user reviews the editable instance drafts as usual. Pairs with Phase 15: a fresh clone is exactly when `.env.example` onboarding applies.
-
-- **Flow:** paste URL, choose the parent folder (default from App Settings), confirm the folder name, clone with progress and a cancel button, then detect and review.
-- **Accepted input:** HTTPS and SSH repository URLs. Normalize pasted browser URLs (for example a `/tree/<branch>` link) to the repository URL plus branch.
-- **Implementation (provisional):** run the user's installed `git`, so their existing credential helper and SSH keys handle private repositories and StackPad never stores tokens or implements authentication. Show clear messages for git missing (link to install; never install it), authentication failed, repository not found, and network errors.
-- **Safety:** cloning only fetches. Do not automatically run install, build, or start steps after a clone; the user chooses when to run. Remove a partial clone if the user cancels or the clone fails. Never overwrite or merge into an existing non-empty folder.
-- **Tests:** use a local bare repository as the fixture. Core tests never touch the network.
-- **Open questions:** full history versus shallow clone (full history matters for item 2 and Run at commit); opt-in submodules and Git LFS; whether to parse `git clone --progress` output for a real progress bar; how this shares git detection and the "git not found" handling with item 2; whether a GitHub account picker (browse your own repositories) is worth adding later.
 
 ### 1. MCP server for coding agents (provisional)
 

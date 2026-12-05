@@ -908,6 +908,159 @@ fn vault_environment_controls_apply_only_to_next_launch_and_lock_preserves_runni
 }
 
 #[test]
+fn default_launch_uses_existing_env_file_without_vault_and_leaves_file_unchanged() {
+    let temp = TempDir::new();
+    let working = temp.path().join("working");
+    fs::create_dir(&working).unwrap();
+    let env_file = working.join(".env");
+    let contents = "FILE_ONLY=synthetic-file-value\n";
+    fs::write(&env_file, contents).unwrap();
+
+    let mut configured = instance("server", BTreeMap::new());
+    configured.working_dir = PathBuf::from("working");
+    let mut configured_project = project("file-env", vec![configured]);
+    configured_project.root = temp.path().to_path_buf();
+    let backend = Arc::new(FakeBackend::default());
+    let store_path = temp.path().join("projects.json");
+    seed(&store_path, &[configured_project]);
+    let state = AppState::with_backend(store_path, temp.path().join("logs"), backend.clone());
+
+    assert!(!state.vault_get_state().unwrap().unlocked);
+    state.instance_start("file-env", "server").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+    assert!(
+        backend.started_environments.lock().unwrap()[0]
+            .1
+            .get("FILE_ONLY")
+            .is_some_and(|value| value == "synthetic-file-value"),
+        "Default launch must include values from the existing .env while vault is locked"
+    );
+    assert!(
+        fs::read_to_string(env_file).unwrap() == contents,
+        "launch must leave the existing .env unchanged"
+    );
+    state.project_stop("file-env").unwrap();
+}
+
+#[test]
+fn alternate_profile_overrides_env_case_insensitively_and_keeps_file_only_keys() {
+    let temp = TempDir::new();
+    let working = temp.path().join("working");
+    fs::create_dir(&working).unwrap();
+    let env_file = working.join(".env");
+    let contents = "MATCHING_KEY=file-value\nFILE_ONLY=synthetic-file-value\n";
+    fs::write(&env_file, contents).unwrap();
+
+    let mut configured = instance("server", BTreeMap::new());
+    configured.working_dir = PathBuf::from("working");
+    let mut configured_project = project("profile-env", vec![configured]);
+    configured_project.root = temp.path().to_path_buf();
+    let store_path = temp.path().join("projects.json");
+    seed(&store_path, &[configured_project]);
+    let backend = Arc::new(FakeBackend::default());
+    let state = AppState::with_backend(store_path, temp.path().join("logs"), backend.clone());
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_create("profile-env", "server", "Staging")
+        .unwrap();
+    state
+        .environment_profile_save(
+            "profile-env",
+            "server",
+            "Staging",
+            &[EnvironmentChange::Set {
+                key: "matching_key".into(),
+                value: "synthetic-profile-value".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .instance_environment_profile_select("profile-env", "server", Some("Staging"))
+        .unwrap();
+    state.instance_start("profile-env", "server").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+
+    let started = backend.started_environments.lock().unwrap();
+    let environment = &started[0].1;
+    assert!(
+        environment
+            .get("MATCHING_KEY")
+            .is_some_and(|value| value == "synthetic-profile-value")
+            || environment
+                .get("matching_key")
+                .is_some_and(|value| value == "synthetic-profile-value"),
+        "selected profile value must override a matching file key"
+    );
+    assert!(
+        environment
+            .get("FILE_ONLY")
+            .is_some_and(|value| value == "synthetic-file-value"),
+        "selected profile launch must retain keys present only in .env"
+    );
+    drop(started);
+    assert!(
+        fs::read_to_string(env_file).unwrap() == contents,
+        "selected profile launch must leave the existing .env unchanged"
+    );
+    state.vault_lock().unwrap();
+    state.project_stop("profile-env").unwrap();
+}
+
+#[test]
+fn legacy_default_override_wins_over_matching_env_key_and_file_fills_missing_key() {
+    let temp = TempDir::new();
+    let working = temp.path().join("working");
+    fs::create_dir(&working).unwrap();
+    let env_file = working.join(".env");
+    let contents = "MATCHING_KEY=file-value\nFILE_ONLY=synthetic-file-value\n";
+    fs::write(&env_file, contents).unwrap();
+
+    let mut configured = instance(
+        "server",
+        BTreeMap::from([("matching_key".into(), "synthetic-legacy-value".into())]),
+    );
+    configured.working_dir = PathBuf::from("working");
+    let mut configured_project = project("legacy-env", vec![configured]);
+    configured_project.root = temp.path().to_path_buf();
+    let store_path = temp.path().join("projects.json");
+    seed(&store_path, &[configured_project]);
+    let backend = Arc::new(FakeBackend::default());
+    let state = AppState::with_backend(store_path, temp.path().join("logs"), backend.clone());
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state.instance_start("legacy-env", "server").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+
+    let started = backend.started_environments.lock().unwrap();
+    let environment = &started[0].1;
+    assert!(
+        environment
+            .get("MATCHING_KEY")
+            .is_some_and(|value| value == "synthetic-legacy-value")
+            || environment
+                .get("matching_key")
+                .is_some_and(|value| value == "synthetic-legacy-value"),
+        "legacy default override must remain effective over a matching file key"
+    );
+    assert!(
+        environment
+            .get("FILE_ONLY")
+            .is_some_and(|value| value == "synthetic-file-value"),
+        "legacy default launch must retain keys present only in .env"
+    );
+    drop(started);
+    assert!(
+        fs::read_to_string(env_file).unwrap() == contents,
+        "legacy default launch must leave the existing .env unchanged"
+    );
+    state.vault_lock().unwrap();
+    state.project_stop("legacy-env").unwrap();
+}
+
+#[test]
 fn profile_selection_is_per_instance_persistent_and_applies_on_next_launch() {
     let temp = TempDir::new();
     let shared = temp.path().join("shared");
@@ -1107,18 +1260,67 @@ fn profile_selection_is_per_instance_persistent_and_applies_on_next_launch() {
 
     drop(state);
     let reopened = AppState::with_backend(
-        store_path,
+        store_path.clone(),
         temp.path().join("logs-reopened"),
-        Arc::new(FakeBackend::default()),
+        backend.clone(),
     );
     assert!(
         reopened
             .instance_environment_profile("profiles", "first")
             .unwrap()
             .as_deref()
-            == Some("Alpha"),
-        "profile selection persists across controller reopen"
+            == Some("Default"),
+        "reopening the controller resets the selected profile to Default"
     );
+    assert_eq!(
+        reopened
+            .instance_environment_profile("profiles", "second")
+            .unwrap()
+            .as_deref(),
+        Some("Default"),
+        "profile selection resets independently for every instance"
+    );
+    let stored = fs::read_to_string(&store_path).unwrap();
+    assert!(
+        !stored.contains("alpha-next-launch") && !stored.contains("beta-value"),
+        "named profile values remain encrypted in persisted storage"
+    );
+    reopened
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    assert_eq!(
+        reopened
+            .environment_profile_names("profiles", "first")
+            .unwrap(),
+        vec!["Default".to_owned(), "Alpha".to_owned(), "Beta".to_owned()],
+        "named profiles remain available after reopening"
+    );
+    reopened.instance_start("profiles", "first").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 5);
+    {
+        let started = backend.started_environments.lock().unwrap();
+        let default = &started[4].1;
+        assert!(
+            default
+                .get("FILE_VALUE")
+                .is_some_and(|value| value == "keep")
+                && !default.contains_key("PROFILE_VALUE"),
+            "reopened Default launch uses the actual .env and not the previous alternate profile"
+        );
+    }
+    reopened
+        .instance_environment_profile_select("profiles", "second", Some("Beta"))
+        .unwrap();
+    reopened.instance_start("profiles", "second").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 6);
+    assert!(
+        backend.started_environments.lock().unwrap()[5]
+            .1
+            .get("PROFILE_VALUE")
+            .is_some_and(|value| value == "beta-value"),
+        "a named profile remains selectable for one instance without changing another"
+    );
+    reopened.project_stop("profiles").unwrap();
     assert_eq!(
         fs::read_to_string(env_file).unwrap(),
         "FILE_VALUE=keep\n",
