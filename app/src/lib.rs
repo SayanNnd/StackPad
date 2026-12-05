@@ -176,6 +176,13 @@ impl CommandError {
             message: match code {
                 "project_not_found" => "Project was not found.",
                 "invalid_request" => "Request is invalid.",
+                "dependency_manager_conflict" => {
+                    "Package manager and lockfiles disagree. Resolve the project metadata before installing."
+                }
+                "dependency_setup_stale" => {
+                    "Project dependency metadata changed. Preview setup again before installing."
+                }
+                "dependency_setup_busy" => "A dependency setup is already running.",
                 "invalid_settings" => "Review the instance settings.",
                 "project_active" => "Stop the project before removing it.",
                 "action_in_progress" => "Another project action is in progress.",
@@ -276,6 +283,22 @@ pub enum DraftStack {
     Vite,
     Expo,
     Cargo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencySetupStep {
+    pub working_dir: PathBuf,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub may_create_lockfile: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencySetupOutcome {
+    pub step: DependencySetupStep,
+    pub succeeded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -387,6 +410,7 @@ enum WorkerCommand {
     Run(mpsc::Sender<Result<(), bool>>),
     AddInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
     Start(InstanceId, mpsc::Sender<Result<(), bool>>),
+    RestartInstance(InstanceId, mpsc::Sender<Result<(), bool>>),
     StopInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
     UpdateSettings(InstanceId, mpsc::Sender<InstanceSettingsSaveResult>),
     Stop(mpsc::Sender<Result<(), ()>>),
@@ -400,6 +424,24 @@ enum WorkerCommand {
 struct Worker {
     tx: mpsc::Sender<WorkerCommand>,
     join: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct DependencySetupApproval {
+    draft_key: String,
+    steps: Vec<DependencySetupStep>,
+    inputs: Vec<(PathBuf, Option<u64>)>,
+    created_locks: BTreeMap<DependencySetupStep, BTreeMap<PathBuf, u64>>,
+}
+
+#[derive(Default)]
+struct DependencySetupState {
+    previews: BTreeMap<String, DependencySetupApproval>,
+    current_preview: BTreeMap<String, String>,
+    succeeded: BTreeMap<String, BTreeSet<DependencySetupStep>>,
+    active: Option<Arc<dyn stackpad_core::process::ProcessHandle>>,
+    busy: bool,
+    cancelled: bool,
 }
 
 struct WorkerView {
@@ -705,6 +747,386 @@ fn save_app_settings(store_path: &Path, settings: &AppSettings) -> Result<(), Co
     Ok(())
 }
 
+fn read_package(folder: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(folder.join("package.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn comparable_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(path) = path
+            .to_str()
+            .and_then(|value| value.strip_prefix(r"\\?\UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{path}"));
+        }
+        if let Some(path) = path.to_str().and_then(|value| value.strip_prefix(r"\\?\")) {
+            return PathBuf::from(path);
+        }
+    }
+    path
+}
+
+fn dependencies_installed(folder: &Path) -> bool {
+    let node_modules = folder.join("node_modules");
+    node_modules.is_dir()
+        || [".pnp.cjs", ".pnp.js"]
+            .iter()
+            .any(|marker| folder.join(marker).is_file())
+}
+
+fn package_needs_install(package: &serde_json::Value) -> bool {
+    [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ]
+    .iter()
+    .any(|key| {
+        package
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| !map.is_empty())
+    })
+}
+
+fn package_manager(folder: &Path, package: &serde_json::Value) -> Result<&'static str, ()> {
+    let declared_value = package
+        .get("packageManager")
+        .and_then(serde_json::Value::as_str);
+    let declared =
+        declared_value.and_then(|value| match value.split('@').next().unwrap_or_default() {
+            "npm" => Some("npm"),
+            "pnpm" => Some("pnpm"),
+            "yarn" => Some("yarn"),
+            "bun" => Some("bun"),
+            _ => None,
+        });
+    if declared_value.is_some() && declared.is_none() {
+        return Err(());
+    }
+    let locks = [
+        ("npm-shrinkwrap.json", "npm"),
+        ("package-lock.json", "npm"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lockb", "bun"),
+        ("bun.lock", "bun"),
+    ];
+    let present: Vec<_> = locks
+        .iter()
+        .filter_map(|(lock, manager)| folder.join(lock).is_file().then_some(*manager))
+        .collect();
+    let workspace_pnpm = folder.join("pnpm-workspace.yaml").is_file();
+    if workspace_pnpm && declared.is_some_and(|manager| manager != "pnpm") {
+        return Err(());
+    }
+    let manager = declared
+        .or_else(|| present.first().copied())
+        .or_else(|| workspace_pnpm.then_some("pnpm"))
+        .unwrap_or("npm");
+    if present.iter().any(|lock_manager| *lock_manager != manager) {
+        return Err(());
+    }
+    Ok(manager)
+}
+
+fn workspace_root(project_root: &Path, folder: &Path) -> Option<PathBuf> {
+    let mut current = folder.parent();
+    while let Some(parent) = current {
+        if !parent.starts_with(project_root) {
+            break;
+        }
+        if let Some(package) = read_package(parent) {
+            let mut patterns = Vec::new();
+            if let Some(workspaces) = package.get("workspaces") {
+                let items = workspaces.as_array().or_else(|| {
+                    workspaces
+                        .get("packages")
+                        .and_then(serde_json::Value::as_array)
+                });
+                if let Some(items) = items {
+                    patterns.extend(items.iter().filter_map(serde_json::Value::as_str));
+                }
+            }
+            if workspace_matches(&patterns, parent, folder) {
+                return Some(parent.to_path_buf());
+            }
+        }
+        if let Ok(contents) = std::fs::read_to_string(parent.join("pnpm-workspace.yaml")) {
+            let patterns: Vec<_> = contents
+                .lines()
+                .filter_map(pnpm_workspace_pattern)
+                .collect();
+            if workspace_matches(&patterns, parent, folder) {
+                return Some(parent.to_path_buf());
+            }
+        }
+        if parent == project_root {
+            break;
+        }
+        current = parent.parent();
+    }
+    None
+}
+
+fn workspace_match(pattern: &str, root: &Path, folder: &Path) -> bool {
+    let Ok(relative) = folder.strip_prefix(root) else {
+        return false;
+    };
+    let path = relative.to_string_lossy().replace('\\', "/");
+    let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+    let path_parts: Vec<_> = path.split('/').collect();
+    fn matches(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => {
+                matches(rest, path) || (!path.is_empty() && matches(pattern, &path[1..]))
+            }
+            Some((part, rest)) => {
+                !path.is_empty() && (*part == "*" || *part == path[0]) && matches(rest, &path[1..])
+            }
+        }
+    }
+    if let Some((prefix, alternatives)) = pattern.split_once('{')
+        && let Some((alternatives, suffix)) = alternatives.split_once('}')
+    {
+        return alternatives.split(',').any(|alternative| {
+            workspace_match(&format!("{prefix}{alternative}{suffix}"), root, folder)
+        });
+    }
+    let pattern_parts: Vec<_> = pattern.split('/').collect();
+    matches(&pattern_parts, &path_parts)
+}
+
+fn workspace_matches(patterns: &[&str], root: &Path, folder: &Path) -> bool {
+    patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with('!'))
+        .any(|pattern| workspace_match(pattern, root, folder))
+        && !patterns
+            .iter()
+            .filter_map(|pattern| pattern.strip_prefix('!'))
+            .any(|pattern| workspace_match(pattern, root, folder))
+}
+
+fn pnpm_workspace_pattern(line: &str) -> Option<&str> {
+    let line = line.trim().strip_prefix("- ")?.trim();
+    let mut quote = None;
+    let mut comment = line.len();
+    for (index, character) in line.char_indices() {
+        match (quote, character) {
+            (Some(active), character) if active == character => quote = None,
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '#') if index == 0 || line[..index].ends_with(char::is_whitespace) => {
+                comment = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let value = line[..comment].trim().trim_matches(['\'', '"']);
+    (!value.is_empty()).then_some(value)
+}
+
+fn dependency_setup_steps(
+    draft: &ProjectDraft,
+    skip_installed: bool,
+) -> Result<Vec<DependencySetupStep>, CommandError> {
+    let root = comparable_path(
+        draft
+            .folder
+            .canonicalize()
+            .map_err(|_| CommandError::new("invalid_request"))?,
+    );
+    if !root.is_dir() {
+        return Err(CommandError::new("invalid_request"));
+    }
+    let mut steps = Vec::new();
+    let mut planned = BTreeSet::new();
+    for instance in &draft.instances {
+        if !instance.selected
+            || !matches!(
+                instance.stack,
+                DraftStack::Node | DraftStack::Vite | DraftStack::Expo
+            )
+        {
+            continue;
+        }
+        let Ok(folder) = instance.working_dir.canonicalize().map(comparable_path) else {
+            continue;
+        };
+        if !folder.starts_with(&root) || !folder.is_dir() {
+            continue;
+        }
+        let Some(package) = read_package(&folder) else {
+            continue;
+        };
+        let install_root = workspace_root(&root, &folder).unwrap_or_else(|| folder.clone());
+        let install_package = read_package(&install_root).unwrap_or_else(|| package.clone());
+        if !package_needs_install(&package) && !package_needs_install(&install_package) {
+            continue;
+        }
+        if skip_installed
+            && (dependencies_installed(&folder) || dependencies_installed(&install_root))
+        {
+            continue;
+        }
+        if !planned.insert(install_root.clone()) {
+            continue;
+        }
+        let manager = package_manager(&install_root, &install_package)
+            .map_err(|_| CommandError::new("dependency_manager_conflict"))?;
+        let (executable, args, may_create_lockfile) = match manager {
+            "npm"
+                if install_root.join("npm-shrinkwrap.json").is_file()
+                    || install_root.join("package-lock.json").is_file() =>
+            {
+                ("npm", vec!["ci"], false)
+            }
+            "pnpm" if install_root.join("pnpm-lock.yaml").is_file() => {
+                ("pnpm", vec!["install", "--frozen-lockfile"], false)
+            }
+            "yarn" if install_root.join("yarn.lock").is_file() => {
+                let berry = std::fs::read_to_string(install_root.join("yarn.lock"))
+                    .is_ok_and(|contents| contents.contains("\n__metadata:"));
+                (
+                    "yarn",
+                    if berry {
+                        vec!["install", "--immutable"]
+                    } else {
+                        vec!["install", "--frozen-lockfile"]
+                    },
+                    false,
+                )
+            }
+            "bun"
+                if install_root.join("bun.lockb").is_file()
+                    || install_root.join("bun.lock").is_file() =>
+            {
+                ("bun", vec!["install", "--frozen-lockfile"], false)
+            }
+            manager => (manager, vec!["install"], true),
+        };
+        steps.push(DependencySetupStep {
+            working_dir: install_root,
+            executable: PathBuf::from(executable),
+            args: args.into_iter().map(str::to_owned).collect(),
+            may_create_lockfile,
+        });
+    }
+    Ok(steps)
+}
+
+fn dependency_setup_draft_key(draft: &ProjectDraft) -> Result<String, CommandError> {
+    serde_json::to_string(draft).map_err(|_| CommandError::new("invalid_request"))
+}
+
+fn dependency_setup_key(
+    draft: &ProjectDraft,
+    inputs: &[(PathBuf, Option<u64>)],
+) -> Result<String, CommandError> {
+    serde_json::to_string(&(draft, inputs)).map_err(|_| CommandError::new("invalid_request"))
+}
+
+fn dependency_setup_inputs(
+    draft: &ProjectDraft,
+) -> Result<Vec<(PathBuf, Option<u64>)>, CommandError> {
+    use std::hash::{Hash, Hasher};
+    let root = comparable_path(
+        draft
+            .folder
+            .canonicalize()
+            .map_err(|_| CommandError::new("invalid_request"))?,
+    );
+    let mut directories = BTreeSet::from([root.clone()]);
+    for instance in draft.instances.iter().filter(|instance| instance.selected) {
+        let Ok(folder) = instance.working_dir.canonicalize().map(comparable_path) else {
+            continue;
+        };
+        if !folder.starts_with(&root) {
+            continue;
+        }
+        let mut current = Some(folder.as_path());
+        while let Some(directory) = current {
+            if !directory.starts_with(&root) {
+                break;
+            }
+            directories.insert(directory.to_path_buf());
+            if directory == root {
+                break;
+            }
+            current = directory.parent();
+        }
+    }
+    let names = [
+        "package.json",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        "bun.lock",
+    ];
+    let mut inputs = Vec::new();
+    for directory in directories {
+        for name in names {
+            let path = directory.join(name);
+            let signature = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut hasher);
+                    Some(hasher.finish())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(CommandError::new("dependency_setup_stale")),
+            };
+            inputs.push((path, signature));
+        }
+    }
+    Ok(inputs)
+}
+
+fn approved_inputs_match(
+    approval: &DependencySetupApproval,
+    current: &[(PathBuf, Option<u64>)],
+) -> bool {
+    if approval.inputs.len() != current.len() {
+        return false;
+    }
+    approval.inputs.iter().all(|(path, baseline)| {
+        let Some((_, observed)) = current.iter().find(|(candidate, _)| candidate == path) else {
+            return false;
+        };
+        let generated = approval.created_locks.iter().any(|(step, locks)| {
+            baseline.is_none()
+                && expected_regular_lock_names(step).iter().any(|name| {
+                    step.working_dir.join(name) == *path
+                        && locks
+                            .get(path)
+                            .is_some_and(|signature| observed == &Some(*signature))
+                })
+        });
+        observed == baseline || generated
+    })
+}
+
+fn expected_regular_lock_names(step: &DependencySetupStep) -> &'static [&'static str] {
+    if !step.may_create_lockfile {
+        return &[];
+    }
+    match step.executable.to_str() {
+        Some("npm") => &["package-lock.json"],
+        Some("pnpm") => &["pnpm-lock.yaml"],
+        Some("yarn") => &["yarn.lock"],
+        Some("bun") => &["bun.lock", "bun.lockb"],
+        _ => &[],
+    }
+}
+
 static SETTINGS_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct AppState {
@@ -716,6 +1138,7 @@ pub struct AppState {
     views: Arc<Mutex<BTreeMap<String, WorkerView>>>,
     operations: Mutex<()>,
     shutting_down: Mutex<bool>,
+    dependency_setup: Mutex<DependencySetupState>,
     invalidations: Arc<Mutex<Vec<mpsc::SyncSender<()>>>>,
     expo_discovery: Option<Arc<dyn Fn(u16) -> Option<String> + Send + Sync>>,
 }
@@ -729,6 +1152,227 @@ impl AppState {
         )
     }
 
+    pub fn dependency_setup_preview(
+        &self,
+        draft: &ProjectDraft,
+    ) -> Result<Vec<DependencySetupStep>, CommandError> {
+        let steps = dependency_setup_steps(draft, true)?;
+        let draft_key = dependency_setup_draft_key(draft)?;
+        let inputs = dependency_setup_inputs(draft)?;
+        let key = dependency_setup_key(draft, &inputs)?;
+        let approval = DependencySetupApproval {
+            draft_key: draft_key.clone(),
+            steps: steps.clone(),
+            inputs,
+            created_locks: BTreeMap::new(),
+        };
+        let mut state = self
+            .dependency_setup
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let stale_keys: Vec<_> = state
+            .previews
+            .iter()
+            .filter(|(existing, value)| value.draft_key == draft_key && **existing != key)
+            .map(|(existing, _)| existing.clone())
+            .collect();
+        for stale in stale_keys {
+            state.previews.remove(&stale);
+            state.succeeded.remove(&stale);
+            state.current_preview.retain(|_, key| key != &stale);
+        }
+        state.current_preview.insert(draft_key, key.clone());
+        state.previews.insert(key.clone(), approval);
+        while state.previews.len() > 8 {
+            if let Some(oldest) = state.previews.keys().next().cloned() {
+                state.previews.remove(&oldest);
+                state.succeeded.remove(&oldest);
+                state.current_preview.retain(|_, key| key != &oldest);
+            }
+        }
+        Ok(steps)
+    }
+
+    pub fn dependency_setup_install(
+        &self,
+        draft: &ProjectDraft,
+        approved_steps: &[DependencySetupStep],
+    ) -> Result<Vec<DependencySetupOutcome>, CommandError> {
+        let draft_key = dependency_setup_draft_key(draft)?;
+        let operation = self.operation_guard()?;
+        let fresh_steps = dependency_setup_steps(draft, false)?;
+        let current_inputs = dependency_setup_inputs(draft)?;
+        let approval = {
+            let mut state = self
+                .dependency_setup
+                .lock()
+                .map_err(|_| CommandError::new("store_unavailable"))?;
+            if state.busy {
+                return Err(CommandError::new("dependency_setup_busy"));
+            }
+            let key = state
+                .current_preview
+                .get(&draft_key)
+                .ok_or_else(|| CommandError::new("dependency_setup_stale"))?
+                .clone();
+            let approval = state
+                .previews
+                .get(&key)
+                .ok_or_else(|| CommandError::new("dependency_setup_stale"))?;
+            let succeeded = state.succeeded.get(&key);
+            if approved_steps.is_empty()
+                || approved_steps.iter().collect::<BTreeSet<_>>().len() != approved_steps.len()
+                || approved_steps
+                    .iter()
+                    .any(|step| !approval.steps.contains(step))
+                || !approved_inputs_match(approval, &current_inputs)
+                || approved_steps.iter().any(|step| {
+                    !succeeded.is_some_and(|steps| steps.contains(step))
+                        && !fresh_steps.contains(step)
+                })
+                || approval.draft_key != draft_key
+            {
+                return Err(CommandError::new("dependency_setup_stale"));
+            }
+            let approval = approval.clone();
+            state.busy = true;
+            state.cancelled = false;
+            (key, approval)
+        };
+        drop(operation);
+
+        let (key, mut approval) = approval;
+        let result = self.run_dependency_setup(&key, draft, approved_steps, &mut approval);
+        if let Ok(mut state) = self.dependency_setup.lock() {
+            state.active = None;
+            state.busy = false;
+            if result.is_err() {
+                state.cancelled = false;
+            }
+        }
+        result
+    }
+
+    fn run_dependency_setup(
+        &self,
+        key: &str,
+        draft: &ProjectDraft,
+        steps: &[DependencySetupStep],
+        approval: &mut DependencySetupApproval,
+    ) -> Result<Vec<DependencySetupOutcome>, CommandError> {
+        let mut outcomes = Vec::new();
+        for step in steps {
+            if self
+                .dependency_setup
+                .lock()
+                .map_err(|_| CommandError::new("store_unavailable"))?
+                .cancelled
+            {
+                return Err(CommandError::new("shutdown_failed"));
+            }
+            let already_succeeded = self
+                .dependency_setup
+                .lock()
+                .map_err(|_| CommandError::new("store_unavailable"))?
+                .succeeded
+                .get(key)
+                .is_some_and(|succeeded| succeeded.contains(step));
+            if already_succeeded {
+                outcomes.push(DependencySetupOutcome {
+                    step: step.clone(),
+                    succeeded: true,
+                });
+                continue;
+            }
+
+            let _operation = self.operation_guard()?;
+            if !approved_inputs_match(approval, &dependency_setup_inputs(draft)?) {
+                return Err(CommandError::new("dependency_setup_stale"));
+            }
+            let id = InstanceId::new(format!(
+                "dependency-setup-{}",
+                NEXT_PROJECT_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+            let instance = Instance {
+                id: id.clone(),
+                name: "Dependency setup".into(),
+                working_dir: step.working_dir.clone(),
+                stack: DetectedStack::Node,
+                command: Command {
+                    executable: step.executable.clone(),
+                    args: step.args.clone(),
+                },
+                flags: Vec::new(),
+                environment: BTreeMap::new(),
+                manual_url: None,
+            };
+            let (events_tx, events_rx) = mpsc::channel();
+            let handle = match self.backend.start(&instance, events_tx) {
+                Ok(handle) => Arc::<dyn stackpad_core::process::ProcessHandle>::from(handle),
+                Err(_) => {
+                    outcomes.push(DependencySetupOutcome {
+                        step: step.clone(),
+                        succeeded: false,
+                    });
+                    continue;
+                }
+            };
+            self.dependency_setup
+                .lock()
+                .map_err(|_| CommandError::new("store_unavailable"))?
+                .active = Some(handle.clone());
+            drop(_operation);
+
+            let succeeded = loop {
+                match events_rx.recv() {
+                    Ok(ProcessEvent::Exited { instance_id, exit }) if instance_id == id => {
+                        break exit.code == 0
+                            && !exit.forced
+                            && exit.cause == stackpad_core::model::ProcessExitCause::Unrequested;
+                    }
+                    Ok(ProcessEvent::Exited { .. })
+                    | Ok(ProcessEvent::Line { .. })
+                    | Ok(ProcessEvent::LogPreview { .. }) => {}
+                    Err(_) => break false,
+                }
+            };
+            let current_inputs = dependency_setup_inputs(draft)?;
+            for name in expected_regular_lock_names(step) {
+                let path = step.working_dir.join(name);
+                if approval
+                    .inputs
+                    .iter()
+                    .any(|(input, signature)| input == &path && signature.is_none())
+                    && let Some((_, Some(signature))) =
+                        current_inputs.iter().find(|(input, _)| input == &path)
+                {
+                    approval
+                        .created_locks
+                        .entry(step.clone())
+                        .or_default()
+                        .insert(path, *signature);
+                }
+            }
+            if let Ok(mut state) = self.dependency_setup.lock() {
+                state.active = None;
+                state.previews.insert(key.to_owned(), approval.clone());
+                if succeeded {
+                    state
+                        .succeeded
+                        .entry(key.to_owned())
+                        .or_default()
+                        .insert(step.clone());
+                }
+            }
+            outcomes.push(DependencySetupOutcome {
+                step: step.clone(),
+                succeeded,
+            });
+        }
+        Ok(outcomes)
+    }
+
     pub fn with_backend(path: PathBuf, logs: PathBuf, backend: Arc<dyn ProcessBackend>) -> Self {
         Self {
             store: Arc::new(Mutex::new(ProjectStore::open(path.clone()))),
@@ -739,6 +1383,7 @@ impl AppState {
             views: Arc::new(Mutex::new(BTreeMap::new())),
             operations: Mutex::new(()),
             shutting_down: Mutex::new(false),
+            dependency_setup: Mutex::new(DependencySetupState::default()),
             invalidations: Arc::new(Mutex::new(Vec::new())),
             expo_discovery: None,
         }
@@ -881,6 +1526,135 @@ impl AppState {
             .map_err(|_| CommandError::new("store_unavailable"))?
             .update_environment(&project, &instance, changes)
             .map_err(CommandError::from)
+    }
+
+    fn profile_folder(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<(ProjectId, PathBuf), CommandError> {
+        let (saved, instance_id) = self.load_saved_instance(project, instance)?;
+        let folder = saved
+            .instances
+            .iter()
+            .find(|item| item.id == instance_id)
+            .map(|item| item.working_dir.clone())
+            .ok_or_else(|| CommandError::new("instance_not_found"))?;
+        Ok((saved.id, folder))
+    }
+
+    pub fn environment_profile_create(
+        &self,
+        project: &str,
+        instance: &str,
+        name: &str,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .create_environment_profile(&project, &folder, name)
+            .map_err(CommandError::from)
+    }
+
+    pub fn environment_profile_names(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_profile_names(&project, &folder)
+            .map_err(CommandError::from)
+    }
+
+    pub fn environment_profile_keys(
+        &self,
+        project: &str,
+        instance: &str,
+        name: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_profile_keys(&project, &folder, name)
+            .map_err(CommandError::from)
+    }
+
+    pub fn environment_profile_reveal(
+        &self,
+        project: &str,
+        instance: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<String, CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_profile_value(&project, &folder, name, key)
+            .map_err(CommandError::from)?
+            .ok_or_else(|| CommandError::new("invalid_request"))
+    }
+
+    pub fn environment_profile_save(
+        &self,
+        project: &str,
+        instance: &str,
+        name: &str,
+        changes: &[EnvironmentChange],
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .update_environment_profile(&project, &folder, name, changes)
+            .map_err(CommandError::from)
+    }
+
+    pub fn instance_environment_profile(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<Option<String>, CommandError> {
+        let _operation = self.operation_guard()?;
+        let project =
+            ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .environment_profile_selection(&project, &instance)
+            .map_err(CommandError::from)
+    }
+
+    pub fn instance_environment_profile_select(
+        &self,
+        project: &str,
+        instance: &str,
+        profile: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let project =
+            ProjectId::new(project.to_owned()).map_err(|_| CommandError::new("invalid_request"))?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .set_environment_profile_selection(&project, &instance, profile)
+            .map_err(CommandError::from)?;
+        self.invalidate();
+        Ok(())
     }
 
     pub fn instance_settings_get(
@@ -1452,6 +2226,23 @@ impl AppState {
             .map_err(|locked| CommandError::new(if locked { "vault_locked" } else { "run_failed" }))
     }
 
+    pub fn instance_restart(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, instance_key) = self.load_saved_instance(project_id, instance_id)?;
+        let tx = self.worker(project_id, project)?;
+        let (reply, result) = mpsc::channel();
+        tx.send(WorkerCommand::RestartInstance(instance_key, reply))
+            .map_err(|_| CommandError::new("run_failed"))?;
+        result
+            .recv()
+            .map_err(|_| CommandError::new("run_failed"))?
+            .map_err(|locked| CommandError::new(if locked { "vault_locked" } else { "run_failed" }))
+    }
+
     pub fn instance_stop(&self, project_id: &str, instance_id: &str) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         let (project, instance_key) = self.load_saved_instance(project_id, instance_id)?;
@@ -1522,10 +2313,12 @@ impl AppState {
             .shutting_down
             .lock()
             .map_err(|_| CommandError::new("shutdown_failed"))? = true;
+        self.cancel_dependency_setup()?;
         let _operation = self
             .operations
             .lock()
             .map_err(|_| CommandError::new("shutdown_failed"))?;
+        self.cancel_dependency_setup()?;
         self.shutdown_locked()
     }
 
@@ -1553,6 +2346,14 @@ impl AppState {
                 }
             }
         }
+        if self
+            .dependency_setup
+            .lock()
+            .map_err(|_| CommandError::new("shutdown_failed"))?
+            .busy
+        {
+            return Ok(false);
+        }
         *self
             .shutting_down
             .lock()
@@ -1562,6 +2363,7 @@ impl AppState {
     }
 
     fn shutdown_locked(&self) -> Result<(), CommandError> {
+        self.cancel_dependency_setup()?;
         self.store
             .lock()
             .map_err(|_| CommandError::new("shutdown_failed"))?
@@ -1603,6 +2405,26 @@ impl AppState {
         } else {
             Ok(())
         }
+    }
+
+    fn cancel_dependency_setup(&self) -> Result<(), CommandError> {
+        let active = {
+            let mut state = self
+                .dependency_setup
+                .lock()
+                .map_err(|_| CommandError::new("shutdown_failed"))?;
+            state.cancelled = true;
+            state.active.take()
+        };
+        if let Some(handle) = active
+            && self.backend.stop(handle.as_ref()).is_err()
+        {
+            if let Ok(mut state) = self.dependency_setup.lock() {
+                state.active = Some(handle);
+            }
+            return Err(CommandError::new("shutdown_failed"));
+        }
+        Ok(())
     }
 
     fn operation_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, CommandError> {
@@ -2250,6 +3072,45 @@ impl AppState {
                             && let Some(view) = all.get_mut(&worker_id)
                         {
                             view.ports.remove(id.as_str());
+                            let run = view.browser_runs.entry(id.to_string()).or_default();
+                            run.requested += 1;
+                            run.active = false;
+                            run.scanner = None;
+                        }
+                        let result = prepared.pop().ok_or(false).and_then(|launch| {
+                            session.start_prepared(&id, launch).map_err(|_| false)
+                        });
+                        update_projection(&session, &views, &worker_id, &instances);
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::RestartInstance(id, reply) => {
+                        let mut prepared = match prepare_launches(
+                            &shared_store,
+                            &shared_project_id,
+                            std::slice::from_ref(&id),
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(locked) => {
+                                let _ = reply.send(Err(locked));
+                                continue;
+                            }
+                        };
+                        let active = session.status(&id).is_some_and(|status| {
+                            matches!(
+                                status.state(),
+                                InstanceState::Running | InstanceState::Starting
+                            )
+                        });
+                        if active && session.stop(&id).is_err() {
+                            update_projection(&session, &views, &worker_id, &instances);
+                            let _ = reply.send(Err(false));
+                            continue;
+                        }
+                        if let Ok(mut all) = views.lock()
+                            && let Some(view) = all.get_mut(&worker_id)
+                        {
+                            view.ports.remove(id.as_str());
+                            view.exits.remove(id.as_str());
                             let run = view.browser_runs.entry(id.to_string()).or_default();
                             run.requested += 1;
                             run.active = false;

@@ -56,6 +56,7 @@ impl ProcessHandle for Handle {}
 struct FakeBackend {
     active: Mutex<BTreeMap<String, mpsc::Sender<ProcessEvent>>>,
     starts: Mutex<Vec<String>>,
+    started_environments: Mutex<Vec<(String, BTreeMap<String, String>)>>,
     started_with_expected_environment: Mutex<Vec<bool>>,
     stops: Mutex<Vec<String>>,
     stop_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -70,6 +71,10 @@ impl ProcessBackend for FakeBackend {
     ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
         let id = instance.id.as_str().to_owned();
         self.starts.lock().unwrap().push(id.clone());
+        self.started_environments
+            .lock()
+            .unwrap()
+            .push((id.clone(), instance.environment.clone()));
         self.started_with_expected_environment.lock().unwrap().push(
             instance
                 .environment
@@ -900,6 +905,320 @@ fn vault_environment_controls_apply_only_to_next_launch_and_lock_preserves_runni
     );
     state.vault_lock().unwrap();
     state.project_stop(project_id).unwrap();
+}
+
+#[test]
+fn profile_selection_is_per_instance_persistent_and_applies_on_next_launch() {
+    let temp = TempDir::new();
+    let shared = temp.path().join("shared");
+    let other = temp.path().join("other");
+    fs::create_dir(&shared).unwrap();
+    fs::create_dir(&other).unwrap();
+    let env_file = shared.join(".env");
+    let example_file = other.join(".env.example");
+    fs::write(&env_file, "FILE_VALUE=keep\n").unwrap();
+    fs::write(&example_file, "EXAMPLE_VALUE=keep\n").unwrap();
+
+    let mut first = instance(
+        "first",
+        BTreeMap::from([("LEGACY".into(), "legacy-first".into())]),
+    );
+    first.working_dir = PathBuf::from("shared");
+    let mut second = instance(
+        "second",
+        BTreeMap::from([("LEGACY".into(), "legacy-second".into())]),
+    );
+    second.working_dir = PathBuf::from("shared");
+    let mut unchanged = instance(
+        "unchanged",
+        BTreeMap::from([("LEGACY".into(), "legacy-unchanged".into())]),
+    );
+    unchanged.working_dir = PathBuf::from("shared");
+    let mut elsewhere = instance("elsewhere", BTreeMap::new());
+    elsewhere.working_dir = PathBuf::from("other");
+    let mut project = project("profiles", vec![first, second, unchanged, elsewhere]);
+    project.root = temp.path().to_path_buf();
+    let backend = Arc::new(FakeBackend::default());
+    let store_path = temp.path().join("projects.json");
+    seed(&store_path, &[project]);
+    let state = AppState::with_backend(
+        store_path.clone(),
+        temp.path().join("logs"),
+        backend.clone(),
+    );
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_create("profiles", "first", "Alpha")
+        .unwrap();
+    state
+        .environment_profile_create("profiles", "first", "Beta")
+        .unwrap();
+    state
+        .environment_profile_save(
+            "profiles",
+            "first",
+            "Alpha",
+            &[EnvironmentChange::Set {
+                key: "PROFILE_VALUE".into(),
+                value: "alpha-initial".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .environment_profile_save(
+            "profiles",
+            "first",
+            "Beta",
+            &[EnvironmentChange::Set {
+                key: "PROFILE_VALUE".into(),
+                value: "beta-value".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        state
+            .instance_environment_profile_select("profiles", "first", Some("Alpha"))
+            .is_ok(),
+        "valid same-folder profile selection must succeed"
+    );
+    state
+        .instance_environment_profile_select("profiles", "second", Some("Beta"))
+        .unwrap();
+    state
+        .instance_environment_profile_select("profiles", "unchanged", None)
+        .unwrap();
+    assert!(
+        state
+            .instance_environment_profile_select("profiles", "elsewhere", Some("Alpha"))
+            .is_err(),
+        "profile from another working folder must be rejected"
+    );
+    assert!(
+        state
+            .instance_environment_profile_select("profiles", "first", Some("Ghost"))
+            .is_err(),
+        "unknown profile must be rejected"
+    );
+    assert!(
+        state
+            .instance_environment_profile("profiles", "first")
+            .unwrap()
+            .as_deref()
+            == Some("Alpha"),
+        "selection must be readable"
+    );
+
+    state.instance_start("profiles", "first").unwrap();
+    state.instance_start("profiles", "second").unwrap();
+    state.instance_start("profiles", "unchanged").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 3);
+    let started = backend.started_environments.lock().unwrap();
+    let has_env = |id: &str, key: &str, value: &str| {
+        started
+            .iter()
+            .find(|(started_id, _)| started_id == id)
+            .is_some_and(|(_, env)| env.get(key).is_some_and(|actual| actual == value))
+    };
+    let lacks_env = |id: &str, key: &str| {
+        started
+            .iter()
+            .find(|(started_id, _)| started_id == id)
+            .is_some_and(|(_, env)| !env.contains_key(key))
+    };
+    assert!(
+        has_env("first", "PROFILE_VALUE", "alpha-initial") && lacks_env("first", "LEGACY"),
+        "selected profile replaces legacy overrides"
+    );
+    assert!(
+        has_env("second", "PROFILE_VALUE", "beta-value") && lacks_env("second", "LEGACY"),
+        "same-folder instances can launch concurrently with different profiles"
+    );
+    assert!(
+        has_env("unchanged", "LEGACY", "legacy-unchanged")
+            && lacks_env("unchanged", "PROFILE_VALUE"),
+        "None selection preserves legacy overrides"
+    );
+    drop(started);
+
+    state
+        .environment_profile_save(
+            "profiles",
+            "first",
+            "Alpha",
+            &[EnvironmentChange::Set {
+                key: "PROFILE_VALUE".into(),
+                value: "alpha-next-launch".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        backend.started_environments.lock().unwrap()[0]
+            .1
+            .get("PROFILE_VALUE")
+            .is_some_and(|value| value == "alpha-initial"),
+        "running process retains its launch environment"
+    );
+    state.instance_restart("profiles", "first").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 4);
+    wait_until(|| backend.stops.lock().unwrap().len() == 1);
+    assert!(
+        backend.active.lock().unwrap().contains_key("first")
+            && backend.active.lock().unwrap().contains_key("second")
+            && backend.active.lock().unwrap().contains_key("unchanged"),
+        "explicit restart replaces only the selected instance and keeps peers running"
+    );
+    assert_eq!(
+        backend.starts.lock().unwrap().len(),
+        4,
+        "explicit restart starts exactly one replacement"
+    );
+    assert!(
+        backend
+            .started_environments
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, env)| {
+                id == "first"
+                    && env
+                        .get("PROFILE_VALUE")
+                        .is_some_and(|value| value == "alpha-next-launch")
+            }),
+        "edited profile applies on next launch"
+    );
+    backend.fail_stops.lock().unwrap().insert("first".into());
+    assert!(
+        state.instance_restart("profiles", "first").is_err(),
+        "failed stop must fail explicit restart"
+    );
+    assert_eq!(
+        backend.starts.lock().unwrap().len(),
+        4,
+        "failed stop must not start a replacement"
+    );
+    assert!(
+        backend.active.lock().unwrap().contains_key("first"),
+        "failed stop must leave the current process active"
+    );
+    backend.fail_stops.lock().unwrap().remove("first");
+    state.project_stop("profiles").unwrap();
+
+    drop(state);
+    let reopened = AppState::with_backend(
+        store_path,
+        temp.path().join("logs-reopened"),
+        Arc::new(FakeBackend::default()),
+    );
+    assert!(
+        reopened
+            .instance_environment_profile("profiles", "first")
+            .unwrap()
+            .as_deref()
+            == Some("Alpha"),
+        "profile selection persists across controller reopen"
+    );
+    assert_eq!(
+        fs::read_to_string(env_file).unwrap(),
+        "FILE_VALUE=keep\n",
+        "selection must not rewrite .env"
+    );
+    assert_eq!(
+        fs::read_to_string(example_file).unwrap(),
+        "EXAMPLE_VALUE=keep\n",
+        "selection must not rewrite .env.example"
+    );
+}
+
+#[test]
+fn restart_preflights_locked_profile_before_stopping_but_empty_selection_runs_locked() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let state = app(
+        &temp,
+        &[project(
+            "restart-profile",
+            vec![
+                instance("selected", BTreeMap::new()),
+                instance(
+                    "empty",
+                    BTreeMap::from([("LEGACY".into(), "synthetic-legacy-value".into())]),
+                ),
+            ],
+        )],
+        backend.clone(),
+    );
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_create("restart-profile", "selected", "Protected")
+        .unwrap();
+    state
+        .environment_profile_save(
+            "restart-profile",
+            "selected",
+            "Protected",
+            &[EnvironmentChange::Set {
+                key: "PROFILE_VALUE".into(),
+                value: "synthetic-protected-value".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .instance_environment_profile_select("restart-profile", "selected", Some("Protected"))
+        .unwrap();
+    state
+        .environment_profile_create("restart-profile", "empty", "Empty")
+        .unwrap();
+    state
+        .instance_environment_profile_select("restart-profile", "empty", Some("Empty"))
+        .unwrap();
+    state.instance_start("restart-profile", "selected").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 1);
+    state.vault_lock().unwrap();
+
+    assert_eq!(
+        state
+            .instance_restart("restart-profile", "selected")
+            .unwrap_err()
+            .code,
+        "vault_locked"
+    );
+    assert!(
+        backend.stops.lock().unwrap().is_empty(),
+        "failed restart preflight must not stop the active process"
+    );
+    assert!(
+        backend.active.lock().unwrap().contains_key("selected"),
+        "failed restart preflight must preserve the active process"
+    );
+    assert!(
+        state
+            .instance_environment_profile("restart-profile", "empty")
+            .unwrap()
+            .as_deref()
+            == Some("Empty"),
+        "empty instance must explicitly select its empty profile"
+    );
+    state.instance_start("restart-profile", "empty").unwrap();
+    wait_until(|| backend.starts.lock().unwrap().len() == 2);
+    assert!(
+        backend.active.lock().unwrap().contains_key("empty"),
+        "instance with no saved values can launch while vault is locked"
+    );
+    assert!(
+        backend
+            .started_environments
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == "empty")
+            .is_some_and(|(_, environment)| !environment.contains_key("LEGACY")),
+        "selected empty profile must replace legacy overrides while locked"
+    );
+    state.project_stop("restart-profile").unwrap();
 }
 
 #[test]

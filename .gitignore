@@ -1,6 +1,7 @@
 /target/
 /figma-images/
 /.vscode/
+/.playwright-mcp/
 /app/node_modules/
 /app/ui/dist/
 /app/gen/

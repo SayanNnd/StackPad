@@ -57,6 +57,62 @@ fn environment_aad(project: &ProjectId, instance: &InstanceId) -> Vec<u8> {
     aad
 }
 
+fn profile_aad(project: &ProjectId, folder: &str, profile: &str) -> Vec<u8> {
+    let mut aad = b"StackPad\0environment-profile\0v1\0".to_vec();
+    for part in [project.as_str(), folder, profile] {
+        aad.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        aad.extend_from_slice(part.as_bytes());
+    }
+    aad
+}
+
+fn encrypt_profile(
+    key: &[u8; 32],
+    project: &ProjectId,
+    folder: &str,
+    profile: &str,
+    plain: &[u8],
+    empty: bool,
+) -> Result<Value, StoreError> {
+    let mut record = encrypt(key, plain, &profile_aad(project, folder, profile))?;
+    record["empty"] = Value::Bool(empty);
+    Ok(record)
+}
+
+fn valid_selected_profile(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default") || valid_profile_name(name)
+}
+
+fn profile_folder(path: &Path) -> String {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if normalized.file_name().is_some() => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    let mut value = normalized.to_string_lossy().replace('/', "\\");
+    #[cfg(windows)]
+    {
+        value = value.to_lowercase();
+    }
+    value
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.trim() == name
+        && !name.eq_ignore_ascii_case("Default")
+        && name.len() <= 128
+        && !name.contains('\0')
+}
+
 fn valid_environment_key(key: &str) -> bool {
     !key.is_empty() && !key.contains(['=', '\0'])
 }
@@ -79,6 +135,110 @@ fn same_environment_key(a: &str, b: &str) -> bool {
     #[cfg(not(windows))]
     {
         a.eq_ignore_ascii_case(b)
+    }
+}
+
+fn validate_profile_values(values: &Value) -> Result<(), StoreError> {
+    let object = values
+        .as_object()
+        .ok_or(StoreError::CorruptFile { backup: None })?;
+    if object.len() > 10_000 {
+        return Err(StoreError::CorruptFile { backup: None });
+    }
+    let mut keys: Vec<&str> = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        if !valid_environment_key(key)
+            || !value.is_string()
+            || keys.iter().any(|old| same_environment_key(old, key))
+        {
+            return Err(StoreError::CorruptFile { backup: None });
+        }
+        keys.push(key.as_str());
+    }
+    Ok(())
+}
+
+fn apply_environment_changes(
+    values: &mut Value,
+    changes: &[EnvironmentChange],
+) -> Result<bool, StoreError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for change in changes {
+        let key = match change {
+            EnvironmentChange::Set { key, value } => {
+                if value.contains('\0') {
+                    return Err(StoreError::InvalidProject);
+                }
+                key
+            }
+            EnvironmentChange::Remove { key } => key,
+        };
+        if !valid_environment_key(key) || seen.iter().any(|old| same_environment_key(old, key)) {
+            return Err(StoreError::InvalidProject);
+        }
+        seen.push(key);
+    }
+    let map = values
+        .as_object_mut()
+        .ok_or(StoreError::CorruptFile { backup: None })?;
+    let mut changed = false;
+    for change in changes {
+        match change {
+            EnvironmentChange::Set { key, value } => {
+                let collisions: Vec<_> = map
+                    .keys()
+                    .filter(|old| same_environment_key(old, key))
+                    .cloned()
+                    .collect();
+                if collisions.len() > 1 {
+                    return Err(StoreError::InvalidProject);
+                }
+                let old = collisions.first().cloned();
+                if let Some(old) = old {
+                    changed |= old != *key || map.get(&old).and_then(Value::as_str) != Some(value);
+                    if let Some(mut prior) = map.remove(&old) {
+                        wipe_json_value(&mut prior);
+                    }
+                } else {
+                    changed = true;
+                }
+                map.insert(key.clone(), Value::String(value.clone()));
+            }
+            EnvironmentChange::Remove { key } => {
+                let collisions: Vec<_> = map
+                    .keys()
+                    .filter(|old| same_environment_key(old, key))
+                    .cloned()
+                    .collect();
+                if collisions.len() > 1 {
+                    return Err(StoreError::InvalidProject);
+                }
+                if let Some(old) = collisions.first() {
+                    changed = true;
+                    if let Some(mut prior) = map.remove(old) {
+                        wipe_json_value(&mut prior);
+                    }
+                }
+            }
+        }
+    }
+    if map.len() > 10_000 {
+        return Err(StoreError::InvalidProject);
+    }
+    Ok(changed)
+}
+
+fn wipe_json_value(value: &mut Value) {
+    match value {
+        Value::String(value) => value.zeroize(),
+        Value::Array(values) => values.iter_mut().for_each(wipe_json_value),
+        Value::Object(values) => {
+            for (mut key, mut value) in std::mem::take(values) {
+                key.zeroize();
+                wipe_json_value(&mut value);
+            }
+        }
+        _ => {}
     }
 }
 #[derive(Debug)]
@@ -513,6 +673,78 @@ fn load(path: &PathBuf) -> Result<Value, StoreError> {
                     return Err(StoreError::CorruptFile { backup: None });
                 }
             }
+            if let Some(profiles) = record.get("environment_profiles") {
+                let profiles = profiles
+                    .as_object()
+                    .ok_or(StoreError::CorruptFile { backup: None })?;
+                for (folder, named) in profiles {
+                    if folder.is_empty() {
+                        return Err(StoreError::CorruptFile { backup: None });
+                    }
+                    let named = named
+                        .as_object()
+                        .ok_or(StoreError::CorruptFile { backup: None })?;
+                    if named.len() > 1_000 {
+                        return Err(StoreError::CorruptFile { backup: None });
+                    }
+                    let mut profile_names: Vec<&str> = Vec::new();
+                    for (name, cipher) in named {
+                        if (!name.eq_ignore_ascii_case("Default") && !valid_profile_name(name))
+                            || profile_names
+                                .iter()
+                                .any(|old| old.eq_ignore_ascii_case(name))
+                        {
+                            return Err(StoreError::CorruptFile { backup: None });
+                        }
+                        profile_names.push(name);
+                        if !cipher.is_object()
+                            || cipher.as_object().is_none_or(|fields| {
+                                (fields.len() != 2 && fields.len() != 3)
+                                    || fields.get("empty").is_some_and(|empty| !empty.is_boolean())
+                            })
+                        {
+                            return Err(StoreError::CorruptFile { backup: None });
+                        }
+                        let nonce = cipher["nonce"]
+                            .as_str()
+                            .ok_or(StoreError::CorruptFile { backup: None })?;
+                        let ciphertext = cipher["ciphertext"]
+                            .as_str()
+                            .ok_or(StoreError::CorruptFile { backup: None })?;
+                        if nonce.len() != 48
+                            || !nonce
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                            || ciphertext.len() < 32
+                            || ciphertext.len() > MAX_CIPHER_HEX_BYTES
+                            || ciphertext.len() % 2 != 0
+                            || !ciphertext
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        {
+                            return Err(StoreError::CorruptFile { backup: None });
+                        }
+                    }
+                    has_environment_records |= !named.is_empty();
+                }
+            }
+            if let Some(selections) = record.get("environment_profile_selections") {
+                let selections = selections
+                    .as_object()
+                    .ok_or(StoreError::CorruptFile { backup: None })?;
+                for (id, selection) in selections {
+                    if !p.instances.iter().any(|item| item.id.as_str() == id)
+                        || !selection.is_object()
+                        || selection.as_object().is_none_or(|fields| fields.len() != 2)
+                        || selection["folder"].as_str().is_none_or(str::is_empty)
+                        || selection["profile"]
+                            .as_str()
+                            .is_none_or(|name| !valid_selected_profile(name))
+                    {
+                        return Err(StoreError::CorruptFile { backup: None });
+                    }
+                }
+            }
         }
         if has_environment_records && vault.is_null() {
             return Err(StoreError::CorruptFile { backup: None });
@@ -577,6 +809,23 @@ fn ensure_project_capacity(count: usize) -> Result<(), StoreError> {
         Err(StoreError::InvalidProject)
     } else {
         Ok(())
+    }
+}
+
+fn clear_changed_profile_selections(record: &mut Value, old: &Project, new: &Project) {
+    let Some(selections) = record
+        .get_mut("environment_profile_selections")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for previous in &old.instances {
+        let current = new.instances.iter().find(|item| item.id == previous.id);
+        if current.is_none_or(|item| {
+            profile_folder(&item.working_dir) != profile_folder(&previous.working_dir)
+        }) {
+            selections.remove(previous.id.as_str());
+        }
     }
 }
 
@@ -712,6 +961,330 @@ impl ProjectStore {
         }
         Ok(value)
     }
+
+    fn profile_record<'a>(
+        data: &'a Value,
+        project: &ProjectId,
+        folder: &str,
+    ) -> Result<&'a Value, StoreError> {
+        let record = data["projects"]
+            .as_array()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter()
+            .find(|r| r["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        let belongs = record["metadata"]["instances"]
+            .as_array()
+            .is_some_and(|instances| {
+                instances.iter().any(|i| {
+                    i["workingDir"]
+                        .as_str()
+                        .is_some_and(|path| profile_folder(Path::new(path)) == folder)
+                })
+            });
+        if !belongs {
+            return Err(StoreError::NotFound);
+        }
+        Ok(&record["environment_profiles"][folder])
+    }
+
+    pub fn environment_profile_selection(
+        &self,
+        project: &ProjectId,
+        instance: &InstanceId,
+    ) -> Result<Option<String>, StoreError> {
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let (record, _) = Self::environment_record(&data, project, instance)?;
+        let selection = &record["environment_profile_selections"][instance.as_str()];
+        if selection.is_null() {
+            return Ok(None);
+        }
+        let stored_folder = selection["folder"]
+            .as_str()
+            .ok_or(StoreError::CorruptFile { backup: None })?;
+        let name = selection["profile"]
+            .as_str()
+            .ok_or(StoreError::CorruptFile { backup: None })?;
+        let saved = read_project(&record["metadata"])?;
+        let current_folder = saved
+            .instances
+            .iter()
+            .find(|item| item.id == *instance)
+            .map(|item| profile_folder(&item.working_dir))
+            .ok_or(StoreError::NotFound)?;
+        if stored_folder != current_folder || !valid_selected_profile(name) {
+            return Err(StoreError::InvalidProject);
+        }
+        Ok(Some(name.to_owned()))
+    }
+
+    pub fn set_environment_profile_selection(
+        &mut self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        profile: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if profile.is_some_and(|name| !valid_selected_profile(name)) {
+            return Err(StoreError::InvalidProject);
+        }
+        let mut data = load(&self.path)?;
+        verify_metadata_state(self, &data)?;
+        let (record, _) = Self::environment_record(&data, project, instance)?;
+        let saved = read_project(&record["metadata"])?;
+        let folder = saved
+            .instances
+            .iter()
+            .find(|item| item.id == *instance)
+            .map(|item| profile_folder(&item.working_dir))
+            .ok_or(StoreError::NotFound)?;
+        if let Some(name) = profile
+            && !name.eq_ignore_ascii_case("Default")
+            && Self::profile_record(&data, project, &folder)?
+                .get(name)
+                .is_none()
+        {
+            return Err(StoreError::NotFound);
+        }
+        let record = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|record| record["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        if let Some(name) = profile {
+            let name = if name.eq_ignore_ascii_case("Default") {
+                "Default"
+            } else {
+                name
+            };
+            record["environment_profile_selections"][instance.as_str()] =
+                json!({"folder":folder,"profile":name});
+        } else if let Some(selections) = record
+            .get_mut("environment_profile_selections")
+            .and_then(Value::as_object_mut)
+        {
+            selections.remove(instance.as_str());
+        }
+        save(&self.path, &data)
+    }
+
+    pub fn environment_profile_names(
+        &self,
+        project: &ProjectId,
+        folder: &Path,
+    ) -> Result<Vec<String>, StoreError> {
+        let folder = profile_folder(folder);
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let profiles = Self::profile_record(&data, project, &folder)?;
+        let mut names = vec!["Default".to_owned()];
+        if let Some(profiles) = profiles.as_object() {
+            names.extend(
+                profiles
+                    .keys()
+                    .filter(|name| !name.eq_ignore_ascii_case("Default"))
+                    .cloned(),
+            );
+        }
+        Ok(names)
+    }
+
+    pub fn create_environment_profile(
+        &mut self,
+        project: &ProjectId,
+        folder: &Path,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        if !valid_profile_name(name) {
+            return Err(StoreError::InvalidProject);
+        }
+        let folder = profile_folder(folder);
+        let mut data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        let existing = Self::profile_record(&data, project, &folder)?;
+        if existing
+            .as_object()
+            .is_some_and(|p| p.keys().any(|old| old.eq_ignore_ascii_case(name)))
+        {
+            return Err(StoreError::AlreadyExists);
+        }
+        let record = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|r| r["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        record["environment_profiles"][&folder][name] =
+            encrypt_profile(&self.key, project, &folder, name, b"{}", true)?;
+        save(&self.path, &data)
+    }
+
+    pub fn environment_profile_keys(
+        &self,
+        project: &ProjectId,
+        folder: &Path,
+        name: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        let folder = profile_folder(folder);
+        let data = load(&self.path)?;
+        if self.unlocked {
+            verify_write_state(self, &data)?;
+        }
+        let enc = Self::profile_record(&data, project, &folder)?;
+        let profile = if name.eq_ignore_ascii_case("Default") {
+            "Default"
+        } else {
+            name
+        };
+        let enc = match enc.get(profile) {
+            Some(enc) => enc,
+            None if profile == "Default" => return Ok(Vec::new()),
+            None => return Err(StoreError::NotFound),
+        };
+        let values = self.decode_profile(project, &folder, profile, enc)?;
+        Ok(values
+            .0
+            .as_object()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .keys()
+            .cloned()
+            .collect())
+    }
+
+    fn decode_profile(
+        &self,
+        project: &ProjectId,
+        folder: &str,
+        name: &str,
+        enc: &Value,
+    ) -> Result<WipeValue, StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        let nonce = decode_hex(
+            enc["nonce"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?,
+        )?;
+        let cipher = decode_hex(
+            enc["ciphertext"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?,
+        )?;
+        let plain = Zeroizing::new(
+            decrypt(
+                &self.key,
+                &nonce,
+                &cipher,
+                &profile_aad(project, folder, name),
+            )
+            .ok_or(StoreError::VaultAuthenticationFailed)?,
+        );
+        let value = WipeValue(
+            serde_json::from_slice(&plain).map_err(|_| StoreError::CorruptFile { backup: None })?,
+        );
+        validate_profile_values(&value.0)?;
+        Ok(value)
+    }
+
+    pub fn environment_profile_value(
+        &self,
+        project: &ProjectId,
+        folder: &Path,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        let folder = profile_folder(folder);
+        let data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        let profile = if name.eq_ignore_ascii_case("Default") {
+            "Default"
+        } else {
+            name
+        };
+        let enc = Self::profile_record(&data, project, &folder)?.get(profile);
+        let Some(enc) = enc else {
+            if profile == "Default" {
+                return Ok(None);
+            }
+            return Err(StoreError::NotFound);
+        };
+        let values = self.decode_profile(project, &folder, profile, enc)?;
+        let object = values
+            .0
+            .as_object()
+            .ok_or(StoreError::CorruptFile { backup: None })?;
+        let mut matches = object
+            .iter()
+            .filter(|(old, _)| same_environment_key(old, key));
+        let value = matches.next().map(|(_, value)| value);
+        if matches.next().is_some() {
+            return Err(StoreError::InvalidProject);
+        }
+        Ok(value.and_then(Value::as_str).map(str::to_owned))
+    }
+
+    pub fn update_environment_profile(
+        &mut self,
+        project: &ProjectId,
+        folder: &Path,
+        name: &str,
+        changes: &[EnvironmentChange],
+    ) -> Result<(), StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        let is_default = name.eq_ignore_ascii_case("Default");
+        if !is_default && !valid_profile_name(name) {
+            return Err(StoreError::InvalidProject);
+        }
+        let folder = profile_folder(folder);
+        let mut data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        let profile = if is_default { "Default" } else { name };
+        let old = Self::profile_record(&data, project, &folder)?
+            .get(profile)
+            .cloned();
+        if old.is_none() && !is_default {
+            return Err(StoreError::NotFound);
+        }
+        let mut values = match old {
+            Some(old) => self.decode_profile(project, &folder, profile, &old)?,
+            None => WipeValue(json!({})),
+        };
+        if !apply_environment_changes(&mut values.0, changes)? {
+            return Ok(());
+        }
+        let plain =
+            Zeroizing::new(serde_json::to_vec(&values.0).map_err(|_| StoreError::InvalidProject)?);
+        if plain.len() > MAX_CIPHER_HEX_BYTES / 2 - CIPHER_TAG_BYTES {
+            return Err(StoreError::InvalidProject);
+        }
+        let record = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|r| r["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        let empty = values.0.as_object().is_some_and(|values| values.is_empty());
+        record["environment_profiles"][&folder][profile] =
+            encrypt_profile(&self.key, project, &folder, profile, &plain, empty)?;
+        save(&self.path, &data)
+    }
     pub fn environment_names(
         &self,
         project: &ProjectId,
@@ -789,7 +1362,48 @@ impl ProjectStore {
             .position(|i| i.id == *instance_id)
             .ok_or(StoreError::NotFound)?;
         let instance = &mut project.instances[index];
-        if !enc.is_null() {
+        let selection = &record["environment_profile_selections"][instance_id.as_str()];
+        if !selection.is_null() {
+            let selected_folder = selection["folder"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?;
+            let folder = profile_folder(&instance.working_dir);
+            let name = selection["profile"]
+                .as_str()
+                .ok_or(StoreError::CorruptFile { backup: None })?;
+            if selected_folder != folder || !valid_selected_profile(name) {
+                return Err(StoreError::InvalidProject);
+            }
+            let name = if name.eq_ignore_ascii_case("Default") {
+                "Default"
+            } else {
+                name
+            };
+            let profile = record["environment_profiles"][&folder].get(name);
+            match profile {
+                None if name == "Default" => instance.environment.clear(),
+                None => return Err(StoreError::InvalidProject),
+                Some(profile) if !self.unlocked && profile["empty"].as_bool() != Some(true) => {
+                    return Err(StoreError::VaultLocked);
+                }
+                Some(_) if !self.unlocked => instance.environment.clear(),
+                Some(profile) => {
+                    let mut decoded = self.decode_profile(project_id, &folder, name, profile)?;
+                    instance.environment = std::mem::take(
+                        decoded
+                            .0
+                            .as_object_mut()
+                            .ok_or(StoreError::CorruptFile { backup: None })?,
+                    )
+                    .into_iter()
+                    .map(|(key, value)| match value {
+                        Value::String(value) => (key, value),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                }
+            }
+        } else if !enc.is_null() {
             let mut decoded = self.decode_environment(project_id, instance_id, enc)?;
             instance.environment = std::mem::take(
                 decoded
@@ -815,23 +1429,6 @@ impl ProjectStore {
         if !self.unlocked {
             return Err(StoreError::VaultLocked);
         }
-        let mut seen: Vec<&str> = Vec::new();
-        for change in changes {
-            let key = match change {
-                EnvironmentChange::Set { key, value } => {
-                    if value.contains('\0') {
-                        return Err(StoreError::InvalidProject);
-                    }
-                    key
-                }
-                EnvironmentChange::Remove { key } => key,
-            };
-            if !valid_environment_key(key) || seen.iter().any(|old| same_environment_key(old, key))
-            {
-                return Err(StoreError::InvalidProject);
-            }
-            seen.push(key);
-        }
         let mut data = load(&self.path)?;
         verify_write_state(self, &data)?;
         let enc = Self::environment_record(&data, project, instance)?
@@ -842,64 +1439,8 @@ impl ProjectStore {
         } else {
             self.decode_environment(project, instance, &enc)?
         };
-        let values = env
-            .0
-            .as_object_mut()
-            .ok_or(StoreError::CorruptFile { backup: None })?;
-        let mut changed = false;
-        for change in changes {
-            match change {
-                EnvironmentChange::Set { key, value } => {
-                    if values
-                        .keys()
-                        .filter(|old| same_environment_key(old, key))
-                        .count()
-                        > 1
-                    {
-                        return Err(StoreError::InvalidProject);
-                    }
-                    let old = values
-                        .keys()
-                        .find(|old| same_environment_key(old, key))
-                        .cloned();
-                    if let Some(old) = old {
-                        changed |=
-                            old != *key || values.get(&old).and_then(Value::as_str) != Some(value);
-                        if let Some(Value::String(mut prior)) = values.remove(&old) {
-                            prior.zeroize();
-                        }
-                    } else {
-                        changed = true;
-                    }
-                    values.insert(key.clone(), Value::String(value.clone()));
-                }
-                EnvironmentChange::Remove { key } => {
-                    if values
-                        .keys()
-                        .filter(|old| same_environment_key(old, key))
-                        .count()
-                        > 1
-                    {
-                        return Err(StoreError::InvalidProject);
-                    }
-                    if let Some(old) = values
-                        .keys()
-                        .find(|old| same_environment_key(old, key))
-                        .cloned()
-                    {
-                        changed = true;
-                        if let Some(Value::String(mut prior)) = values.remove(&old) {
-                            prior.zeroize();
-                        }
-                    }
-                }
-            }
-        }
-        if values.len() > 10_000 {
-            return Err(StoreError::InvalidProject);
-        }
-        let empty = values.is_empty();
-        let _ = values;
+        let changed = apply_environment_changes(&mut env.0, changes)?;
+        let empty = env.0.as_object().is_some_and(|values| values.is_empty());
         if !changed {
             return Ok(());
         }
@@ -1294,6 +1835,7 @@ impl ProjectStore {
             .iter()
             .position(|r| r["metadata"]["id"] == project.id.as_str())
             .ok_or(StoreError::NotFound)?;
+        let old = read_project(&data["projects"][index]["metadata"])?;
         let mut envs = json!({});
         for i in &project.instances {
             if !i.environment.is_empty() {
@@ -1312,6 +1854,7 @@ impl ProjectStore {
             }
         }
         self.commit_vault(&mut data)?;
+        clear_changed_profile_selections(&mut data["projects"][index], &old, project);
         data["projects"][index]["metadata"] = project_json(project)?;
         data["projects"][index]["environments"] = envs;
         save(&self.path, &data)?;
@@ -1339,6 +1882,7 @@ impl ProjectStore {
         if old_ids != new_ids {
             return Err(StoreError::InvalidProject);
         }
+        clear_changed_profile_selections(record, &old, project);
         record["metadata"] = project_json(project)?;
         save(&self.path, &data)
     }

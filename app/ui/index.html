@@ -84,6 +84,8 @@
             <div id="inspector-tabs" class="settings-tabs" role="tablist" aria-label="Instance detail"><button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="log-panel">Logs</button><button id="settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">Settings</button><button id="environment-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="environment-panel">Environment</button></div>
             <div id="environment-panel" role="tabpanel" aria-labelledby="environment-tab" hidden>
               <div id="environment-content">
+                <div class="launch-profile-bar"><label for="launch-profile">Launch profile</label><select id="launch-profile" aria-describedby="launch-profile-note"></select><span id="launch-profile-note">Applies on next launch.</span></div>
+                <div class="environment-profile-bar"><label for="environment-profile">Configuration</label><select id="environment-profile"></select><button id="environment-profile-create" class="button button-secondary" type="button">+ New profile</button></div>
                <div class="settings-footer environment-top-footer"><button id="environment-unlock" class="button button-secondary environment-action" type="button">Unlock vault</button></div>
               <p id="environment-status" role="status">Vault locked</p>
                <p id="environment-error" role="alert" hidden></p><div id="environment-rows"></div>
@@ -91,6 +93,7 @@
                <div class="settings-footer environment-footer"><p>Changes apply on the next launch.</p><div class="environment-actions"><button id="environment-lock" class="button button-secondary environment-action" type="button">Lock vault</button><button id="environment-save" class="button button-primary button-save" type="button">Save changes</button></div></div>
               </div>
             </div>
+            <dialog id="environment-profile-dialog" class="environment-profile-dialog"><form id="environment-profile-form"><h2>New environment profile</h2><label for="environment-profile-name">Name</label><input id="environment-profile-name" maxlength="128" autocomplete="off" required><p id="environment-profile-error" role="alert" hidden></p><div class="dialog-actions"><button id="environment-profile-cancel" class="button button-secondary" type="button">Cancel</button><button id="environment-profile-submit" class="button button-primary" type="submit">Create profile</button></div></form></dialog>
             <div id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" hidden>
             <div id="settings-form">
             <div class="settings-grid">
@@ -131,6 +134,21 @@
           <h2>Logs</h2><p>Open StackPad's logs folder in File Explorer.</p><button id="app-settings-open-logs" class="button button-secondary" type="button">Open logs folder</button>
         </div>
       </section>
+      <dialog id="dependency-setup-dialog" aria-labelledby="dependency-setup-title" aria-describedby="dependency-setup-description">
+        <h2 id="dependency-setup-title">Install project dependencies?</h2>
+        <p id="dependency-setup-description">Review each command and folder before running. Package scripts may run during installation, and a regular install may create a lockfile.</p>
+        <ol id="dependency-setup-steps"></ol>
+        <p id="dependency-setup-progress" role="status" hidden></p>
+        <p id="dependency-setup-error" role="alert" hidden></p>
+        <div id="dependency-setup-results" aria-live="polite"></div>
+        <div class="dialog-actions dependency-setup-actions">
+          <button id="dependency-setup-install" class="button button-primary" type="button">Install and save</button>
+          <button id="dependency-setup-save" class="button button-secondary" type="button">Save without installing</button>
+          <button id="dependency-setup-retry" class="button button-secondary" type="button" hidden>Retry failed</button>
+          <button id="dependency-setup-done" class="button button-secondary" type="button" hidden>Done</button>
+          <button id="dependency-setup-back" class="button button-secondary" type="button">Back to editing</button>
+        </div>
+      </dialog>
       <dialog id="draft-guard" aria-labelledby="draft-guard-title" aria-describedby="draft-guard-description">
         <h2 id="draft-guard-title">Unsaved settings</h2><p id="draft-guard-description">Save your changes before leaving, discard them, or keep editing.</p><p id="guard-error" role="alert" hidden></p>
         <div class="dialog-actions"><button id="guard-save" class="button button-primary" type="button">Save</button><button id="guard-discard" class="button button-secondary" type="button">Discard</button><button id="guard-keep" class="button button-secondary" type="button">Keep editing</button></div>

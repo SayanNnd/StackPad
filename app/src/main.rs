@@ -189,6 +189,141 @@ async fn instance_environment_save(
 }
 
 #[tauri::command]
+async fn environment_profile_names(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_names(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_create(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_create(&project_id, &instance_id, &name)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_keys(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_keys(&project_id, &instance_id, &name)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_reveal(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    key: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_reveal(&project_id, &instance_id, &name, &key)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_save(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    changes: Vec<EnvironmentChangeInput>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let changes: Vec<_> = changes
+        .into_iter()
+        .map(|change| match change {
+            EnvironmentChangeInput::Set { key, value } => {
+                stackpad_core::store::EnvironmentChange::Set { key, value }
+            }
+            EnvironmentChangeInput::Remove { key } => {
+                stackpad_core::store::EnvironmentChange::Remove { key }
+            }
+        })
+        .collect();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_save(&project_id, &instance_id, &name, &changes)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn instance_environment_profile(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<String>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.instance_environment_profile(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn instance_environment_profile_select(
+    project_id: String,
+    instance_id: String,
+    profile_name: Option<String>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.instance_environment_profile_select(
+            &project_id,
+            &instance_id,
+            profile_name.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn instance_restart(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.instance_restart(&project_id, &instance_id))
+        .await
+        .map_err(|_| stackpad_app::CommandError {
+            code: "run_failed".into(),
+            message: "The instance could not be restarted.".into(),
+        })?
+}
+
+#[tauri::command]
 fn close_handshake_ready(state: tauri::State<'_, Arc<CloseHandshake>>) {
     state.ready.store(true, Ordering::Release);
 }
@@ -669,6 +804,39 @@ async fn project_add(
 }
 
 #[tauri::command]
+async fn dependency_setup_preview(
+    draft: stackpad_app::ProjectDraft,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<stackpad_app::DependencySetupStep>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.dependency_setup_preview(&draft))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+            })
+        })
+}
+
+#[tauri::command]
+async fn dependency_setup_install(
+    draft: stackpad_app::ProjectDraft,
+    steps: Vec<stackpad_app::DependencySetupStep>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<stackpad_app::DependencySetupOutcome>, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.dependency_setup_install(&draft, &steps))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stackpad_app::CommandError {
+                code: "store_unavailable".into(),
+                message: "Projects are temporarily unavailable.".into(),
+            })
+        })
+}
+
+#[tauri::command]
 async fn project_run(
     project_id: String,
     state: tauri::State<'_, Arc<AppState>>,
@@ -790,6 +958,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_environment_list,
             instance_environment_reveal,
             instance_environment_save,
+            environment_profile_names,
+            environment_profile_create,
+            environment_profile_keys,
+            environment_profile_reveal,
+            environment_profile_save,
+            instance_environment_profile,
+            instance_environment_profile_select,
             projects_list,
             project_detail,
             instance_logs,
@@ -803,12 +978,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_open_browser,
             project_open_browser,
             instance_start,
+            instance_restart,
             instance_stop,
             instance_settings_get,
             instance_settings_save,
             add_project_pick_folder,
             add_project_detect_dropped_folder,
             project_add,
+            dependency_setup_preview,
+            dependency_setup_install,
             project_instance_detect,
             project_instance_add,
             project_run,

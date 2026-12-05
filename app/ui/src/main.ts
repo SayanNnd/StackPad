@@ -9,6 +9,8 @@ type Settings = { command: { executable: string; args: string[] }; workingDirect
 type DraftStack = "unknown" | "node" | "vite" | "expo" | "cargo";
 type DraftInstance = { name: string; workingDir: string; executable: string; args: string[]; stack: DraftStack; selected: boolean; commandText: string };
 type ProjectDraft = { folder: string; instances: Omit<DraftInstance, "commandText">[] };
+type DependencySetupStep = { workingDir: string; executable: string; args: string[]; mayCreateLockfile: boolean };
+type DependencySetupOutcome = { step: DependencySetupStep; succeeded: boolean };
 const formatUptime = (seconds: number | null) => seconds === null ? "—" : seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
 const search = document.querySelector<HTMLInputElement>("#project-search")!;
 const region = document.querySelector<HTMLElement>("#projects-region")!;
@@ -110,10 +112,17 @@ const settingsDraft = (): Settings => ({
 const settingsDirty = () => !!settings && JSON.stringify(settingsDraft()) !== JSON.stringify(settings);
 type EnvironmentRow = { key: string; original?: string; value?: string; revealed?: string; removed?: boolean; revealGeneration?: number };
 let environment: EnvironmentRow[] = [], environmentGeneration = 0, environmentBusy = false, environmentReady = false, vaultUnlocked: boolean | undefined;
+type EnvironmentTarget = { kind: "legacy" } | { kind: "profile"; name: string };
+const legacyEnvironmentTarget = (): EnvironmentTarget => ({ kind: "legacy" });
+let environmentTarget: EnvironmentTarget = legacyEnvironmentTarget(), environmentProfiles: string[] = [];
+let profileCreating = false, profileDraftContext: { projectId: string; instanceId: string; generation: number } | undefined;
+let launchProfile: string | null = null, launchProfileBusy = false;
 const environmentPanel = document.querySelector<HTMLElement>("#environment-panel")!;
 const environmentError = document.querySelector<HTMLElement>("#environment-error")!;
 const environmentDirty = () => environment.some(row => row.original === undefined || row.removed || row.value !== undefined);
-const clearEnvironment = () => { if (environmentUnlock && unlockResolve) finishUnlock(false); ++environmentGeneration; environmentReady = false; vaultUnlocked = undefined; environment = []; document.querySelector("#environment-rows")!.replaceChildren(); environmentError.hidden = true; };
+const environmentProfile = document.querySelector<HTMLSelectElement>("#environment-profile")!;
+const launchProfileControl = document.querySelector<HTMLSelectElement>("#launch-profile")!;
+const clearEnvironment = () => { if (environmentUnlock && unlockResolve) finishUnlock(false); document.querySelector<HTMLDialogElement>("#environment-profile-dialog")?.close(); profileDraftContext = undefined; ++environmentGeneration; environmentBusy = false; launchProfileBusy = false; launchProfile = null; launchProfileControl.replaceChildren(); environmentReady = false; vaultUnlocked = undefined; environment = []; environmentTarget = legacyEnvironmentTarget(); environmentProfiles = []; environmentProfile.replaceChildren(); document.querySelector("#environment-rows")!.replaceChildren(); environmentError.hidden = true; };
 const vaultDialog = document.querySelector<HTMLDialogElement>("#vault-dialog")!;
 const vaultHome = vaultDialog.parentElement!;
 const environmentContent = document.querySelector<HTMLElement>("#environment-content")!;
@@ -169,7 +178,27 @@ async function launch(command: string, args: Record<string, string>, current: ()
     await invoke(command, args);
   }
 }
+function renderEnvironmentProfiles() {
+  environmentProfile.replaceChildren(...[
+    new Option("Legacy instance overrides", "legacy"),
+    ...environmentProfiles.map(name => new Option(name, `profile:${encodeURIComponent(name)}`))
+  ]);
+  environmentProfile.value = environmentTarget.kind === "legacy"
+    ? "legacy"
+    : `profile:${encodeURIComponent(environmentTarget.name)}`;
+  environmentProfile.disabled = environmentBusy;
+  launchProfileControl.replaceChildren(...[
+    new Option("Legacy overrides", "legacy"),
+    ...environmentProfiles.map(name => new Option(name, `profile:${encodeURIComponent(name)}`))
+  ]);
+  launchProfileControl.value = launchProfile === null
+    ? "legacy"
+    : `profile:${encodeURIComponent(launchProfile)}`;
+  launchProfileControl.disabled = environmentBusy || launchProfileBusy;
+  document.querySelector<HTMLButtonElement>("#environment-profile-create")!.disabled = environmentBusy || profileCreating || !vaultUnlocked;
+}
 function renderEnvironment() {
+  renderEnvironmentProfiles();
   const container = document.querySelector<HTMLElement>("#environment-rows")!;
   container.replaceChildren();
   environment.forEach((row, index) => {
@@ -182,11 +211,14 @@ function renderEnvironment() {
     reveal.onclick = async () => {
       if (row.revealed !== undefined) { row.revealed = undefined; value.value = row.value ?? ""; value.type = "password"; reveal.setAttribute("aria-label", `Reveal variable ${index + 1}`); return; }
       if (row.value !== undefined) { row.revealed = row.value; value.type = "text"; reveal.setAttribute("aria-label", `Hide variable ${index + 1}`); return; }
-      const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration, rowGeneration = row.revealGeneration ?? 0;
+      const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration, rowGeneration = row.revealGeneration ?? 0, target = environmentTarget;
       if (!projectId || !instanceId || !row.original || revealPending) return;
-      const current = () => generation === environmentGeneration && rowGeneration === (row.revealGeneration ?? 0) && environment.includes(row) && !row.removed && wrapper.isConnected;
+      const current = () => generation === environmentGeneration && target === environmentTarget && rowGeneration === (row.revealGeneration ?? 0) && environment.includes(row) && !row.removed && wrapper.isConnected;
       revealPending = true; reveal.setAttribute("aria-busy", "true");
-      try { const result = await invoke<string>("instance_environment_reveal", { projectId, instanceId, key: row.original }); if (current()) { row.revealed = result; value.value = result; value.type = "text"; reveal.setAttribute("aria-label", `Hide variable ${index + 1}`); } }
+        try { const result = target.kind === "legacy"
+          ? await invoke<string>("instance_environment_reveal", { projectId, instanceId, key: row.original })
+          : await invoke<string>("environment_profile_reveal", { projectId, instanceId, name: target.name, key: row.original });
+         if (current()) { row.revealed = result; value.value = result; value.type = "text"; reveal.setAttribute("aria-label", `Hide variable ${index + 1}`); } }
       catch { if (current()) { environmentError.textContent = "Could not reveal variable."; environmentError.hidden = false; } }
       finally { revealPending = false; reveal.removeAttribute("aria-busy"); }
     };
@@ -206,20 +238,140 @@ async function loadEnvironment(prompt = true) {
   environmentBusy = true; renderEnvironment();
   try {
     const state = await invoke<{ configured: boolean; unlocked: boolean }>("vault_get_state");
-    environmentBusy = false;
     if (generation !== environmentGeneration) return;
     vaultUnlocked = state.unlocked;
+    const [names, selection] = await Promise.all([
+      invoke<string[]>("environment_profile_names", { projectId, instanceId }),
+      invoke<string | null>("instance_environment_profile", { projectId, instanceId })
+    ]);
+    if (generation !== environmentGeneration) return;
+    environmentProfiles = names;
+    launchProfile = selection;
+    environmentError.hidden = true;
+    environmentBusy = false;
+    renderEnvironmentProfiles();
     if (!state.unlocked && (!prompt || !await unlock(state.configured, true))) return;
     if (generation !== environmentGeneration) return;
     vaultUnlocked = true;
     environmentBusy = true; renderEnvironment();
-    const keys = await invoke<string[]>("instance_environment_list", { projectId, instanceId });
+    const target = environmentTarget;
+    const keys = target.kind === "legacy"
+      ? await invoke<string[]>("instance_environment_list", { projectId, instanceId })
+      : await invoke<string[]>("environment_profile_keys", { projectId, instanceId, name: target.name });
     if (generation === environmentGeneration) { environment = keys.map(key => ({ key, original: key })); environmentReady = true; }
   } catch { if (generation === environmentGeneration) { environmentError.textContent = "Could not load environment."; environmentError.hidden = false; } }
-  finally { environmentBusy = false; if (generation === environmentGeneration) renderEnvironment(); }
+  finally { if (generation === environmentGeneration) { environmentBusy = false; renderEnvironment(); } }
 }
 document.querySelector<HTMLButtonElement>("#environment-add")!.onclick = () => { if (!environmentBusy) { environment.push({ key: "", value: "" }); renderEnvironment(); document.querySelector<HTMLInputElement>(`[aria-label="Variable name ${environment.length}"]`)?.focus(); } };
 document.querySelector<HTMLButtonElement>("#environment-unlock")!.onclick = () => void loadEnvironment();
+environmentProfile.onchange = () => {
+  const value = environmentProfile.value;
+  environmentProfile.value = environmentTarget.kind === "legacy"
+    ? "legacy"
+    : `profile:${encodeURIComponent(environmentTarget.name)}`;
+  const target: EnvironmentTarget = value === "legacy"
+    ? legacyEnvironmentTarget()
+    : { kind: "profile", name: decodeURIComponent(value.slice("profile:".length)) };
+  guardDraft(() => {
+    environmentTarget = target;
+    environmentReady = false; environment = []; environmentError.hidden = true;
+    void loadEnvironment();
+  });
+};
+launchProfileControl.onchange = () => {
+  const value = launchProfileControl.value;
+  launchProfileControl.value = launchProfile === null
+    ? "legacy"
+    : `profile:${encodeURIComponent(launchProfile)}`;
+  const next = value === "legacy" ? null : decodeURIComponent(value.slice("profile:".length));
+  guardDraft(() => void (async () => {
+    const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
+    if (!projectId || !instanceId) return;
+    environmentBusy = true; launchProfileBusy = true; renderEnvironment();
+    try {
+      await invoke("instance_environment_profile_select", { projectId, instanceId, profileName: next });
+      if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId) return;
+      launchProfile = next; environmentError.hidden = true;
+    } catch {
+      if (generation === environmentGeneration) {
+        environmentError.textContent = "Could not save launch profile selection.";
+        environmentError.hidden = false;
+      }
+    } finally {
+      if (generation === environmentGeneration) {
+        environmentBusy = false; launchProfileBusy = false; renderEnvironment();
+      }
+    }
+  })());
+};
+const profileDialog = document.querySelector<HTMLDialogElement>("#environment-profile-dialog")!;
+const profileNameInput = document.querySelector<HTMLInputElement>("#environment-profile-name")!;
+document.querySelector<HTMLButtonElement>("#environment-profile-create")!.onclick = () => guardDraft(() => { void (async () => {
+  if (environmentBusy || !selectedProject || !selectedInstance) return;
+  const context = { projectId: selectedProject, instanceId: selectedInstance, generation: environmentGeneration };
+  const state = await invoke<{ configured: boolean; unlocked: boolean }>("vault_get_state").catch(() => undefined);
+  if (!state) { environmentError.textContent = "Could not check vault state."; environmentError.hidden = false; return; }
+  vaultUnlocked = state.unlocked;
+  if (!state.unlocked && !await unlock(state.configured, true)) return;
+  if (context.generation !== environmentGeneration || selectedProject !== context.projectId || selectedInstance !== context.instanceId) return;
+  profileDraftContext = context;
+  profileNameInput.value = "";
+  document.querySelector<HTMLElement>("#environment-profile-error")!.hidden = true;
+  profileDialog.showModal(); profileNameInput.focus();
+})(); });
+document.querySelector<HTMLButtonElement>("#environment-profile-cancel")!.onclick = () => {
+  if (!profileCreating) { profileDraftContext = undefined; profileDialog.close(); }
+};
+profileDialog.oncancel = event => {
+  event.preventDefault();
+  if (!profileCreating) { profileDraftContext = undefined; profileDialog.close(); }
+};
+document.querySelector<HTMLFormElement>("#environment-profile-form")!.onsubmit = async event => {
+  event.preventDefault();
+  const context = profileDraftContext;
+  if (!context || profileCreating) return;
+  const { projectId, instanceId, generation } = context;
+  const name = profileNameInput.value.trim();
+  if (!name || environmentBusy) return;
+  const submit = document.querySelector<HTMLButtonElement>("#environment-profile-submit")!;
+  const cancel = document.querySelector<HTMLButtonElement>("#environment-profile-cancel")!;
+  profileCreating = true;
+  submit.disabled = true;
+  cancel.disabled = true;
+  profileNameInput.disabled = true;
+  try {
+    await invoke("environment_profile_create", { projectId, instanceId, name });
+    profileDialog.close(); profileDraftContext = undefined;
+    if (generation === environmentGeneration && selectedProject === projectId && selectedInstance === instanceId) {
+      environmentTarget = { kind: "profile", name };
+      if (!environmentProfiles.some(profile => profile.toLocaleLowerCase() === name.toLocaleLowerCase())) environmentProfiles.push(name);
+      environmentReady = false; environment = [];
+      renderEnvironmentProfiles();
+    }
+    try {
+      const names = await invoke<string[]>("environment_profile_names", { projectId, instanceId });
+      if (generation === environmentGeneration && selectedProject === projectId && selectedInstance === instanceId) {
+        environmentProfiles = names;
+        environmentError.hidden = true;
+        renderEnvironmentProfiles();
+      }
+    } catch {
+      if (generation === environmentGeneration && selectedProject === projectId && selectedInstance === instanceId) {
+        environmentError.textContent = "Profile created, but the profile list could not be refreshed.";
+        environmentError.hidden = false;
+      }
+    }
+    if (generation === environmentGeneration && selectedProject === projectId && selectedInstance === instanceId) void loadEnvironment(false);
+  } catch {
+    if (generation === environmentGeneration && selectedProject === projectId && selectedInstance === instanceId) {
+      const error = document.querySelector<HTMLElement>("#environment-profile-error")!;
+      error.textContent = "Could not create profile. Check the name and vault state."; error.hidden = false;
+    }
+  } finally {
+    profileCreating = false;
+    submit.disabled = false; cancel.disabled = false; profileNameInput.disabled = false;
+  }
+};
 document.querySelectorAll<HTMLButtonElement>("#environment-lock").forEach(button => button.onclick = () => guardDraft(() => { void (async () => {
   if (environmentBusy || vaultBusy) return;
   clearEnvironment(); environmentBusy = true; renderEnvironment();
@@ -240,7 +392,11 @@ document.querySelector<HTMLButtonElement>("#environment-save")!.onclick = async 
   for (const button of dialog.querySelectorAll("button")) button.disabled = true;
   let next: (() => void) | undefined;
   try {
-    await invoke("instance_environment_save", { projectId, instanceId, changes });
+    if (environmentTarget.kind === "legacy") {
+      await invoke("instance_environment_save", { projectId, instanceId, changes });
+    } else {
+      await invoke("environment_profile_save", { projectId, instanceId, name: environmentTarget.name, changes });
+    }
     if (generation !== environmentGeneration) return;
     environment = environment.filter(row => !row.removed).map(row => ({ key: row.key, original: row.key }));
     environmentError.hidden = true;
@@ -273,6 +429,7 @@ function renderSettings(value: Settings, baseline = true) {
   settingsPanel.hidden = document.querySelector("#settings-tab")!.getAttribute("aria-selected") !== "true";
 }
 function guardDraft(next: () => void) {
+  if (profileCreating || profileDialog.open) return;
   if (settingsSaving || environmentBusy) return;
   if (!settingsDirty() && !environmentDirty()) { next(); return; }
   if (guardedAction) return;
@@ -455,18 +612,37 @@ function renderDetail(detail: Detail) {
       text("td", item.loopbackPort === null ? "—" : String(item.loopbackPort)),
       text("td", item.metrics?.cpuPercent == null ? "—" : `${item.metrics.cpuPercent.toFixed(1)}%`),
       text("td", item.metrics ? `${(item.metrics.workingSetBytes / 1048576).toFixed(1)} MiB` : "—"));
-    const actions = document.createElement("td"); const button = document.createElement("button");
-    button.className = "button button-secondary button-instance-action"; button.type = "button";
-    button.textContent = item.state === "running" || item.state === "starting" ? "Stop" : "Start";
-     button.disabled = detailBusy.has(item.id) || detailBulkBusy; button.setAttribute("aria-label", `${button.textContent} ${item.name}`);
-    button.onclick = async () => {
-      if (detailBusy.has(item.id)) return; detailBusy.add(item.id); renderDetail(detail);
+    const actions = document.createElement("td"), actionGroup = document.createElement("div");
+    actionGroup.className = "detail-actions";
+    const running = item.state === "running" || item.state === "starting";
+    const perform = async (action: "start" | "stop" | "restart") => {
+      if (detailBusy.has(item.id)) return;
+      detailBusy.add(item.id); renderDetail(detail);
       const generation = detailGeneration, selection = selectionGeneration;
-      try { if (button.textContent === "Stop") await invoke("instance_stop", { projectId: detail.id, instanceId: item.id }); else await launch("instance_start", { projectId: detail.id, instanceId: item.id }, () => selectedProject === detail.id && generation === detailGeneration && selection === selectionGeneration); }
-      catch { const error = document.querySelector<HTMLElement>("#detail-error")!; error.textContent = `Could not ${button.textContent!.toLowerCase()} ${item.name}.`; error.hidden = false; }
-      finally { detailBusy.delete(item.id); if (selectedProject === detail.id) void showDetail(detail.id); requestSnapshot(); }
+      try {
+        if (action === "stop") await invoke("instance_stop", { projectId: detail.id, instanceId: item.id });
+        else if (action === "restart") await invoke("instance_restart", { projectId: detail.id, instanceId: item.id });
+        else await launch("instance_start", { projectId: detail.id, instanceId: item.id }, () => selectedProject === detail.id && generation === detailGeneration && selection === selectionGeneration);
+      } catch {
+        const error = document.querySelector<HTMLElement>("#detail-error")!;
+        error.textContent = `Could not ${action} ${item.name}.`; error.hidden = false;
+      } finally { detailBusy.delete(item.id); if (selectedProject === detail.id) void showDetail(detail.id); requestSnapshot(); }
     };
-    actions.append(button); row.append(actions); body.append(row);
+    if (item.state === "running") {
+      const restart = document.createElement("button");
+      restart.className = "button button-secondary button-instance-action"; restart.type = "button"; restart.textContent = "Restart";
+      restart.disabled = detailBusy.has(item.id) || detailBulkBusy;
+      restart.setAttribute("aria-label", `Restart ${item.name}`);
+      restart.onclick = () => void perform("restart");
+      actionGroup.append(restart);
+    }
+    const button = document.createElement("button");
+    button.className = "button button-secondary button-instance-action"; button.type = "button";
+    button.textContent = running ? "Stop" : "Start";
+    button.disabled = detailBusy.has(item.id) || detailBulkBusy;
+    button.setAttribute("aria-label", `${button.textContent} ${item.name}`);
+    button.onclick = () => void perform(running ? "stop" : "start");
+    actionGroup.append(button); actions.append(actionGroup); row.append(actions); body.append(row);
   }
   table.append(thead, body); tableRegion.replaceChildren(table);
   if (focused) Array.from(tableRegion.querySelectorAll("button")).find(button =>
@@ -530,6 +706,21 @@ let addOpener: HTMLElement | null = null;
 let dropGeneration = 0;
 let draftGeneration = 0, draftEdited = false;
 let addInstanceProject: string | undefined;
+const dependencySetupDialog = document.querySelector<HTMLDialogElement>("#dependency-setup-dialog")!;
+const dependencySetupList = document.querySelector<HTMLOListElement>("#dependency-setup-steps")!;
+const dependencySetupProgress = document.querySelector<HTMLElement>("#dependency-setup-progress")!;
+const dependencySetupError = document.querySelector<HTMLElement>("#dependency-setup-error")!;
+const dependencySetupResults = document.querySelector<HTMLElement>("#dependency-setup-results")!;
+const dependencySetupInstallButton = document.querySelector<HTMLButtonElement>("#dependency-setup-install")!;
+const dependencySetupSaveButton = document.querySelector<HTMLButtonElement>("#dependency-setup-save")!;
+const dependencySetupRetryButton = document.querySelector<HTMLButtonElement>("#dependency-setup-retry")!;
+const dependencySetupDoneButton = document.querySelector<HTMLButtonElement>("#dependency-setup-done")!;
+const dependencySetupBackButton = document.querySelector<HTMLButtonElement>("#dependency-setup-back")!;
+let dependencySetupDraft: ProjectDraft | undefined;
+let dependencySetupSteps: DependencySetupStep[] = [];
+let dependencySetupFailed: DependencySetupStep[] = [];
+let dependencySetupOutcomes: DependencySetupOutcome[] = [];
+let dependencySetupSaved = false, dependencySetupBusy = false;
 const folderCard = document.querySelector<HTMLElement>("#folder-card")!;
 const isInsideFolderCard = (position: { x: number; y: number }) => {
   const rect = folderCard.getBoundingClientRect(), scale = window.devicePixelRatio || 1;
@@ -1026,6 +1217,135 @@ customButton.onclick = () => {
   draft.instances.push({ name: "Custom instance", workingDir: draft.folder, executable: "", args: [], stack: "unknown", selected: true, commandText: "" });
   renderDraft(); setupCards.querySelector<HTMLInputElement>(`input[aria-label="Instance ${draft.instances.length} name"]`)?.focus();
 };
+function applyAddFailure(reason: unknown) {
+  const value = typeof reason === "object" && reason !== null ? reason as { fields?: Record<string, string>; message?: string } : {};
+  draftFields = value.fields ?? {};
+  if (addInstanceProject && draft) {
+    const index = draft.instances.findIndex(item => item.selected);
+    for (const key of ["name", "folder", "command"]) if (draftFields[key]) { draftFields[`${index}.${key}`] = draftFields[key]; delete draftFields[key]; }
+  }
+  const summary = draftFields.folder ?? draftFields.instances;
+  if (summary) { addError.textContent = summary; addError.hidden = false; }
+  else if (!Object.keys(draftFields).length) { addError.textContent = value.message ?? "Could not save. Your changes are still here; try again."; addError.hidden = false; }
+  renderDraft();
+  const first = Object.keys(draftFields)[0];
+  if (first) setupCards.querySelector<HTMLInputElement>(`[aria-label="${CSS.escape(first.endsWith(".name") ? `Instance ${Number(first.split(".")[0]) + 1} name` : first.endsWith(".folder") ? `Instance ${Number(first.split(".")[0]) + 1} working directory` : `Instance ${Number(first.split(".")[0]) + 1} command`)}"]`)?.focus();
+}
+function renderDependencySetup() {
+  dependencySetupList.replaceChildren();
+  for (const step of dependencySetupSteps) {
+    const item = document.createElement("li"); item.className = "dependency-setup-step";
+    const command = [step.executable, ...step.args].map(part => /\s/.test(part) || part.includes('"') ? `"${part.replaceAll('"', '"""')}"` : part).join(" ");
+    item.append(text("code", command), text("small", `Working folder: ${step.workingDir}`), text("small", step.mayCreateLockfile ? "A lockfile may be created." : "Existing lockfile will be used."));
+    dependencySetupList.append(item);
+  }
+}
+function renderDependencySetupResults(outcomes: DependencySetupOutcome[]) {
+  dependencySetupResults.replaceChildren();
+  for (const outcome of outcomes) {
+    const item = text("div", `${outcome.succeeded ? "Installed" : "Failed"}: ${outcome.step.executable} ${outcome.step.args.join(" ")}`, "dependency-setup-result");
+    item.dataset.success = String(outcome.succeeded);
+    dependencySetupResults.append(item);
+  }
+}
+function sameDependencyStep(left: DependencySetupStep, right: DependencySetupStep) {
+  return left.workingDir === right.workingDir && left.executable === right.executable
+    && left.mayCreateLockfile === right.mayCreateLockfile && left.args.length === right.args.length
+    && left.args.every((arg, index) => arg === right.args[index]);
+}
+function finishDependencySetupDialog() {
+  if (dependencySetupDialog.open) dependencySetupDialog.close();
+  dependencySetupDraft = undefined; dependencySetupSteps = []; dependencySetupFailed = []; dependencySetupOutcomes = [];
+  dependencySetupSaved = false; dependencySetupBusy = false;
+}
+function backFromDependencySetup() {
+  if (dependencySetupBusy) return;
+  finishDependencySetupDialog();
+  save.focus();
+}
+async function savePendingProject(): Promise<string> {
+  if (!dependencySetupDraft) throw new Error("missing draft");
+  return invoke<string>("project_add", { draft: dependencySetupDraft });
+}
+async function runDependencySetup(steps: DependencySetupStep[], saveFirst: boolean) {
+  const pending = dependencySetupDraft;
+  if (!pending || dependencySetupBusy) return;
+  dependencySetupBusy = true;
+  for (const button of dependencySetupDialog.querySelectorAll<HTMLButtonElement>("button")) button.disabled = true;
+  dependencySetupError.hidden = true;
+  try {
+    if (saveFirst && !dependencySetupSaved) {
+      saving = true; updateAddControls();
+      const projectId = await savePendingProject();
+      dependencySetupSaved = true;
+      saving = false; leaveAdd(); requestSnapshot();
+    }
+    for (let index = 0; index < steps.length; index++) {
+      const step = steps[index]!;
+      dependencySetupProgress.textContent = `Installing ${index + 1} of ${steps.length}: ${step.executable} ${step.args.join(" ")}`;
+      dependencySetupProgress.hidden = false;
+      const result = await invoke<DependencySetupOutcome[]>("dependency_setup_install", { draft: pending, steps: [step] });
+      for (const outcome of result) {
+        const existing = dependencySetupOutcomes.findIndex(item => sameDependencyStep(item.step, outcome.step));
+        if (existing < 0) dependencySetupOutcomes.push(outcome);
+        else dependencySetupOutcomes[existing] = outcome;
+      }
+      dependencySetupFailed = dependencySetupOutcomes.filter(outcome => !outcome.succeeded).map(outcome => outcome.step);
+      renderDependencySetupResults(dependencySetupOutcomes);
+    }
+    dependencySetupProgress.textContent = dependencySetupFailed.length
+      ? `Project saved. ${dependencySetupFailed.length} setup step${dependencySetupFailed.length === 1 ? "" : "s"} failed.`
+      : "Dependencies installed successfully. Project saved.";
+    dependencySetupRetryButton.hidden = dependencySetupFailed.length === 0;
+    dependencySetupDoneButton.hidden = false;
+    dependencySetupInstallButton.hidden = true;
+    dependencySetupSaveButton.hidden = true;
+    dependencySetupBackButton.hidden = true;
+    dependencySetupDoneButton.focus();
+  } catch (reason) {
+    if (!dependencySetupSaved && saveFirst) {
+      saving = false;
+      dependencySetupDialog.close();
+      applyAddFailure(reason);
+      return;
+    }
+    dependencySetupError.textContent = "Dependency setup could not continue. Project metadata may have changed; review it before retrying.";
+    dependencySetupError.hidden = false;
+    dependencySetupDoneButton.hidden = false;
+    dependencySetupDoneButton.focus();
+  } finally {
+    dependencySetupBusy = false;
+    saving = false;
+    for (const button of dependencySetupDialog.querySelectorAll<HTMLButtonElement>("button")) button.disabled = false;
+    if (!addPage.hidden) updateAddControls();
+  }
+}
+dependencySetupInstallButton.onclick = () => void runDependencySetup(dependencySetupSteps, true);
+dependencySetupSaveButton.onclick = async () => {
+  if (!dependencySetupDraft || dependencySetupBusy) return;
+  dependencySetupBusy = true;
+  dependencySetupSaveButton.disabled = true;
+  try {
+    saving = true; updateAddControls();
+    await savePendingProject();
+    saving = false; leaveAdd(); requestSnapshot();
+    finishDependencySetupDialog();
+  } catch (reason) {
+    saving = false;
+    dependencySetupDialog.close();
+    applyAddFailure(reason);
+  } finally {
+    dependencySetupBusy = false;
+    if (!addPage.hidden) updateAddControls();
+  }
+};
+dependencySetupRetryButton.onclick = () => void runDependencySetup(dependencySetupFailed, false);
+dependencySetupDoneButton.onclick = () => { finishDependencySetupDialog(); requestSnapshot(); };
+dependencySetupBackButton.onclick = backFromDependencySetup;
+dependencySetupDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  backFromDependencySetup();
+});
 save.onclick = async () => {
   if (!draft || saving || picking) return;
   dropGeneration++; draftGeneration++;
@@ -1037,25 +1357,38 @@ save.onclick = async () => {
     const rows = draft.instances.map(({ commandText: _text, ...item }) => ({ ...item, editedCommand: commandText(item) === _text ? null : _text }));
     const index = rows.findIndex(item => item.selected);
     if (projectId && index < 0) throw { fields: { instances: "Select an instance." } };
-    const id = projectId ? await invoke<string>("project_instance_add", { projectId, draft: rows[index] }) : await invoke<string>("project_add", { draft: { folder: draft.folder, instances: rows } });
+    const projectDraft = { folder: draft.folder, instances: rows };
+    if (!projectId) {
+      const steps = await invoke<DependencySetupStep[]>("dependency_setup_preview", { draft: projectDraft });
+      if (draft !== savedDraft || draftGeneration !== saveGeneration || addPage.hidden) return;
+      if (steps.length) {
+        dependencySetupDraft = projectDraft;
+        dependencySetupSteps = steps;
+        dependencySetupFailed = [];
+        dependencySetupOutcomes = [];
+        dependencySetupSaved = false;
+        dependencySetupProgress.hidden = true;
+        dependencySetupError.hidden = true;
+        dependencySetupResults.replaceChildren();
+        dependencySetupInstallButton.hidden = false;
+        dependencySetupSaveButton.hidden = false;
+        dependencySetupRetryButton.hidden = true;
+        dependencySetupDoneButton.hidden = true;
+        dependencySetupBackButton.hidden = false;
+        renderDependencySetup();
+        dependencySetupDialog.showModal();
+        dependencySetupInstallButton.focus();
+        return;
+      }
+    }
+    const id = projectId ? await invoke<string>("project_instance_add", { projectId, draft: rows[index] }) : await invoke<string>("project_add", { draft: projectDraft });
     if (draft !== savedDraft || draftGeneration !== saveGeneration) return;
     saving = false; search.value = ""; leaveAdd(); requestSnapshot();
     if (projectId) { selectInstance(id); void showDetail(projectId); }
   } catch (reason) {
     if (draft !== savedDraft || draftGeneration !== saveGeneration || addPage.hidden) return;
-    const value = typeof reason === "object" && reason !== null ? reason as { fields?: Record<string, string>; message?: string } : {};
-    draftFields = value.fields ?? {};
-    if (addInstanceProject) {
-      const index = draft.instances.findIndex(item => item.selected);
-      for (const key of ["name", "folder", "command"]) if (draftFields[key]) { draftFields[`${index}.${key}`] = draftFields[key]; delete draftFields[key]; }
-    }
-    const summary = draftFields.folder ?? draftFields.instances;
-    if (summary) { addError.textContent = summary; addError.hidden = false; }
-    else if (!Object.keys(draftFields).length) { addError.textContent = value.message ?? "Could not save. Your changes are still here; try again."; addError.hidden = false; }
+    applyAddFailure(reason);
     saving = false;
-    renderDraft();
-    const first = Object.keys(draftFields)[0];
-    if (first) setupCards.querySelector<HTMLInputElement>(`[aria-label="${CSS.escape(first.endsWith(".name") ? `Instance ${Number(first.split(".")[0]) + 1} name` : first.endsWith(".folder") ? `Instance ${Number(first.split(".")[0]) + 1} working directory` : `Instance ${Number(first.split(".")[0]) + 1} command`)}"]`)?.focus();
   } finally {
     saving = false;
     if (!addPage.hidden) updateAddControls();
