@@ -344,6 +344,21 @@ async fn environment_migration_sources(
 }
 
 #[tauri::command]
+async fn instance_environment_legacy_migrate(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.instance_environment_legacy_migrate(&project_id, &instance_id, &name)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
 async fn environment_file_save(
     project_id: String,
     instance_id: String,
@@ -1191,6 +1206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             environment_file_save,
             environment_file_migrate,
             environment_migration_sources,
+            instance_environment_legacy_migrate,
             environment_profile_save,
             instance_environment_profile,
             instance_environment_profile_select,

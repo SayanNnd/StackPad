@@ -345,3 +345,177 @@ fn default_profile_lists_file_keys_masked_reveals_only_on_request_and_never_chan
         "opening and revealing Default must leave .env unchanged"
     );
 }
+
+#[test]
+fn legacy_instance_overrides_migrate_to_a_new_encrypted_profile_for_only_that_instance_folder() {
+    let temp = TempDir::new();
+    let project_root = temp.0.join("project");
+    let first_folder = project_root.join("apps").join("web");
+    let first_folder_env = first_folder.join(".env");
+    let other_folder = project_root.join("apps").join("worker");
+    for folder in [&first_folder, &other_folder] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let store_path = temp.0.join("projects.json");
+    let mut store = ProjectStore::open(store_path.clone());
+    store
+        .add_metadata(&project(
+            "migration",
+            project_root.clone(),
+            vec![
+                instance("first", first_folder.clone()),
+                instance("same-folder", first_folder.clone()),
+                instance("other-folder", other_folder),
+            ],
+        ))
+        .unwrap();
+    drop(store);
+    let state = AppState::open(store_path.clone());
+    state
+        .vault_unlock("synthetic migration passphrase".into())
+        .unwrap();
+    state
+        .instance_environment_save(
+            "migration",
+            "first",
+            &[EnvironmentChange::Set {
+                key: "LEGACY_TOKEN".into(),
+                value: "synthetic-legacy-value".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .instance_environment_save(
+            "migration",
+            "same-folder",
+            &[EnvironmentChange::Set {
+                key: "PEER_TOKEN".into(),
+                value: "synthetic-peer-legacy-value".into(),
+            }],
+        )
+        .unwrap();
+
+    state
+        .instance_environment_legacy_migrate("migration", "first", "Recovered")
+        .unwrap();
+
+    assert_eq!(
+        state
+            .environment_profile_reveal("migration", "first", "Recovered", "LEGACY_TOKEN")
+            .unwrap(),
+        "synthetic-legacy-value"
+    );
+    assert_eq!(
+        state
+            .environment_profile_reveal("migration", "same-folder", "Recovered", "LEGACY_TOKEN")
+            .unwrap(),
+        "synthetic-legacy-value",
+        "recovered profile is visible to peers sharing the working folder"
+    );
+    assert!(
+        state
+            .instance_environment_reveal("migration", "first", "LEGACY_TOKEN")
+            .is_err(),
+        "successful migration clears only the selected instance's legacy values"
+    );
+    assert_eq!(
+        state
+            .instance_environment_reveal("migration", "same-folder", "PEER_TOKEN")
+            .unwrap(),
+        "synthetic-peer-legacy-value",
+        "peer legacy values remain untouched"
+    );
+    assert!(
+        state
+            .environment_profile_names("migration", "other-folder")
+            .unwrap()
+            .iter()
+            .all(|name| name != "Recovered"),
+        "legacy values must not migrate to another folder"
+    );
+    assert_eq!(
+        state
+            .instance_environment_profile("migration", "first")
+            .unwrap(),
+        Some("Default".into()),
+        "migration must not change the launch selection"
+    );
+    assert_eq!(
+        state
+            .instance_environment_profile("migration", "same-folder")
+            .unwrap(),
+        Some("Default".into()),
+        "sharing recovered profile must not change peer launch selection"
+    );
+    assert!(
+        !first_folder_env.exists(),
+        "migration must not create or edit .env"
+    );
+    assert!(
+        !fs::read_to_string(store_path)
+            .unwrap()
+            .contains("synthetic-legacy-value"),
+        "migrated values must remain encrypted"
+    );
+    assert!(
+        !state
+            .environment_profile_keys("migration", "first", "Default")
+            .unwrap()
+            .contains(&"LEGACY_TOKEN".to_owned()),
+        "migration must leave Default untouched"
+    );
+}
+
+#[test]
+fn failed_legacy_profile_migration_preserves_source_values() {
+    let temp = TempDir::new();
+    let working = temp.0.join("working");
+    fs::create_dir(&working).unwrap();
+    let store_path = temp.0.join("projects.json");
+    let mut store = ProjectStore::open(store_path.clone());
+    store
+        .add_metadata(&project(
+            "migration",
+            temp.0.clone(),
+            vec![instance("server", working)],
+        ))
+        .unwrap();
+    drop(store);
+    let state = AppState::open(store_path);
+    state
+        .vault_unlock("synthetic migration passphrase".into())
+        .unwrap();
+    state
+        .instance_environment_save(
+            "migration",
+            "server",
+            &[EnvironmentChange::Set {
+                key: "LEGACY_TOKEN".into(),
+                value: "synthetic-legacy-value".into(),
+            }],
+        )
+        .unwrap();
+    state
+        .environment_profile_create("migration", "server", "Already exists")
+        .unwrap();
+
+    assert!(
+        state
+            .instance_environment_legacy_migrate("migration", "server", "Already exists")
+            .is_err(),
+        "an existing profile name must be rejected"
+    );
+    assert!(
+        state
+            .instance_environment_legacy_migrate("migration", "server", "  ")
+            .is_err(),
+        "an invalid profile name must be rejected"
+    );
+    assert_eq!(
+        state
+            .instance_environment_reveal("migration", "server", "LEGACY_TOKEN")
+            .unwrap(),
+        "synthetic-legacy-value",
+        "rejected migrations must leave the legacy source intact"
+    );
+}

@@ -116,8 +116,7 @@ const settingsDirty = () => !!settings && JSON.stringify(settingsDraft()) !== JS
 type EnvironmentRow = { key: string; original?: string; value?: string; revealed?: string; removed?: boolean; revealGeneration?: number; example?: boolean; placeholder?: string };
 type EnvironmentFileChange = { type: "set"; key: string; value: string } | { type: "remove"; key: string };
 let environment: EnvironmentRow[] = [], environmentGeneration = 0, environmentBusy = false, environmentReady = false, vaultUnlocked: boolean | undefined;
-type EnvironmentTarget = { kind: "legacy" } | { kind: "profile"; name: string };
-const legacyEnvironmentTarget = (): EnvironmentTarget => ({ kind: "legacy" });
+type EnvironmentTarget = { kind: "profile"; name: string };
 const defaultEnvironmentTarget = (): EnvironmentTarget => ({ kind: "profile", name: "Default" });
 let environmentTarget: EnvironmentTarget = defaultEnvironmentTarget(), environmentProfiles: string[] = [];
 let environmentFileBacked = false, environmentHasFile = false, environmentGitTracking: EnvironmentExample["gitTracking"] = "unknown";
@@ -125,17 +124,18 @@ let environmentFilePreview: EnvironmentFilePreview | undefined;
 let environmentValidationError = false;
 type PendingEnvironmentFileSave =
   | { kind: "saved"; projectId: string; instanceId: string; generation: number; revision: string; intent: "create" | "edit"; changes: EnvironmentFileChange[] }
-  | { kind: "migration"; projectId: string; instanceId: string; generation: number; revision: string; source: "encrypted_default" | "legacy_overrides" }
+  | { kind: "migration"; projectId: string; instanceId: string; generation: number; revision: string; source: "encrypted_default" }
   | { kind: "draft"; root: string; workingDir: string; instance: DraftInstance; state: DraftEnvironment; generation: number; revision: string; intent: "create" | "edit"; changes: EnvironmentFileChange[] };
 let pendingEnvironmentFileSave: PendingEnvironmentFileSave | undefined;
 let profileCreating = false, profileDraftContext: { projectId: string; instanceId: string; generation: number } | undefined;
+let legacyRecoveryContext: { projectId: string; instanceId: string; generation: number } | undefined;
 let launchProfile: string | null = null, launchProfileBusy = false;
 const environmentPanel = document.querySelector<HTMLElement>("#environment-panel")!;
 const environmentError = document.querySelector<HTMLElement>("#environment-error")!;
 const environmentDirty = () => environment.some(row => row.example ? row.value !== undefined : row.original === undefined || row.removed || row.value !== undefined);
 const environmentProfile = document.querySelector<HTMLSelectElement>("#environment-profile")!;
 const launchProfileControl = document.querySelector<HTMLSelectElement>("#launch-profile")!;
-const clearEnvironment = () => { if (environmentUnlock && unlockResolve) finishUnlock(false); document.querySelector<HTMLDialogElement>("#environment-profile-dialog")?.close(); document.querySelector<HTMLDialogElement>("#environment-file-save-dialog")?.close(); pendingEnvironmentFileSave = undefined; profileDraftContext = undefined; ++environmentGeneration; environmentBusy = false; launchProfileBusy = false; launchProfile = null; launchProfileControl.replaceChildren(); environmentReady = false; vaultUnlocked = undefined; environment = []; environmentTarget = defaultEnvironmentTarget(); environmentProfiles = []; environmentFileBacked = false; environmentHasFile = false; environmentFilePreview = undefined; environmentValidationError = false; environmentGitTracking = "unknown"; environmentProfile.replaceChildren(); document.querySelector("#environment-rows")!.replaceChildren(); environmentError.hidden = true; renderEnvironmentFileNotice(); };
+const clearEnvironment = () => { if (environmentUnlock && unlockResolve) finishUnlock(false); document.querySelector<HTMLDialogElement>("#environment-profile-dialog")?.close(); document.querySelector<HTMLDialogElement>("#environment-file-save-dialog")?.close(); document.querySelector<HTMLDialogElement>("#legacy-recovery-dialog")?.close(); pendingEnvironmentFileSave = undefined; profileDraftContext = undefined; legacyRecoveryContext = undefined; ++environmentGeneration; environmentBusy = false; launchProfileBusy = false; launchProfile = null; launchProfileControl.replaceChildren(); environmentReady = false; vaultUnlocked = undefined; environment = []; environmentTarget = defaultEnvironmentTarget(); environmentProfiles = []; environmentFileBacked = false; environmentHasFile = false; environmentFilePreview = undefined; environmentValidationError = false; environmentGitTracking = "unknown"; environmentProfile.replaceChildren(); document.querySelector("#environment-rows")!.replaceChildren(); environmentError.hidden = true; renderEnvironmentFileNotice(); };
 const vaultDialog = document.querySelector<HTMLDialogElement>("#vault-dialog")!;
 const vaultHome = vaultDialog.parentElement!;
 const environmentContent = document.querySelector<HTMLElement>("#environment-content")!;
@@ -193,20 +193,14 @@ async function launch(command: string, args: Record<string, string>, current: ()
 }
 function renderEnvironmentProfiles() {
   environmentProfile.replaceChildren(...[
-    new Option("Legacy instance overrides", "legacy"),
     ...environmentProfiles.map(name => new Option(name === "Default" ? "Default (.env)" : name, `profile:${encodeURIComponent(name)}`))
   ]);
-  environmentProfile.value = environmentTarget.kind === "legacy"
-    ? "legacy"
-    : `profile:${encodeURIComponent(environmentTarget.name)}`;
+  environmentProfile.value = `profile:${encodeURIComponent(environmentTarget.name)}`;
   environmentProfile.disabled = environmentBusy;
   launchProfileControl.replaceChildren(...[
-    new Option("Legacy overrides", "legacy"),
     ...environmentProfiles.map(name => new Option(name, `profile:${encodeURIComponent(name)}`))
   ]);
-  launchProfileControl.value = launchProfile === null
-    ? "legacy"
-    : `profile:${encodeURIComponent(launchProfile)}`;
+  launchProfileControl.value = `profile:${encodeURIComponent(launchProfile ?? "Default")}`;
   launchProfileControl.disabled = environmentBusy || launchProfileBusy;
   document.querySelector<HTMLButtonElement>("#environment-profile-create")!.disabled = environmentBusy || profileCreating || !vaultUnlocked;
 }
@@ -219,19 +213,20 @@ function renderEnvironmentFileNotice(tracking: EnvironmentExample["gitTracking"]
       ? "Git does not track this .env file. Its values are plaintext and outside vault protection."
       : "Git tracking could not be verified. This .env file is plaintext and outside vault protection.";
 }
+let recoveredLegacyContext: { projectId: string; instanceId: string; name: string } | undefined;
 async function refreshEnvironmentMigrations(projectId: string, instanceId: string, generation: number) {
   if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId) return;
   const area = document.querySelector<HTMLElement>("#environment-migrations")!;
   const defaultButton = document.querySelector<HTMLButtonElement>("#migrate-default")!;
-  const legacyButton = document.querySelector<HTMLButtonElement>("#migrate-legacy")!;
+    const legacyButton = document.querySelector<HTMLButtonElement>("#migrate-legacy")!;
   defaultButton.hidden = legacyButton.hidden = true;
-  if (!environmentFilePreview || environmentTarget.kind === "profile" && environmentTarget.name !== "Default") { area.hidden = true; return; }
+  defaultButton.hidden = true;
   try {
     const sources = await invoke<{ encryptedDefault: boolean; legacyOverrides: boolean }>("environment_migration_sources", { projectId, instanceId });
     if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId) return;
-    defaultButton.hidden = !sources.encryptedDefault;
-    legacyButton.hidden = !sources.legacyOverrides;
-    area.hidden = !sources.encryptedDefault && !sources.legacyOverrides;
+    defaultButton.hidden = !sources.encryptedDefault || !environmentFilePreview || environmentTarget.kind !== "profile" || environmentTarget.name !== "Default";
+    legacyButton.hidden = !sources.legacyOverrides || recoveredLegacyContext?.projectId === projectId && recoveredLegacyContext.instanceId === instanceId;
+    area.hidden = defaultButton.hidden && legacyButton.hidden;
   } catch {
     area.hidden = true;
   }
@@ -254,9 +249,7 @@ function renderEnvironment() {
       if (!projectId || !instanceId || !row.original || revealPending) return;
       const current = () => generation === environmentGeneration && target === environmentTarget && rowGeneration === (row.revealGeneration ?? 0) && environment.includes(row) && !row.removed && wrapper.isConnected;
       revealPending = true; reveal.setAttribute("aria-busy", "true");
-        try { const result = target.kind === "legacy"
-          ? await invoke<string>("instance_environment_reveal", { projectId, instanceId, key: row.original })
-          : environmentFileBacked
+        try { const result = environmentFileBacked
             ? await invoke<string>("default_environment_reveal", { projectId, instanceId, key: row.original })
             : await invoke<string>("environment_profile_reveal", { projectId, instanceId, name: target.name, key: row.original });
          if (current()) { row.revealed = result; value.value = result; value.type = "text"; reveal.setAttribute("aria-label", `Hide variable ${index + 1}`); } }
@@ -306,20 +299,18 @@ async function loadEnvironment(prompt = true) {
     environmentError.hidden = true;
     environmentBusy = false;
     renderEnvironmentProfiles();
+    void refreshEnvironmentMigrations(projectId, instanceId, generation);
     if (!environmentFileBacked && !state?.unlocked && (!prompt || !await unlock(state?.configured, true))) return;
     if (generation !== environmentGeneration) return;
     if (!environmentFileBacked) vaultUnlocked = true;
     environmentBusy = true; renderEnvironment();
-    const keys = target.kind === "legacy"
-      ? await invoke<string[]>("instance_environment_list", { projectId, instanceId })
-      : environmentFileBacked
-        ? await invoke<string[]>("default_environment_keys", { projectId, instanceId })
-        : await invoke<string[]>("environment_profile_keys", { projectId, instanceId, name: target.name });
+    const keys = environmentFileBacked
+      ? await invoke<string[]>("default_environment_keys", { projectId, instanceId })
+      : await invoke<string[]>("environment_profile_keys", { projectId, instanceId, name: target.name });
     if (generation === environmentGeneration) {
       environment = keys.map(key => ({ key, original: key }));
       if (environmentFileBacked) environment.push(...detailExampleEntries.filter(entry => !keys.some(key => key.toLocaleLowerCase() === entry.key.toLocaleLowerCase())).map(entry => ({ key: entry.key, example: true, placeholder: entry.placeholder })));
       environmentReady = true;
-      void refreshEnvironmentMigrations(projectId, instanceId, generation);
     }
   } catch { if (generation === environmentGeneration) { environmentError.textContent = "Could not load environment."; environmentError.hidden = false; } }
   finally { if (generation === environmentGeneration) { environmentBusy = false; renderEnvironment(); } }
@@ -328,12 +319,8 @@ document.querySelector<HTMLButtonElement>("#environment-add")!.onclick = () => {
 document.querySelector<HTMLButtonElement>("#environment-unlock")!.onclick = () => void loadEnvironment();
 environmentProfile.onchange = () => {
   const value = environmentProfile.value;
-  environmentProfile.value = environmentTarget.kind === "legacy"
-    ? "legacy"
-    : `profile:${encodeURIComponent(environmentTarget.name)}`;
-  const target: EnvironmentTarget = value === "legacy"
-    ? legacyEnvironmentTarget()
-    : { kind: "profile", name: decodeURIComponent(value.slice("profile:".length)) };
+  environmentProfile.value = `profile:${encodeURIComponent(environmentTarget.name)}`;
+  const target: EnvironmentTarget = { kind: "profile", name: decodeURIComponent(value.slice("profile:".length)) };
   guardDraft(() => {
     environmentTarget = target;
     environmentFileBacked = false;
@@ -345,10 +332,8 @@ environmentProfile.onchange = () => {
 };
 launchProfileControl.onchange = () => {
   const value = launchProfileControl.value;
-  launchProfileControl.value = launchProfile === null
-    ? "legacy"
-    : `profile:${encodeURIComponent(launchProfile)}`;
-  const next = value === "legacy" ? null : decodeURIComponent(value.slice("profile:".length));
+  launchProfileControl.value = `profile:${encodeURIComponent(launchProfile ?? "Default")}`;
+  const next = decodeURIComponent(value.slice("profile:".length));
   guardDraft(() => void (async () => {
     const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
     if (!projectId || !instanceId) return;
@@ -478,7 +463,7 @@ const environmentFileCancel = document.querySelector<HTMLButtonElement>("#enviro
 const dismissEnvironmentFileSave = () => { pendingEnvironmentFileSave = undefined; environmentFileSaveDialog.close(); document.querySelector<HTMLElement>("#environment-file-save-title")!.textContent = "Write plaintext environment file?"; };
 environmentFileCancel.onclick = dismissEnvironmentFileSave;
 environmentFileSaveDialog.oncancel = event => { event.preventDefault(); dismissEnvironmentFileSave(); };
-async function requestEnvironmentMigration(source: "encrypted_default" | "legacy_overrides") {
+async function requestEnvironmentMigration(source: "encrypted_default") {
   const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
   if (!projectId || !instanceId || !environmentFilePreview || environmentBusy) return;
   const revision = environmentFilePreview.revision;
@@ -486,9 +471,7 @@ async function requestEnvironmentMigration(source: "encrypted_default" | "legacy
     const state = await invoke<{ configured: boolean; unlocked: boolean }>("vault_get_state");
     if (!state.unlocked && !await unlock(state.configured, true)) return;
     if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId) return;
-    const keys = source === "encrypted_default"
-      ? await invoke<string[]>("environment_profile_keys", { projectId, instanceId, name: "Default" })
-      : await invoke<string[]>("instance_environment_list", { projectId, instanceId });
+    const keys = await invoke<string[]>("environment_profile_keys", { projectId, instanceId, name: "Default" });
     if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId || environmentFilePreview?.revision !== revision) return;
     if (!keys.length) { await loadEnvironment(false); return; }
     pendingEnvironmentFileSave = { kind: "migration", projectId, instanceId, generation, revision, source };
@@ -504,7 +487,82 @@ async function requestEnvironmentMigration(source: "encrypted_default" | "legacy
   }
 }
 document.querySelector<HTMLButtonElement>("#migrate-default")!.onclick = () => void requestEnvironmentMigration("encrypted_default");
-document.querySelector<HTMLButtonElement>("#migrate-legacy")!.onclick = () => void requestEnvironmentMigration("legacy_overrides");
+document.querySelector<HTMLButtonElement>("#migrate-legacy")!.onclick = () => guardDraft(() => void openLegacyRecovery());
+const legacyRecoveryDialog = document.querySelector<HTMLDialogElement>("#legacy-recovery-dialog")!;
+const legacyRecoveryName = document.querySelector<HTMLInputElement>("#legacy-recovery-name")!;
+async function openLegacyRecovery() {
+  const projectId = selectedProject, instanceId = selectedInstance, generation = environmentGeneration;
+  if (!projectId || !instanceId || environmentBusy) return;
+  try {
+    const state = await invoke<{ configured: boolean; unlocked: boolean }>("vault_get_state");
+    if (!state.unlocked && !await unlock(state.configured, true)) return;
+    if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId) return;
+    const sources = await invoke<{ legacyOverrides: boolean }>("environment_migration_sources", { projectId, instanceId });
+    if (generation !== environmentGeneration || selectedProject !== projectId || selectedInstance !== instanceId || !sources.legacyOverrides) return;
+    legacyRecoveryContext = { projectId, instanceId, generation };
+    legacyRecoveryName.value = "";
+    document.querySelector<HTMLElement>("#legacy-recovery-error")!.hidden = true;
+    legacyRecoveryDialog.showModal();
+    legacyRecoveryName.focus();
+  } catch {
+    if (generation === environmentGeneration) {
+      environmentError.textContent = "Could not prepare recovery. Legacy values remain unchanged.";
+      environmentError.hidden = false;
+    }
+  }
+}
+document.querySelector<HTMLButtonElement>("#legacy-recovery-cancel")!.onclick = () => {
+  if (legacyRecoverySubmitting) return;
+  legacyRecoveryContext = undefined;
+  legacyRecoveryDialog.close();
+};
+let legacyRecoverySubmitting = false;
+legacyRecoveryDialog.oncancel = event => { event.preventDefault(); if (!legacyRecoverySubmitting) { legacyRecoveryContext = undefined; legacyRecoveryDialog.close(); } };
+document.querySelector<HTMLFormElement>("#legacy-recovery-form")!.onsubmit = async event => {
+  event.preventDefault();
+  const context = legacyRecoveryContext;
+  const name = legacyRecoveryName.value.trim();
+  if (!context || !name || environmentBusy) return;
+  const submit = document.querySelector<HTMLButtonElement>("#legacy-recovery-submit")!;
+  const cancel = document.querySelector<HTMLButtonElement>("#legacy-recovery-cancel")!;
+  if (context.generation !== environmentGeneration || context.projectId !== selectedProject || context.instanceId !== selectedInstance) return;
+  legacyRecoverySubmitting = true;
+  environmentBusy = true;
+  renderEnvironment();
+  submit.disabled = true;
+  cancel.disabled = true;
+  legacyRecoveryName.disabled = true;
+  try {
+    await invoke("instance_environment_legacy_migrate", { projectId: context.projectId, instanceId: context.instanceId, name });
+    legacyRecoveryDialog.close();
+    legacyRecoveryContext = undefined;
+    if (context.generation === environmentGeneration && context.projectId === selectedProject && context.instanceId === selectedInstance) {
+      environmentTarget = { kind: "profile", name };
+      recoveredLegacyContext = { projectId: context.projectId, instanceId: context.instanceId, name };
+      if (!environmentProfiles.some(profile => profile.toLocaleLowerCase() === name.toLocaleLowerCase())) environmentProfiles.push(name);
+      renderEnvironmentProfiles();
+      environmentReady = false; environment = [];
+      try {
+        const names = await invoke<string[]>("environment_profile_names", { projectId: context.projectId, instanceId: context.instanceId });
+        if (context.generation !== environmentGeneration || context.projectId !== selectedProject || context.instanceId !== selectedInstance) return;
+        environmentProfiles = names.some(profile => profile.toLocaleLowerCase() === name.toLocaleLowerCase()) ? names : [...names, name];
+        renderEnvironmentProfiles();
+        await loadEnvironment(false);
+      } catch {
+        if (context.generation === environmentGeneration) {
+          environmentError.textContent = "Values recovered, but the profile list could not be refreshed.";
+          environmentError.hidden = false;
+        }
+      }
+    }
+  } catch {
+    if (context.generation === environmentGeneration && context.projectId === selectedProject && context.instanceId === selectedInstance) {
+      const error = document.querySelector<HTMLElement>("#legacy-recovery-error")!;
+      error.textContent = "Could not recover legacy values. They remain unchanged.";
+      error.hidden = false;
+    }
+  } finally { legacyRecoverySubmitting = false; submit.disabled = false; cancel.disabled = false; legacyRecoveryName.disabled = false; if (context.generation === environmentGeneration) { environmentBusy = false; renderEnvironment(); } }
+};
 document.querySelector<HTMLButtonElement>("#environment-file-reload")!.onclick = () => guardDraft(() => {
   environment = []; environmentReady = false; environmentFilePreview = undefined;
   void loadEnvironment(false);
@@ -640,11 +698,7 @@ document.querySelector<HTMLButtonElement>("#environment-save")!.onclick = async 
   for (const button of dialog.querySelectorAll("button")) button.disabled = true;
   let next: (() => void) | undefined;
   try {
-    if (environmentTarget.kind === "legacy") {
-      await invoke("instance_environment_save", { projectId, instanceId, changes });
-    } else {
-      await invoke("environment_profile_save", { projectId, instanceId, name: environmentTarget.name, changes });
-    }
+    await invoke("environment_profile_save", { projectId, instanceId, name: environmentTarget.name, changes });
     if (generation !== environmentGeneration) return;
     environment = environment.filter(row => !row.removed).map(row => ({ key: row.key, original: row.key }));
     environmentError.hidden = true;

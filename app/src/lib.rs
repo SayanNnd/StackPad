@@ -2283,6 +2283,23 @@ impl AppState {
             .map_err(CommandError::from)
     }
 
+    pub fn instance_environment_legacy_migrate(
+        &self,
+        project: &str,
+        instance: &str,
+        name: &str,
+    ) -> Result<(), CommandError> {
+        let _operation = self.operation_guard()?;
+        let (project, folder) = self.profile_folder(project, instance)?;
+        let instance = InstanceId::new(instance.to_owned())
+            .map_err(|_| CommandError::new("invalid_request"))?;
+        self.store
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+            .migrate_legacy_environment_to_profile(&project, &instance, &folder, name)
+            .map_err(CommandError::from)
+    }
+
     pub fn environment_profile_names(
         &self,
         project: &str,

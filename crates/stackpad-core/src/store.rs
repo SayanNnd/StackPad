@@ -1127,6 +1127,55 @@ impl ProjectStore {
         save(&self.path, &data)
     }
 
+    pub fn migrate_legacy_environment_to_profile(
+        &mut self,
+        project: &ProjectId,
+        instance: &InstanceId,
+        folder: &Path,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        if !self.unlocked {
+            return Err(StoreError::VaultLocked);
+        }
+        if !valid_profile_name(name) || name.eq_ignore_ascii_case("Default") {
+            return Err(StoreError::InvalidProject);
+        }
+        let folder = profile_folder(folder);
+        let mut data = load(&self.path)?;
+        verify_write_state(self, &data)?;
+        let (_, legacy) = Self::environment_record(&data, project, instance)?;
+        if legacy.is_null() {
+            return Err(StoreError::NotFound);
+        }
+        let values = self.decode_environment(project, instance, legacy)?;
+        let profiles = Self::profile_record(&data, project, &folder)?;
+        if profiles
+            .as_object()
+            .is_some_and(|profiles| profiles.keys().any(|old| old.eq_ignore_ascii_case(name)))
+        {
+            return Err(StoreError::AlreadyExists);
+        }
+        let plain =
+            Zeroizing::new(serde_json::to_vec(&values.0).map_err(|_| StoreError::InvalidProject)?);
+        if plain.len() > MAX_CIPHER_HEX_BYTES / 2 - CIPHER_TAG_BYTES {
+            return Err(StoreError::InvalidProject);
+        }
+        let profile = encrypt_profile(&self.key, project, &folder, name, &plain, false)?;
+        let record = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|record| record["metadata"]["id"] == project.as_str())
+            .ok_or(StoreError::NotFound)?;
+        record["environment_profiles"][&folder][name] = profile;
+        record["environments"]
+            .as_object_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .remove(instance.as_str());
+        save(&self.path, &data)?;
+        Ok(())
+    }
+
     pub fn environment_profile_keys(
         &self,
         project: &ProjectId,
