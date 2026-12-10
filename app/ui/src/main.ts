@@ -49,6 +49,11 @@ const appSettingsError = document.querySelector<HTMLElement>("#app-settings-erro
 const appSettingsBrowse = document.querySelector<HTMLButtonElement>("#app-settings-browse")!;
 const appSettingsClear = document.querySelector<HTMLButtonElement>("#app-settings-clear")!;
 const appSettingsOpenLogs = document.querySelector<HTMLButtonElement>("#app-settings-open-logs")!;
+const aboutTrigger = document.querySelector<HTMLButtonElement>("#app-settings-about")!;
+const aboutDialog = document.querySelector<HTMLDialogElement>("#about-dialog")!;
+const aboutVersion = document.querySelector<HTMLElement>("#about-version")!;
+const aboutClose = document.querySelector<HTMLButtonElement>("#about-close")!;
+let aboutVersionLoaded = false;
 let appSettingsBusy = false;
 const detailPage = document.querySelector<HTMLElement>("#project-detail-page")!;
 const detailBack = document.querySelector<HTMLButtonElement>("#detail-back")!;
@@ -1790,6 +1795,21 @@ appSettingsOpenLogs.onclick = async () => {
   }
 };
 document.querySelector<HTMLInputElement>("#settings-folder")!.oninput = () => { settingsError.hidden = true; };
+aboutTrigger.onclick = async () => {
+  aboutDialog.showModal();
+  aboutClose.focus();
+  if (aboutVersionLoaded) return;
+  try {
+    const info = await invoke<{ name: string; version: string }>("app_info");
+    aboutVersion.textContent = info.version;
+    aboutVersionLoaded = true;
+  } catch {
+    aboutVersion.textContent = "Unavailable";
+  }
+};
+aboutClose.onclick = () => aboutDialog.close();
+// Native Escape closes the modal and fires "close"; return focus to the About action.
+aboutDialog.addEventListener("close", () => aboutTrigger.focus());
 document.querySelector<HTMLInputElement>("#settings-url")!.oninput = () => { settingsError.hidden = true; };
 document.querySelector<HTMLButtonElement>("#settings-save")!.onclick = async () => {
   if (!settings || settingsSaving || !selectedProject || !selectedInstance) return;

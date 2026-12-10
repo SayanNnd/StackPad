@@ -55,6 +55,110 @@ fn helper_exe() -> std::path::PathBuf {
         .join("stackpad-testhelper.exe")
 }
 
+#[test]
+fn crash_closes_job_and_terminates_tree() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+
+    fn held(path: &std::path::Path) -> bool {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(_) => false,
+            Err(error) if error.raw_os_error() == Some(32) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("open witness {}: {error}", path.display()),
+        }
+    }
+
+    const MARKER: &str = "STACKPAD_CRASH_TEST_MARKER";
+    if let Some(marker) = std::env::var_os(MARKER) {
+        let path = std::path::PathBuf::from(marker);
+        let dir = path.parent().unwrap();
+        let instance = metrics_instance("crash-tree", helper_exe(), "crash-tree", dir);
+        let backend = process::make_windows_backend();
+        let (events, _received) = mpsc::channel();
+        let _run = backend.start(&instance, events).expect("start tree");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !held(&dir.join("root")) || !held(&dir.join("leaf")) {
+            assert!(Instant::now() < deadline, "tree readiness timed out");
+            std::thread::yield_now();
+        }
+        std::fs::write(&path, "ready").unwrap();
+        std::thread::park_timeout(Duration::from_secs(20));
+        panic!("crash host was not terminated");
+    }
+
+    struct Cleanup {
+        host: std::process::Child,
+        dir: std::path::PathBuf,
+        complete: bool,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.dir.join("stop"), "stop");
+            let _ = self.host.kill();
+            let _ = self.host.wait();
+            if !self.complete {
+                // Allow any started helper to observe stop or reach its independent deadline.
+                let deadline = Instant::now() + Duration::from_secs(65);
+                while Instant::now() < deadline {
+                    std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stackpad-crash-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let marker = dir.join("ready");
+    let host = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "crash_closes_job_and_terminates_tree",
+            "--nocapture",
+        ])
+        .env(MARKER, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn crash host");
+    let mut cleanup = Cleanup {
+        host,
+        dir,
+        complete: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            cleanup.host.try_wait().unwrap().is_none(),
+            "crash host exited before readiness"
+        );
+        assert!(Instant::now() < deadline, "crash host readiness timed out");
+        std::thread::yield_now();
+    }
+    let witnesses = [cleanup.dir.join("root"), cleanup.dir.join("leaf")];
+    for witness in &witnesses {
+        assert!(held(witness), "witness not held: {}", witness.display());
+    }
+    cleanup.host.kill().expect("forcibly terminate crash host");
+    cleanup.host.wait().expect("reap crash host");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while witnesses.iter().any(|witness| held(witness)) {
+        assert!(Instant::now() < deadline, "tree survived host crash");
+        std::thread::yield_now();
+    }
+    cleanup.complete = true;
+}
+
 fn receive_exit(
     received: &mpsc::Receiver<process::ProcessEvent>,
     instance_id: &model::InstanceId,

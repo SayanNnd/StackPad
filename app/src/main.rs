@@ -928,6 +928,22 @@ async fn app_settings_open_logs_folder(
     })
 }
 
+#[derive(serde::Serialize)]
+struct AppInfo {
+    name: String,
+    version: String,
+}
+
+/// Canonical runtime identity, read from the packaged Tauri app instead of a UI constant.
+#[tauri::command]
+fn app_info(app: tauri::AppHandle) -> AppInfo {
+    let package = app.package_info();
+    AppInfo {
+        name: package.name.clone(),
+        version: package.version.to_string(),
+    }
+}
+
 #[tauri::command]
 async fn app_settings_pick_folder(
     window: tauri::WebviewWindow,
@@ -1337,6 +1353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app_settings_get,
             app_settings_set_default_add_project_folder,
             app_settings_open_logs_folder,
+            app_info,
             app_settings_pick_folder,
             instance_open_browser,
             project_open_browser,

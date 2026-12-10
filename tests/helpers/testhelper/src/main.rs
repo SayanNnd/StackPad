@@ -813,6 +813,44 @@ fn main() {
             }
         }
         #[cfg(windows)]
+        [_, command] if command == "crash-tree" || command == "crash-leaf" => {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let result = (|| -> std::io::Result<()> {
+                let name = if command == "crash-tree" {
+                    "root"
+                } else {
+                    "leaf"
+                };
+                let _witness = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(name)?;
+                if command == "crash-tree" {
+                    process::Command::new(std::env::current_exe()?)
+                        .arg("crash-leaf")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()?;
+                }
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !std::path::Path::new("stop").exists() && Instant::now() < deadline {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                process::exit(1);
+            }
+        }
+        #[cfg(windows)]
         [_, command] if command == "spawn-cpu-child" => {
             use std::io::Write;
             use std::os::windows::process::CommandExt;

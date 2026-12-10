@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="StackPad">
+  <!-- Source artwork for app/icons/icon.ico: charcoal tile, accent terminal chevron + prompt. -->
+  <rect width="256" height="256" rx="56" fill="#B9D1FF"/>
+  <path d="M77 87 118 128 77 169" fill="none" stroke="#0D0D0F" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="138" y="154" width="46" height="16" rx="8" fill="#0D0D0F"/>
+</svg>

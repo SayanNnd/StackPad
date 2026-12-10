@@ -78,9 +78,9 @@ Clone decisions for 16.1: full history versus shallow clone, opt-in submodules a
 
 Start after Phase 16 finishes. Complete 17.2–17.4, review and verify the work, then commit, fast-forward to `main`, and push. Stop there. Windows deployment is last and requires separate approval after the maintainer checks the merged app. Complete packaging before beginning post-MVP work.
 
-- [ ] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
-- [ ] **17.3 [A] App icon, About dialog, version number.**
-- [ ] **17.4 [A] README with screenshots and a quick start.** Do not mention Cargo support (see post-MVP queue item 7) in the README, screenshots, or release notes; list only the stacks the project advertises.
+- [x] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
+- [x] **17.3 [A] App icon, About dialog, version number.**
+- [x] **17.4 [A] README with screenshots and a quick start.** Do not mention Cargo support (see post-MVP queue item 7) in the README, screenshots, or release notes; list only the stacks the project advertises.
 - [ ] **17.1 [A] Windows deployment (deferred):** after maintainer approval, build a Windows x64 portable ZIP and Tauri NSIS installer. The installer provisions WebView2 if missing; the portable build requires it already installed. Verify both on Windows without developer tools.
 
 ---

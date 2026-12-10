@@ -7,7 +7,8 @@
     "frontendDist": "ui/setup"
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "icon": ["icons/icon.ico"]
   },
   "app": {
     "windows": [

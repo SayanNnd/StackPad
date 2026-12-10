@@ -63,6 +63,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .app-settings-folder button { flex: 0 0 auto; }
 #app-settings-browse { width: 145px; }
 #app-settings-clear { width: 100px; }
+#app-settings-about { width: 145px; }
 #app-settings-title { margin-bottom: 24px; }
 .nav-item svg,.search-box svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .workspace { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
@@ -370,6 +371,13 @@ h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-
 .dialog-actions button { min-width: 104px; padding-inline: 12px; }
 #quit-dialog { width: min(520px, calc(100vw - 32px)); padding: 24px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); color: var(--text); }
 #quit-dialog::backdrop { background: #07101acc; }
+#about-dialog { width: min(380px, calc(100vw - 32px)); padding: 24px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); color: var(--text); }
+#about-dialog::backdrop { background: #07101acc; }
+.about-heading { display: flex; align-items: center; gap: var(--space-3); }
+.about-heading .about-logo { width: 44px; height: 44px; flex: 0 0 auto; border-radius: var(--radius-md); font-size: 28px; }
+.about-heading h2 { margin: 0; font-size: 18px; }
+.about-version { margin: 2px 0 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+#about-dialog .dialog-actions { margin-top: var(--space-6); }
 #quit-dialog h2 { margin: 24px 0 16px; }
 #quit-dialog p { color: var(--muted); line-height: 1.6; }
 #quit-dialog .dialog-actions { margin-top: 56px; gap: 12px; }

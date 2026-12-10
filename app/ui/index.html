@@ -158,6 +158,9 @@
         <section class="panel app-settings-panel" aria-label="Logs">
           <h2>Logs</h2><p>Open StackPad's logs folder in File Explorer.</p><button id="app-settings-open-logs" class="button button-secondary" type="button">Open logs folder</button>
         </section>
+        <section class="panel app-settings-panel" aria-label="About">
+          <h2>About</h2><p>See the app name and version.</p><button id="app-settings-about" class="button button-secondary" type="button">About StackPad</button>
+        </section>
       </section>
       <dialog id="environment-file-save-dialog" class="environment-profile-dialog" aria-labelledby="environment-file-save-title" aria-describedby="environment-file-destination environment-file-warning"><h2 id="environment-file-save-title">Write plaintext environment file?</h2><p id="environment-file-destination"></p><p id="environment-file-warning"></p><div class="dialog-actions"><button id="environment-file-cancel" class="button button-secondary" type="button">Cancel</button><button id="environment-file-confirm" class="button button-primary" type="button">Write .env</button></div></dialog>
       <dialog id="dependency-setup-dialog" aria-labelledby="dependency-setup-title" aria-describedby="dependency-setup-description">
@@ -178,6 +181,10 @@
       <dialog id="draft-guard" aria-labelledby="draft-guard-title" aria-describedby="draft-guard-description">
         <h2 id="draft-guard-title">Unsaved settings</h2><p id="draft-guard-description">Save your changes before leaving, discard them, or keep editing.</p><p id="guard-error" role="alert" hidden></p>
         <div class="dialog-actions"><button id="guard-save" class="button button-primary" type="button">Save</button><button id="guard-discard" class="button button-secondary" type="button">Discard</button><button id="guard-keep" class="button button-secondary" type="button">Keep editing</button></div>
+      </dialog>
+      <dialog id="about-dialog" aria-labelledby="about-title">
+        <div class="about-heading"><span class="brand-icon about-logo" aria-hidden="true">›_</span><div><h2 id="about-title">About StackPad</h2><p class="about-version">Version <span id="about-version">—</span></p></div></div>
+        <div class="dialog-actions"><button id="about-close" class="button button-secondary" type="button" aria-label="Close">Close</button></div>
       </dialog>
       <dialog id="quit-dialog" aria-labelledby="quit-title" aria-describedby="quit-description">
         <div class="quit-heading"><span class="quit-icon" aria-hidden="true">□</span><button id="quit-close" class="quit-close" type="button" aria-label="Cancel quit">×</button></div>
