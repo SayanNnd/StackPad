@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Charcoal Projects shell acceptance</title>
+<iframe id="app" src="../ui/index.html" width="1440" height="900" style="border:0"></iframe>
+<pre id="results">WAITING</pre>
+<script>
+  document.querySelector("#app").addEventListener("load", () => {
+    const doc = document.querySelector("#app").contentDocument;
+    const result = document.querySelector("#results");
+    const failures = [];
+    const element = (selector) => {
+      const found = doc.querySelector(selector);
+      if (!found) throw new Error(`Missing ${selector}`);
+      return found;
+    };
+    const style = (selector, property) => doc.defaultView.getComputedStyle(element(selector))[property];
+    const equal = (name, actual, expected) => {
+      if (actual !== expected) failures.push(`${name}: expected ${expected}, got ${actual}`);
+    };
+    const near = (name, actual, expected, tolerance = 1) => {
+      if (Math.abs(actual - expected) > tolerance) failures.push(`${name}: expected ${expected} ± ${tolerance}px, got ${actual}px`);
+    };
+    try {
+      equal("canvas", style("body", "backgroundColor"), "rgb(13, 13, 15)");
+      equal("sidebar", style(".sidebar", "backgroundColor"), "rgb(22, 22, 24)");
+      equal("panel", style("#projects-region", "backgroundColor"), "rgb(25, 25, 28)");
+      equal("panel border", style("#projects-region", "borderTopColor"), "rgb(48, 48, 53)");
+      equal("primary text", style("#page-title", "color"), "rgb(246, 245, 247)");
+      equal("secondary text", style(".page-description", "color"), "rgb(180, 178, 187)");
+      equal("primary action", style("#add-project", "backgroundColor"), "rgb(185, 209, 255)");
+      for (const [className, expected] of [
+        ["status-running", "rgb(121, 215, 173)"],
+        ["status-starting", "rgb(242, 204, 131)"],
+        ["status-failed", "rgb(255, 165, 170)"],
+      ]) {
+        const sample = doc.createElement("span");
+        sample.className = `status-pill ${className}`;
+        doc.body.append(sample);
+        equal(className, doc.defaultView.getComputedStyle(sample).color, expected);
+        sample.remove();
+      }
+      const sidebar = element(".sidebar").getBoundingClientRect();
+      const workspace = element(".workspace").getBoundingClientRect();
+      const page = element(".workspace > .app > .page").getBoundingClientRect();
+      const panel = element("#projects-region").getBoundingClientRect();
+      near("sidebar width", sidebar.width, 244);
+      near("main left gutter", panel.left - workspace.left, 28);
+      near("main right gutter", workspace.right - panel.right, 28);
+      near("header height", element(".topbar").getBoundingClientRect().height, 57);
+      near("footer height", element(".status-bar").getBoundingClientRect().height, 34, 2);
+      if (page.width <= 0) failures.push("Projects page has no width");
+    } catch (error) {
+      failures.push(String(error));
+    }
+    result.textContent = failures.length ? `FAIL\n${failures.join("\n")}` : "PASS";
+    document.title = failures.length ? "FAIL" : "PASS";
+  });
+</script>

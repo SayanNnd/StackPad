@@ -2,8 +2,10 @@
 
 use stackpad_app::AppState;
 use std::{
+    collections::BTreeMap,
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -341,6 +343,117 @@ async fn environment_migration_sources(
     })
     .await
     .map_err(|_| vault_ipc_error())?
+}
+
+#[derive(Default)]
+struct CloneOperations(Mutex<BTreeMap<String, (u64, Arc<stackpad_app::CloneCommitGate>)>>);
+static NEXT_CLONE_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+#[tauri::command]
+fn github_clone_preview(
+    repository: String,
+    destination_name: String,
+) -> Result<stackpad_app::GitHubClonePreview, String> {
+    stackpad_app::preview_github_clone(&repository, &destination_name)
+        .map_err(|_| "Clone request is invalid.".into())
+}
+
+#[tauri::command]
+fn github_clone_cancel(
+    operation_id: String,
+    operations: tauri::State<'_, Arc<CloneOperations>>,
+) -> bool {
+    operations.0.lock().ok().is_some_and(|ops| {
+        ops.get(&operation_id)
+            .is_some_and(|(_, gate)| gate.cancel())
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneIpcError {
+    code: String,
+    message: String,
+}
+
+impl From<stackpad_app::GitHubCloneError> for CloneIpcError {
+    fn from(error: stackpad_app::GitHubCloneError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+#[tauri::command]
+async fn github_clone_start(
+    operation_id: String,
+    repository: String,
+    destination_name: String,
+    parent: String,
+    operations: tauri::State<'_, Arc<CloneOperations>>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<stackpad_app::ProjectDraft>, CloneIpcError> {
+    if operation_id.is_empty() || operation_id.len() > 128 {
+        return Err(CloneIpcError {
+            code: "invalid_request".into(),
+            message: "Clone request is invalid.".into(),
+        });
+    }
+    let plan = stackpad_app::plan_github_clone(&repository, &destination_name).map_err(|_| {
+        CloneIpcError {
+            code: "invalid_request".into(),
+            message: "Clone request is invalid.".into(),
+        }
+    })?;
+    let parent = PathBuf::from(parent);
+    if !parent.is_absolute() {
+        return Err(CloneIpcError {
+            code: "invalid_request".into(),
+            message: "Clone request is invalid.".into(),
+        });
+    }
+    let generation = NEXT_CLONE_OPERATION.fetch_add(1, Ordering::Relaxed);
+    let cancelled = Arc::new(stackpad_app::CloneCommitGate::default());
+    {
+        let mut ops = operations.0.lock().map_err(|_| CloneIpcError {
+            code: "clone_failed".into(),
+            message: "Clone could not be started.".into(),
+        })?;
+        if ops.contains_key(&operation_id) {
+            return Err(CloneIpcError {
+                code: "invalid_request".into(),
+                message: "Clone operation is already active.".into(),
+            });
+        }
+        ops.insert(operation_id.clone(), (generation, cancelled.clone()));
+    }
+    let operations = operations.inner().clone();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let backend = state.process_backend();
+        let result = stackpad_app::add_project_clone_with_gate(
+            &plan,
+            &parent,
+            &cancelled,
+            backend.as_ref(),
+            std::env::var_os("PATH").as_deref(),
+        );
+        if let Ok(mut ops) = operations.0.lock()
+            && ops
+                .get(&operation_id)
+                .is_some_and(|(current, _)| *current == generation)
+        {
+            ops.remove(&operation_id);
+        }
+        result
+    })
+    .await
+    .map_err(|_| CloneIpcError {
+        code: "clone_failed".into(),
+        message: "Clone could not be completed.".into(),
+    })?
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1152,6 +1265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let receiver = state.subscribe_invalidations();
             app.manage(state.clone());
+            app.manage(Arc::new(CloneOperations::default()));
             #[cfg(windows)]
             window_chrome::install(app.handle())?;
             app.manage(Arc::new(AtomicBool::new(false)));
@@ -1247,7 +1361,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             close_handshake_confirm,
             window_control,
             window_control_state,
-            window_control_bounds
+            window_control_bounds,
+            github_clone_preview,
+            github_clone_start,
+            github_clone_cancel
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

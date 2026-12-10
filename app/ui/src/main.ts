@@ -17,6 +17,9 @@ type DependencySetupOutcome = { step: DependencySetupStep; succeeded: boolean };
 const formatUptime = (seconds: number | null) => seconds === null ? "—" : seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
 const search = document.querySelector<HTMLInputElement>("#project-search")!;
 const region = document.querySelector<HTMLElement>("#projects-region")!;
+const summary = document.querySelector<HTMLElement>("#projects-summary")!;
+const projectsOnly = document.querySelector<HTMLElement>("#projects-only")!;
+const activeRuns = document.querySelector<HTMLElement>("#active-local-runs")!;
 let projectPointerId: number | undefined, deferredProjectRender = false;
 region.addEventListener("pointerdown", event => {
   if (event.button === 0 && event.isPrimary && event.target instanceof Element && event.target.closest(".selectable-row")) projectPointerId = event.pointerId;
@@ -854,7 +857,7 @@ async function showDetail(id: string) {
     ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
     ++detailGeneration; ++logGeneration; ++settingsGeneration; logSnapshot = ""; logOpen.disabled = true; detail = undefined; selectedInstance = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; logOutput.replaceChildren(); clearLogError();
     document.querySelector<HTMLElement>("#inspector")!.hidden = true;
-    detailPage.hidden = false; page.classList.add("is-detail"); search.closest("label")!.hidden = false;
+     projectsOnly.hidden = summary.hidden = true; detailPage.hidden = false; page.classList.add("is-detail"); search.closest("label")!.hidden = false;
     document.querySelector<HTMLElement>("#detail-error")!.hidden = true;
     detailBack.focus();
   }
@@ -887,7 +890,7 @@ function leaveDetail() {
   ++detailExampleGeneration; detailExampleFor = undefined; renderEnvironmentExample([], false); ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
   const projectId = selectedProject;
   ++detailGeneration; ++logGeneration; ++settingsGeneration; selectedProject = undefined; selectedInstance = undefined; detail = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; document.querySelector<HTMLElement>("#inspector")!.hidden = true;
-  detailPage.hidden = true; page.classList.remove("is-detail"); search.closest("label")!.hidden = false; render();
+   detailPage.hidden = true; projectsOnly.hidden = summary.hidden = false; page.classList.remove("is-detail"); search.closest("label")!.hidden = false; render();
   const opener = region.querySelector<HTMLButtonElement>(`.project-open[data-project-id="${CSS.escape(projectId ?? "")}"]`);
   (opener ?? document.querySelector<HTMLButtonElement>("#add-project"))?.focus();
 }
@@ -1029,6 +1032,113 @@ const setupCards = document.querySelector<HTMLElement>("#setup-cards")!;
 const selectedCount = document.querySelector<HTMLElement>("#selected-count")!;
 const folderSummary = document.querySelector<HTMLElement>("#folder-summary")!;
 const browse = document.querySelector<HTMLButtonElement>("#browse-folder")!;
+const clonePanel = document.querySelector<HTMLElement>("#clone-panel")!;
+const cloneRepository = document.querySelector<HTMLInputElement>("#clone-repository")!;
+const cloneParent = document.querySelector<HTMLInputElement>("#clone-parent")!;
+const cloneName = document.querySelector<HTMLInputElement>("#clone-name")!;
+const cloneError = document.querySelector<HTMLElement>("#clone-error")!;
+let cloneOperation: string | undefined;
+let clonePreviewGeneration = 0, cloneSession = 0, cloneNameEdited = false;
+const clonePreview = document.querySelector<HTMLElement>("#clone-preview")!;
+const localMode = document.querySelector<HTMLButtonElement>("#local-mode")!;
+const cloneMode = document.querySelector<HTMLButtonElement>("#clone-mode")!;
+function resetClone() {
+  const operation = cloneOperation;
+  cloneOperation = undefined;
+  clonePreviewGeneration++; cloneSession++;
+  if (operation) void invoke("github_clone_cancel", { operationId: operation }).catch(() => {});
+  clonePanel.hidden = true;
+  localMode.setAttribute("aria-pressed", "true"); cloneMode.setAttribute("aria-pressed", "false");
+  cloneRepository.value = ""; cloneParent.value = ""; cloneName.value = "";
+  cloneNameEdited = false; clonePreview.textContent = ""; cloneError.textContent = ""; cloneError.hidden = true;
+  document.querySelector<HTMLElement>("#clone-progress")!.hidden = true;
+  document.querySelector<HTMLButtonElement>("#clone-cancel")!.hidden = true;
+  for (const input of [cloneRepository, cloneParent, cloneName, document.querySelector<HTMLButtonElement>("#clone-parent-browse")!, document.querySelector<HTMLButtonElement>("#clone-start")!]) input.disabled = false;
+}
+localMode.onclick = () => resetClone();
+cloneMode.onclick = async () => {
+  resetClone();
+  clonePanel.hidden = false;
+  localMode.setAttribute("aria-pressed", "false"); cloneMode.setAttribute("aria-pressed", "true");
+  const generation = cloneSession;
+  const settings = await invoke<{ defaultAddProjectFolder: string | null }>("app_settings_get");
+  if (generation !== cloneSession || clonePanel.hidden) return;
+  if (!cloneParent.value) cloneParent.value = settings.defaultAddProjectFolder ?? "";
+  await refreshClonePreview();
+  if (generation === cloneSession && !clonePanel.hidden) cloneRepository.focus();
+};
+  cloneName.oninput = () => { cloneNameEdited = true; refreshClonePreview(); };
+cloneParent.oninput = () => refreshClonePreview();
+document.querySelector<HTMLButtonElement>("#clone-parent-browse")!.onclick = async () => {
+  const generation = clonePreviewGeneration;
+  const folder = await invoke<string | null>("app_settings_pick_folder");
+  if (folder && generation === clonePreviewGeneration && !clonePanel.hidden) { cloneParent.value = folder; await refreshClonePreview(); }
+};
+async function refreshClonePreview() {
+  const generation = ++clonePreviewGeneration, repository = cloneRepository.value.trim();
+  const match = repository.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?(?:\/tree\/(.+))?\/?$/i)
+    ?? repository.match(/^[^@]+@[^:]+:([^/]+)\/([^/]+?)(?:\.git)?$/);
+  const derivedName = match?.[2]?.replace(/\.git$/i, "") ?? "";
+  if (!cloneNameEdited || !cloneName.value) { cloneName.value = derivedName; cloneNameEdited = false; }
+  try {
+    const preview = await invoke<{ branch: string | null; destinationName: string }>("github_clone_preview", { repository, destinationName: cloneName.value });
+    if (generation === clonePreviewGeneration) {
+      const branch = preview.branch ? `Branch: ${preview.branch} · ` : "";
+      const destination = cloneParent.value ? `${cloneParent.value}\\${preview.destinationName}` : preview.destinationName;
+      clonePreview.textContent = `${branch}Clone into ${destination}`;
+    }
+  } catch {
+    if (generation === clonePreviewGeneration) clonePreview.textContent = "";
+  }
+}
+cloneRepository.oninput = async () => { await refreshClonePreview(); };
+document.querySelector<HTMLButtonElement>("#clone-cancel")!.onclick = async () => {
+  if (cloneOperation) await invoke("github_clone_cancel", { operationId: cloneOperation });
+};
+document.querySelector<HTMLButtonElement>("#clone-start")!.onclick = async () => {
+  if (cloneOperation) return;
+  const operation = crypto.randomUUID();
+  cloneOperation = operation;
+  cloneError.hidden = true;
+  document.querySelector<HTMLElement>("#clone-progress")!.hidden = false;
+  document.querySelector<HTMLButtonElement>("#clone-cancel")!.hidden = false;
+  const start = document.querySelector<HTMLButtonElement>("#clone-start")!;
+  const inputs = [cloneRepository, cloneParent, cloneName, document.querySelector<HTMLButtonElement>("#clone-parent-browse")!, start];
+  inputs.forEach(input => { input.disabled = true; });
+  try {
+    const result = await invoke<ProjectDraft | null>("github_clone_start", { operationId: operation, repository: cloneRepository.value, destinationName: cloneName.value, parent: cloneParent.value });
+    if (cloneOperation === operation && result) {
+      pickerGeneration++; dropGeneration++; draftGeneration++;
+      applyProjectDraft(result);
+      clonePanel.hidden = true;
+    }
+  } catch (error) {
+    if (cloneOperation === operation) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+      cloneError.textContent = code === "git_missing"
+        ? "Install Git for Windows, then retry. StackPad will not install Git."
+        : code === "clone_cancelled"
+          ? "Clone cancelled. Retry when ready."
+        : code === "clone_auth_required"
+          ? "Authentication failed. Check your Git credential helper or SSH key, then retry."
+          : code === "clone_repository_unavailable"
+            ? "Repository not found. Check the URL and your access, then retry."
+            : code === "clone_network_unavailable"
+                ? "Network error. Check your connection, then retry."
+                : code === "clone_destination_conflict"
+                  ? "Destination folder already exists and is not empty. Choose another folder."
+                  : "Clone failed. Check the URL and destination, then retry.";
+      cloneError.hidden = false;
+    }
+  } finally {
+    if (cloneOperation === operation) {
+      cloneOperation = undefined;
+      document.querySelector<HTMLElement>("#clone-progress")!.hidden = true;
+      document.querySelector<HTMLButtonElement>("#clone-cancel")!.hidden = true;
+      inputs.forEach(input => { input.disabled = false; });
+    }
+  }
+};
 const customButton = document.querySelector<HTMLButtonElement>("#add-custom-instance")!;
 const save = document.querySelector<HTMLButtonElement>("#save-project")!;
 let draft: { folder: string; instances: DraftInstance[] } | undefined;
@@ -1075,6 +1185,7 @@ const applyProjectDraft = (result: ProjectDraft) => {
 };
 function showAdd() {
   if (saving) return;
+  resetClone();
   draftEnvironmentPending = false; draftEnvironmentWriting = false;
   draft = undefined; draftEdited = false; draftFields = {}; save.disabled = true; addError.hidden = true; pickerGeneration++; dropGeneration++; draftGeneration++;
   draftExamples = []; document.querySelector<HTMLElement>("#draft-environment")!.hidden = true;
@@ -1083,17 +1194,18 @@ function showAdd() {
   addPage.dataset.mode = addInstanceProject ? "instance" : "project";
   document.querySelector<HTMLElement>("#add-back")!.textContent = addInstanceProject ? "← Back to project" : "← Back to Projects";
   save.textContent = addInstanceProject ? "Save instance" : "Save project";
-  page.classList.add("is-adding"); addPage.hidden = false; search.closest("label")!.hidden = false;
+  projectsOnly.hidden = summary.hidden = true; page.classList.add("is-adding"); addPage.hidden = false; search.closest("label")!.hidden = false;
   renderDraft();
   browse.disabled = picking; browse.textContent = picking ? "Opening…" : "Browse folder";
   (picking ? document.querySelector<HTMLButtonElement>("#add-cancel")! : browse).focus();
 }
 function leaveAdd() {
   if (saving) return;
+  resetClone();
   draftEnvironmentPending = false; draftEnvironmentWriting = false;
   pickerGeneration++; dropGeneration++; draftGeneration++; draftExampleGeneration++; draft = undefined; draftExamples = []; addPage.hidden = true;
   browse.disabled = false; browse.textContent = "Browse folder";
-  page.classList.remove("is-adding"); search.closest("label")!.hidden = false;
+  page.classList.remove("is-adding"); projectsOnly.hidden = summary.hidden = false; search.closest("label")!.hidden = false;
   addInstanceProject = undefined;
   (addOpener?.isConnected ? addOpener : document.querySelector<HTMLButtonElement>("#add-project"))?.focus();
 }
@@ -1374,12 +1486,13 @@ async function refreshDraftFolderPreviews(path: string, generation: number) {
 }
 async function pickFolder() {
   if (picking || saving) return;
+  resetClone();
   dropGeneration++; draftGeneration++;
   picking = true; const generation = pickerGeneration; updateAddControls(); addError.hidden = true;
   try {
     const result = await invoke<ProjectDraft | null>("add_project_pick_folder");
     if (generation !== pickerGeneration || addPage.hidden) return;
-    if (result) { draftGeneration++; applyProjectDraft(result); }
+    if (result) { resetClone(); draftGeneration++; applyProjectDraft(result); }
   } catch (reason) {
     if (generation === pickerGeneration) {
       const code = typeof reason === "object" && reason !== null && "code" in reason ? String(reason.code) : "";
@@ -1413,18 +1526,51 @@ const requestSnapshot = () => {
 function render() {
   const focused = document.activeElement instanceof HTMLButtonElement ? document.activeElement.getAttribute("aria-label") : null;
   if (!snapshot) {
+    summary.replaceChildren();
+    activeRuns.replaceChildren(text("h2", "Active local runs"), text("p", loadFailed ? "Local runs unavailable." : "Loading local runs…"));
     if (loadFailed) region.replaceChildren(text("p", "Projects could not be loaded."));
     else region.replaceChildren(text("p", "Loading projects…"));
     return;
   }
   const query = search.value.trim().toLocaleLowerCase();
   const rows = snapshot.projects.filter(row => [row.name, row.path, ...row.instanceNames].some(value => value.toLocaleLowerCase().includes(query)));
+  const failedCount = snapshot.projects.filter(row => row.status.toLowerCase() === "failed").length;
+  summary.className = "projects-summary";
+  summary.replaceChildren(...[
+    ["Saved projects", String(snapshot.totalCount), "projects"],
+    ["Running instances", String(snapshot.runningCount), "running"],
+    ["CPU usage", `${snapshot.cpuPercent.toFixed(1)}%`, "cpu"],
+    ["Memory", `${(snapshot.memoryBytes / 1048576).toFixed(1)} MiB`, "memory"],
+  ].map(([label, value, tone]) => {
+    const card = document.createElement("article"); card.className = `summary-card summary-${tone}`;
+    card.append(text("span", label, "summary-label"), text("strong", value, "summary-value"));
+    return card;
+  }));
+  const running = snapshot.projects.filter(row => row.runningCount > 0);
+  const activeSignature = JSON.stringify(running.map(row => [row.id, row.name, row.runningCount]));
+  const activeFocus = document.activeElement instanceof HTMLButtonElement && activeRuns.contains(document.activeElement) ? document.activeElement.dataset.projectId : undefined;
+  if (activeRuns.dataset.signature !== activeSignature) {
+  activeRuns.dataset.signature = activeSignature;
+  activeRuns.replaceChildren(text("h2", "Active local runs"));
+  if (running.length) {
+    const list = document.createElement("ul"); list.className = "active-run-list";
+    for (const row of running) {
+      const item = document.createElement("li");
+      const open = document.createElement("button"); open.type = "button"; open.className = "active-run"; open.dataset.projectId = row.id; open.setAttribute("aria-label", `Open ${row.name}`); open.append(text("span", row.name), text("small", `${row.runningCount} running`)); open.onclick = () => void showDetail(row.id);
+      item.append(open); list.append(item);
+    }
+    activeRuns.append(list);
+  } else activeRuns.append(text("p", "No active local runs."));
+  if (activeFocus) activeRuns.querySelector<HTMLButtonElement>(`button[data-project-id="${CSS.escape(activeFocus)}"]`)?.focus();
+  }
   privacyNote.hidden = snapshot.totalCount === 0;
   region.className = rows.length ? "panel project-list" : "panel empty-panel";
   if (!rows.length) {
-    delete region.dataset.signature;
     const heading = snapshot.totalCount ? "No matching projects" : "No projects yet";
     const message = snapshot.totalCount ? "Try a different project, path, or instance name." : "Add a project folder to detect and run its development instances.";
+    const signature = JSON.stringify([heading, message]);
+    if (region.dataset.signature !== signature) {
+    region.dataset.signature = signature;
     if (!snapshot.totalCount) {
       const content = document.createElement("div"); content.className = "empty-content";
       const icon = document.createElement("div"); icon.className = "empty-icon"; icon.setAttribute("aria-hidden", "true");
@@ -1437,6 +1583,7 @@ function render() {
     } else {
       const content = document.createElement("div"); content.className = "empty-content";
       content.append(text("h2", heading), text("p", message)); region.replaceChildren(content);
+    }
     }
   } else {
     const table = document.createElement("table"); table.className = "project-table";
@@ -1502,7 +1649,7 @@ function render() {
   document.querySelector("#running-total")!.textContent = `${snapshot.runningCount} ${snapshot.runningCount === 1 ? "instance" : "instances"} running`;
   document.querySelector("#cpu-total")!.textContent = `CPU  ${snapshot.cpuPercent.toFixed(1)}%`;
   document.querySelector("#memory-total")!.textContent = `Memory  ${(snapshot.memoryBytes / 1048576).toFixed(1)} MiB`;
-  if (focused) region.querySelector<HTMLButtonElement>(`button[aria-label="${CSS.escape(focused)}"]`)?.focus();
+  if (focused && document.activeElement === document.body) region.querySelector<HTMLButtonElement>(`button[aria-label="${CSS.escape(focused)}"]`)?.focus();
 }
 const pending = new Set<string>();
 const actionIcons = {
@@ -1562,6 +1709,7 @@ projectsNav.onclick = () => {
   if (appSettingsBusy || saving) return;
   appSettingsPage.hidden = true;
   page.hidden = false;
+  projectsOnly.hidden = summary.hidden = !addPage.hidden || !detailPage.hidden;
   search.closest("label")!.hidden = false;
   document.querySelectorAll(".nav-item").forEach(item => { item.classList.toggle("is-active", item === projectsNav); item.removeAttribute("aria-current"); });
   projectsNav.setAttribute("aria-current", "page");
@@ -1579,6 +1727,7 @@ async function showAppSettings() {
   appSettingsBusy = true;
   appSettingsBrowse.disabled = appSettingsClear.disabled = appSettingsOpenLogs.disabled = true;
   page.hidden = true;
+  projectsOnly.hidden = summary.hidden = true;
   appSettingsPage.hidden = false;
   search.closest("label")!.hidden = true;
   document.querySelectorAll(".nav-item").forEach(item => { item.classList.toggle("is-active", item === appSettingsNav); item.removeAttribute("aria-current"); });
@@ -1764,6 +1913,7 @@ void listen<{ paths: string[]; position: { x: number; y: number } }>("tauri://dr
     return;
   }
   const generation = ++dropGeneration;
+  resetClone();
   const operation = ++draftGeneration;
   const currentDraft = draft;
   addError.hidden = true;

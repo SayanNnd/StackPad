@@ -2,6 +2,7 @@
 /figma-images/
 /.vscode/
 /.playwright-mcp/
+/.orchestrator/
 /app/node_modules/
 /app/ui/dist/
 /app/gen/

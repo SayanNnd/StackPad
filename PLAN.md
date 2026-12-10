@@ -66,22 +66,22 @@ The [visual reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untit
 
 ## Phase 16: Clone from Git, UI refinement, and release review
 
-- [ ] **16.1 [M] Design and safety review:** review the Charcoal redesign and Clone from URL flow. Approve the Git invocation, credential handling, destination and cleanup rules, and confirm scope before implementation.
-- [ ] **16.2 [A] Clone from URL:** add a GitHub clone option to Add Project next to Browse folder and drag-and-drop. Accept HTTPS and SSH repository URLs, and resolve supported GitHub `/tree/<branch>` links to a repository and branch. Choose the destination parent folder (default from App Settings), confirm the folder name, and show progress and cancellation. After cloning, run detection and open the existing editable setup and `.env` onboarding. Do not install dependencies, build, or start instances without an explicit user action.
-- [ ] **16.3 [A] Clone safety and recovery:** use the user's installed `git` with its credential helper or SSH keys; StackPad does not store credentials or install Git. Show distinct errors for missing Git, authentication, repository not found, network failure, and destination conflicts. Never overwrite or merge into a non-empty folder. On failure or cancellation, clean up only the partial clone created by this operation. Test with a local bare repository; core tests stay offline.
-- [ ] **16.4 [A] UI refinement:** apply the approved redesign across the current app and clone flow. Verify the shared sidebar, active local runs, controls, spacing, and key states at minimum, normal, and maximized sizes.
-- [ ] **16.5 [M] Release review:** exercise all pre-MVP workflows with real projects, including clone-to-review. Record issues in `docs/dogfood.md`, rerun affected workflows after fixes, and complete maintainer review before packaging.
+- [x] **16.1 [M] Design and safety review:** review the Charcoal redesign and Clone from URL flow. Approve the Git invocation, credential handling, destination and cleanup rules, and confirm scope before implementation.
+- [x] **16.2 [A] Clone from URL:** add a GitHub clone option to Add Project next to Browse folder and drag-and-drop. Accept HTTPS and SSH repository URLs, and resolve supported GitHub `/tree/<branch>` links to a repository and branch. Choose the destination parent folder (default from App Settings), confirm the folder name, and show progress and cancellation. After cloning, run detection and open the existing editable setup and `.env` onboarding. Do not install dependencies, build, or start instances without an explicit user action.
+- [x] **16.3 [A] Clone safety and recovery:** use the user's installed `git` with its credential helper or SSH keys; StackPad does not store credentials or install Git. Show distinct errors for missing Git, authentication, repository not found, network failure, and destination conflicts. Never overwrite or merge into a non-empty folder. On failure or cancellation, clean up only the partial clone created by this operation. Test with a local bare repository; core tests stay offline.
+- [x] **16.4 [A] UI refinement:** apply the approved redesign across the current app and clone flow. Verify the shared sidebar, active local runs, controls, spacing, and key states at minimum, normal, and maximized sizes.
+- [x] **16.5 [M] Release review:** complete the development review using automated pre-MVP coverage and real-project smoke tests, including clone-to-review. Record results and outstanding integration checks in `docs/dogfood.md`; review those checks before approving deployment.
 
 Clone decisions for 16.1: full history versus shallow clone, opt-in submodules and Git LFS, and whether Git output supports determinate progress. A GitHub account picker is not part of this phase.
 
 ## Phase 17: Packaging and polish
 
-Start after Phase 16 finishes. Complete packaging before beginning post-MVP work.
+Start after Phase 16 finishes. Complete 17.2–17.4, review and verify the work, then commit, fast-forward to `main`, and push. Stop there. Windows deployment is last and requires separate approval after the maintainer checks the merged app. Complete packaging before beginning post-MVP work.
 
-- [ ] **17.1 [A] Windows deployment:** build a portable zip and an approved Tauri installer format (e.g. NSIS or WiX). Decide how the installer provisions WebView2 and any required runtime. Verify the installer on Windows without developer tools.
 - [ ] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
 - [ ] **17.3 [A] App icon, About dialog, version number.**
 - [ ] **17.4 [A] README with screenshots and a quick start.** Do not mention Cargo support (see post-MVP queue item 7) in the README, screenshots, or release notes; list only the stacks the project advertises.
+- [ ] **17.1 [A] Windows deployment (deferred):** after maintainer approval, build a Windows x64 portable ZIP and Tauri NSIS installer. The installer provisions WebView2 if missing; the portable build requires it already installed. Verify both on Windows without developer tools.
 
 ---
 

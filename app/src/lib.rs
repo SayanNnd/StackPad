@@ -25,6 +25,177 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod github_clone;
+#[doc(hidden)]
+pub use github_clone::CloneCommitGate;
+pub use github_clone::{
+    AddProjectAttempt, GitHubCloneError, add_project_clone, add_project_clone_with_detector,
+    add_project_clone_with_gate, preview_github_clone,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubClonePlan {
+    pub repository: String,
+    pub branch: Option<String>,
+    pub destination_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubClonePreview {
+    pub repository: String,
+    pub branch: Option<String>,
+    pub destination_name: String,
+}
+
+impl From<&GitHubClonePlan> for GitHubClonePreview {
+    fn from(plan: &GitHubClonePlan) -> Self {
+        Self {
+            repository: plan.repository.clone(),
+            branch: plan.branch.clone(),
+            destination_name: plan.destination_name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubClonePlanError {
+    InvalidUrl,
+    InvalidBranch,
+    InvalidDestination,
+}
+
+pub fn plan_github_clone(
+    input: &str,
+    destination_name: &str,
+) -> Result<GitHubClonePlan, GitHubClonePlanError> {
+    fn segment(value: &str) -> bool {
+        !value.is_empty()
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    }
+    fn decode_branch(value: &str) -> Option<String> {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let value = String::from_utf8(decoded).ok()?;
+        valid_github_clone_branch(&value).then_some(value)
+    }
+    let (repo_path, branch) = if let Some(rest) = input.strip_prefix("https://github.com/") {
+        if rest.contains(['?', '#', '@', ':', '\\']) {
+            return Err(GitHubClonePlanError::InvalidUrl);
+        }
+        if let Some((repo, tail)) = rest.split_once("/tree/") {
+            if tail.contains('/') {
+                return Err(GitHubClonePlanError::InvalidUrl);
+            }
+            let branch = decode_branch(tail).ok_or(GitHubClonePlanError::InvalidBranch)?;
+            (repo, Some(branch))
+        } else {
+            (rest, None)
+        }
+    } else if let Some(rest) = input.strip_prefix("ssh://git@github.com/") {
+        (rest, None)
+    } else if let Some(rest) = input.strip_prefix("git@github.com:") {
+        (rest, None)
+    } else {
+        return Err(GitHubClonePlanError::InvalidUrl);
+    };
+    let path = repo_path.strip_suffix(".git").unwrap_or(repo_path);
+    let mut parts = path.split('/');
+    let owner = parts.next().ok_or(GitHubClonePlanError::InvalidUrl)?;
+    let repo = parts.next().ok_or(GitHubClonePlanError::InvalidUrl)?;
+    if parts.next().is_some() || !segment(owner) || !segment(repo) {
+        return Err(GitHubClonePlanError::InvalidUrl);
+    }
+    if !valid_github_clone_destination(destination_name) {
+        return Err(GitHubClonePlanError::InvalidDestination);
+    }
+    let repository = if input.starts_with("https://") {
+        format!("https://github.com/{owner}/{repo}.git")
+    } else {
+        format!("git@github.com:{owner}/{repo}.git")
+    };
+    Ok(GitHubClonePlan {
+        repository,
+        branch,
+        destination_name: destination_name.to_owned(),
+    })
+}
+
+pub(crate) fn valid_github_clone_branch(value: &str) -> bool {
+    fn segment(value: &str) -> bool {
+        !value.is_empty()
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    }
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains('\\')
+        && value.split('/').all(segment)
+        && !value.split('/').any(|part| part.starts_with('.'))
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("//")
+        && !value.contains("..")
+        && !value.contains("@{")
+        && !value.ends_with('.')
+        && !value.ends_with(".lock")
+        && !value.contains([' ', '~', '^', ':', '?', '*', '['])
+}
+
+pub(crate) fn valid_github_clone_destination(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end();
+    let upper = base.to_ascii_uppercase();
+    let device = upper.replace('¹', "1").replace('²', "2").replace('³', "3");
+    !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && name
+            .bytes()
+            .all(|b| b >= 32 && !b"<>:\"/\\|?*".contains(&b))
+        && !matches!(
+            device.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectsSnapshot {
@@ -1845,6 +2016,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn process_backend(&self) -> Arc<dyn ProcessBackend> {
+        self.backend.clone()
+    }
+
     pub fn open(path: PathBuf) -> Self {
         Self::with_backend(
             path.clone(),

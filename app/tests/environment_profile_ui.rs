@@ -14,3 +14,12 @@ fn environment_profile_selectors_offer_no_legacy_option_and_expose_instance_migr
         "the frontend must provide the explicit per-instance encrypted migration action"
     );
 }
+
+#[test]
+fn add_project_exposes_safe_github_clone_flow() {
+    let html = include_str!("../ui/index.html");
+    assert!(
+        html.contains("Browse folder") && html.contains("Clone from URL"),
+        "Add Project must offer cloning alongside folder selection"
+    );
+}
