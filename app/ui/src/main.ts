@@ -1483,6 +1483,7 @@ const setupCards = document.querySelector<HTMLElement>("#setup-cards")!;
 const selectedCount = document.querySelector<HTMLElement>("#selected-count")!;
 const folderSummary = document.querySelector<HTMLElement>("#folder-summary")!;
 const browse = document.querySelector<HTMLButtonElement>("#browse-folder")!;
+const openLocalHtml = document.querySelector<HTMLButtonElement>("#open-local-html")!;
 const addTitle = document.querySelector<HTMLElement>("#add-title")!;
 const addBack = document.querySelector<HTMLButtonElement>("#add-back")!;
 const addCancel = document.querySelector<HTMLButtonElement>("#add-cancel")!;
@@ -1546,7 +1547,7 @@ localMode.onclick = () => {
   renderAddView();
 };
 cloneMode.onclick = async () => {
-  if (cloneView !== "local" || draft || addInstanceProject || picking || saving) return;
+  if (cloneView !== "local" || draft || addInstanceProject || picking || openingLocalHtml || saving) return;
   dropGeneration++; draftGeneration++;
   cloneView = "form";
   addError.hidden = true;
@@ -1690,8 +1691,10 @@ let draft: { folder: string; instances: DraftInstance[] } | undefined;
 const customInstances = new WeakSet<DraftInstance>();
 let saving = false, draftFields: Record<string, string> = {};
 let picking = false, pickerGeneration = 0;
+let openingLocalHtml = false;
 let addOpener: HTMLElement | null = null;
 let dropGeneration = 0;
+let pendingDropGeneration: number | undefined;
 let draftGeneration = 0, draftEdited = false;
 let draftExampleGeneration = 0;
 let draftEnvironmentPending = false, draftEnvironmentWriting = false;
@@ -1745,6 +1748,7 @@ function renderAddView() {
   localMode.setAttribute("aria-pressed", String(local));
   cloneMode.setAttribute("aria-pressed", String(!local));
   folderCard.hidden = !local;
+  openLocalHtml.hidden = instance;
   clonePanel.hidden = local || reviewing;
   document.querySelector<HTMLElement>("#clone-form")!.hidden = !cloneForm && !recovering;
   for (const control of [cloneRepository, cloneName, cloneParent, cloneParentBrowse]) control.tabIndex = recovering ? -1 : 0;
@@ -1781,7 +1785,7 @@ const applyProjectDraft = (result: ProjectDraft) => {
   void loadDraftEnvironments();
 };
 function showAdd() {
-  if (saving) return;
+  if (saving || openingLocalHtml) return;
   ++projectsViewGeneration;
   resetClone();
   draftEnvironmentPending = false; draftEnvironmentWriting = false;
@@ -1793,7 +1797,7 @@ function showAdd() {
   page.parentElement?.scrollTo(0, 0);
 }
 function leaveAdd() {
-  if (saving || draftEnvironmentWriting) return;
+  if (saving || draftEnvironmentWriting || openingLocalHtml) return;
   resetClone();
   draftEnvironmentPending = false; draftEnvironmentWriting = false;
   pickerGeneration++; dropGeneration++; draftGeneration++; draftExampleGeneration++; draft = undefined; addPage.hidden = true;
@@ -1808,9 +1812,11 @@ function commandText(instance: Pick<ProjectDraft["instances"][number], "executab
     ? `"${part.replaceAll('"', '"""')}"` : part).join(" ");
 }
 const updateAddControls = () => {
-  const busy = picking || saving || draftEnvironmentWriting;
+  const busy = picking || openingLocalHtml || saving || draftEnvironmentWriting;
   browse.disabled = busy;
+  openLocalHtml.disabled = busy || pendingDropGeneration === dropGeneration;
   browse.textContent = picking ? "Opening…" : "Browse folder";
+  openLocalHtml.textContent = openingLocalHtml ? "Opening…" : "Open local HTML";
   customButton.disabled = !draft || busy;
   save.disabled = !draft || busy || draftEnvironmentPending;
   localMode.disabled = cloneMode.disabled = busy || cloneView === "progress";
@@ -1821,7 +1827,7 @@ const updateAddControls = () => {
     const write = (setupCards.children[index] as HTMLElement | undefined)?.querySelector<HTMLButtonElement>(".draft-environment-write");
     if (write) write.disabled = busy || draftEnvironmentPending || !state.preview || state.stale || !!state.written;
   }
-  addCancel.disabled = addBack.disabled = addProjectsBack.disabled = saving || draftEnvironmentWriting;
+  addCancel.disabled = addBack.disabled = addProjectsBack.disabled = saving || draftEnvironmentWriting || openingLocalHtml;
 };
 function clearFieldError(key: string, input: HTMLInputElement) {
   delete draftFields[key];
@@ -1884,7 +1890,9 @@ function renderDraft() {
       if (key === "command" && customInstances.has(item)) input.placeholder = "Command required";
       input.oninput = () => {
         if (saving || picking || draftEnvironmentWriting) return;
+        const dropPending = pendingDropGeneration === dropGeneration;
         draftEdited = true; dropGeneration++; draftGeneration++;
+        if (dropPending) updateAddControls();
         change(input.value);
         clearFieldError(`${index}.${key}`, input);
         if (key === "folder") {
@@ -2150,7 +2158,7 @@ async function refreshDraftFolderPreviews(path: string, generation: number) {
   if (generation === draftGeneration) renderDraft();
 }
 async function pickFolder() {
-  if (picking || saving || draftEnvironmentWriting || cloneView !== "local") return;
+  if (picking || openingLocalHtml || saving || draftEnvironmentWriting || cloneView !== "local") return;
   dropGeneration++; draftGeneration++;
   picking = true; const generation = pickerGeneration; updateAddControls(); addError.hidden = true;
   try {
@@ -2172,6 +2180,31 @@ async function pickFolder() {
     if (!addPage.hidden) updateAddControls();
   }
 }
+openLocalHtml.onclick = async () => {
+  if (addPage.hidden || addInstanceProject || cloneView !== "local" || openLocalHtml.disabled) return;
+  openingLocalHtml = true;
+  addError.hidden = true;
+  updateAddControls();
+  try {
+    await invoke<boolean>("open_local_html_preview");
+  } catch (reason) {
+    if (!addPage.hidden) {
+      const code = typeof reason === "object" && reason !== null && "code" in reason ? reason.code : "";
+      addError.textContent = code === "static_preview_unavailable"
+        ? "Choose a standalone folder containing index.html."
+        : "Could not open index.html. Try again.";
+      addError.hidden = false;
+    }
+  } finally {
+    openingLocalHtml = false;
+    if (!addPage.hidden) {
+      updateAddControls();
+      if (document.activeElement === document.body || document.activeElement === openLocalHtml) {
+        openLocalHtml.focus({ preventScroll: true });
+      }
+    }
+  }
+};
 const requestSnapshot = () => {
   if (busy) { dirty = true; return; }
   busy = true;
@@ -2443,7 +2476,7 @@ function renderTopbar() {
   search.closest("label")!.hidden = inSettings;
 }
 projectsNav.onclick = () => {
-  if (appSettingsBusy || saving || draftEnvironmentWriting) return;
+  if (appSettingsBusy || saving || draftEnvironmentWriting || openingLocalHtml) return;
   appSettingsPage.hidden = true;
   page.hidden = false;
   projectsOnly.hidden = summary.hidden = !addPage.hidden || !detailPage.hidden;
@@ -2466,7 +2499,7 @@ sidebarAdd.onclick = () => {
   showAdd();
 };
 async function showAppSettings() {
-  if (appSettingsBusy || saving || settingsSaving || environmentBusy || draftEnvironmentWriting) return;
+  if (appSettingsBusy || saving || settingsSaving || environmentBusy || draftEnvironmentWriting || openingLocalHtml) return;
   if (!detailPage.hidden && (settingsDirty() || environmentDirty())) {
     guardDraft(() => { void showAppSettings(); });
     return;
@@ -2670,7 +2703,7 @@ document.querySelector<HTMLButtonElement>("#detail-stop-all")!.onclick = async (
 };
 browse.onclick = () => void pickFolder();
 void listen<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop", event => {
-  if (addPage.hidden || addInstanceProject || picking || saving || draftEnvironmentWriting || cloneView !== "local") return;
+  if (addPage.hidden || addInstanceProject || picking || openingLocalHtml || saving || draftEnvironmentWriting || cloneView !== "local") return;
   if (!isInsideFolderCard(event.payload.position)) return;
   if (event.payload.paths.length !== 1) {
     addError.textContent = "Drop exactly one project folder.";
@@ -2683,9 +2716,11 @@ void listen<{ paths: string[]; position: { x: number; y: number } }>("tauri://dr
     return;
   }
   const generation = ++dropGeneration;
+  pendingDropGeneration = generation;
   const operation = ++draftGeneration;
   const currentDraft = draft;
   addError.hidden = true;
+  openLocalHtml.disabled = true;
   void invoke<ProjectDraft>("add_project_detect_dropped_folder", { paths: event.payload.paths }).then(result => {
     if (generation !== dropGeneration || operation !== draftGeneration || addPage.hidden || picking || saving || draft !== currentDraft || draftEdited) return;
     applyProjectDraft(result);
@@ -2694,6 +2729,10 @@ void listen<{ paths: string[]; position: { x: number; y: number } }>("tauri://dr
     const code = typeof reason === "object" && reason !== null && "code" in reason ? String(reason.code) : "";
     addError.textContent = code === "invalid_request" ? "Drop exactly one project folder." : code === "detection_failed" ? "Could not read project metadata. Check folder permissions and try again." : "The project folder could not be opened. Try again.";
     addError.hidden = false;
+  }).finally(() => {
+    if (pendingDropGeneration !== generation) return;
+    pendingDropGeneration = undefined;
+    if (generation === dropGeneration && !addPage.hidden) updateAddControls();
   });
 }).catch(() => {});
 addCancel.onclick = addBack.onclick = leaveAdd;
@@ -2970,7 +3009,7 @@ void listen<string>("stackpad://close-request", event => {
   if (closeRequest === requestId) return;
   if (guardedAction || closeRequest) { void invoke("close_handshake_reply", { requestId, allow: false }); return; }
   closeRequest = requestId;
-  if (dependencySetupBusy || saving || environmentBusy || profileCreating || deleteProfileDialog.open || environmentFileSaveDialog.open || draftEnvironmentPending || settingsSaving || vaultBusy || unlockResolve || unlockPending) { closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
+  if (openingLocalHtml || dependencySetupBusy || saving || environmentBusy || profileCreating || deleteProfileDialog.open || environmentFileSaveDialog.open || draftEnvironmentPending || settingsSaving || vaultBusy || unlockResolve || unlockPending) { closeRequest = undefined; void invoke("close_handshake_reply", { requestId, allow: false }); }
   else if (settingsDirty() || environmentDirty()) guardDraft(() => {});
   else { clearEnvironment(); void proceedClose(); }
 }).then(() => invoke("close_handshake_ready")).catch(() => {});

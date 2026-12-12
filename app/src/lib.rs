@@ -1007,6 +1007,7 @@ impl CommandError {
                 "shutdown_failed" => "Some projects could not be stopped. Retry shutdown.",
                 "browser_unavailable" => "No usable browser URL is available.",
                 "browser_open_failed" => "Could not open the browser.",
+                "static_preview_unavailable" => "Choose a standalone folder containing index.html.",
                 _ => "Projects are temporarily unavailable.",
             }
             .to_owned(),
@@ -1208,6 +1209,17 @@ pub fn detect_project(folder: &Path) -> Result<ProjectDraft, CommandError> {
         folder: folder.to_path_buf(),
         instances,
     })
+}
+
+pub fn open_local_html_preview(
+    folder: &Path,
+    open: impl FnOnce(&Path) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    let entry = Detector
+        .static_entry(folder)
+        .map_err(|_| CommandError::new("static_preview_unavailable"))?
+        .ok_or_else(|| CommandError::new("static_preview_unavailable"))?;
+    open(&entry)
 }
 
 pub fn detect_dropped_project(paths: &[PathBuf]) -> Result<ProjectDraft, CommandError> {

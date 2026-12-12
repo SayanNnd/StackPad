@@ -45,6 +45,69 @@ fn fixture(path: &str) -> PathBuf {
         .join(path)
 }
 
+#[test]
+fn local_html_preview_opens_the_selected_index_once_without_saving() {
+    let temp = TempDir::new();
+    let folder = temp.path().join("site café 日本語");
+    fs::create_dir(&folder).unwrap();
+    let index = folder.join("index.html");
+    fs::write(&index, "<!doctype html><title>Portfolio</title>").unwrap();
+    let mut opened = Vec::new();
+
+    stackpad_app::open_local_html_preview(&folder, |path| {
+        opened.push(path.to_owned());
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(opened, [index]);
+    assert!(!temp.path().join("projects.json").exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
+fn local_html_preview_rechecks_a_vanished_or_invalid_index() {
+    let temp = TempDir::new();
+    let index = temp.path().join("index.html");
+    fs::write(&index, "<!doctype html>").unwrap();
+    fs::remove_file(&index).unwrap();
+
+    for state in ["vanished", "directory"] {
+        if state == "directory" {
+            fs::create_dir(&index).unwrap();
+        }
+        let error = stackpad_app::open_local_html_preview(temp.path(), |_| {
+            panic!("must not open a {state} index")
+        })
+        .unwrap_err();
+
+        assert_eq!(error.code, "static_preview_unavailable", "{state}");
+    }
+}
+
+#[test]
+fn local_html_preview_rejects_runnable_node_and_vite_with_an_index() {
+    let temp = TempDir::new();
+    let folder = temp.path();
+    fs::write(folder.join("index.html"), "<!doctype html>").unwrap();
+    for (stack, manifest) in [
+        ("Node", r#"{"scripts":{"start":"node server.js"}}"#),
+        (
+            "Vite",
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"^7.0.0"}}"#,
+        ),
+    ] {
+        fs::write(folder.join("package.json"), manifest).unwrap();
+        let error = stackpad_app::open_local_html_preview(folder, |_| {
+            panic!("must not open a runnable {stack} project as local HTML")
+        })
+        .unwrap_err();
+
+        assert_eq!(error.code, "static_preview_unavailable", "{stack}");
+    }
+}
+
 fn app(temp: &TempDir) -> AppState {
     AppState::open(temp.path().join("projects.json"))
 }

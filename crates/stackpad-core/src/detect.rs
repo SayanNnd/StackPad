@@ -2,7 +2,8 @@ use crate::model::{Command, DetectedInstanceDraft, DetectedStack};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 use toml::Value as TomlValue;
@@ -28,43 +29,75 @@ io_source!(DetectError, Self::Io { source, .. } => source);
 pub struct Detector;
 type DetectionRule<'a> = &'a dyn Fn(&Path) -> Result<Vec<DetectedInstanceDraft>, DetectError>;
 impl Detector {
-    pub fn detect(&self, folder: &Path) -> Result<Detection, DetectError> {
-        let package = read_json(&folder.join("package.json"))?;
-        let app = read_json(&folder.join("app.json"))?;
-        let scripts = package.as_ref().and_then(|v| v.get("scripts"));
-        let has_script = |name: &str| {
-            scripts
-                .and_then(Value::as_object)
-                .is_some_and(|scripts| scripts.get(name).is_some_and(Value::is_string))
-        };
-        let expo = package.as_ref().is_some_and(|v| has_dependency(v, "expo"))
-            || app
-                .as_ref()
-                .and_then(|v| v.get("expo"))
-                .is_some_and(Value::is_object);
-        let dev = has_script("dev");
-        let start = has_script("start");
-        let vite = package.as_ref().is_some_and(|v| has_dependency(v, "vite"))
-            || (dev
-                && scripts
-                    .and_then(|v| v.get("dev"))
-                    .and_then(Value::as_str)
-                    .is_some_and(runs_vite));
-        let stack = if expo {
-            DetectedStack::Expo
-        } else if vite {
-            DetectedStack::Vite
-        } else if start || dev {
-            DetectedStack::Node
+    /// Finds a standalone root `index.html` without suggesting a runnable instance.
+    pub fn static_entry(&self, folder: &Path) -> Result<Option<PathBuf>, DetectError> {
+        if folder.as_os_str().is_empty()
+            || folder.components().any(|part| part == Component::ParentDir)
+        {
+            return Ok(None);
+        }
+        // Remove trailing separators and `.` so metadata checks the directory itself.
+        let folder: PathBuf = folder.components().collect();
+        #[cfg(windows)]
+        {
+            use std::path::Prefix;
+            match folder.components().next() {
+                Some(Component::Prefix(prefix))
+                    if folder.is_absolute()
+                        && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
+                Some(Component::Prefix(_) | Component::RootDir) => return Ok(None),
+                _ => {}
+            }
+        }
+        let absolute = if folder.is_absolute() {
+            folder.clone()
         } else {
-            DetectedStack::Unknown
+            std::env::current_dir()
+                .map_err(|source| DetectError::Io {
+                    path: folder.clone(),
+                    source,
+                })?
+                .join(&folder)
         };
-        let selected = match stack {
-            DetectedStack::Vite => Some("dev"),
-            DetectedStack::Expo | DetectedStack::Node if start => Some("start"),
-            DetectedStack::Expo | DetectedStack::Node if dev => Some("dev"),
-            _ => None,
-        };
+        #[cfg(windows)]
+        if !matches!(
+            absolute.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+        ) {
+            return Ok(None);
+        }
+        let directories: Vec<_> = absolute
+            .ancestors()
+            .take_while(|path| path.has_root())
+            .collect();
+        // Check parents before probing any child through them.
+        for directory in directories.into_iter().rev() {
+            if !plain_metadata(directory)?.is_some_and(|metadata| metadata.is_dir()) {
+                return Ok(None);
+            }
+        }
+        let entry = absolute.join("index.html");
+        if !plain_metadata(&entry)?.is_some_and(|metadata| metadata.is_file()) {
+            return Ok(None);
+        }
+
+        let package = read_json(&absolute.join("package.json"), true)?;
+        if package.as_ref().is_some_and(|v| has_dependency(v, "next")) {
+            return Ok(None);
+        }
+        let app = read_json(&absolute.join("app.json"), true)?;
+        let (stack, _) = detect_scripts(&absolute, package.as_ref(), app.as_ref());
+        if stack != DetectedStack::Unknown {
+            return Ok(None);
+        }
+        Ok(Some(folder.join("index.html")))
+    }
+
+    pub fn detect(&self, folder: &Path) -> Result<Detection, DetectError> {
+        let package = read_json(&folder.join("package.json"), false)?;
+        let app = read_json(&folder.join("app.json"), false)?;
+        let (stack, selected) = detect_scripts(folder, package.as_ref(), app.as_ref());
         let manager = self.package_manager(folder)?;
         let executable = match manager {
             PackageManager::Npm => "npm",
@@ -72,15 +105,9 @@ impl Detector {
             PackageManager::Yarn => "yarn",
             PackageManager::Bun => "bun",
         };
-        let command = selected.and_then(|name| {
-            let script = scripts?.get(name)?.as_str()?;
-            if script.trim().is_empty() {
-                return None;
-            }
-            Some(Command {
-                executable: PathBuf::from(executable),
-                args: vec!["run".into(), name.into()],
-            })
+        let command = selected.map(|name| Command {
+            executable: PathBuf::from(executable),
+            args: vec!["run".into(), name.into()],
         });
         Ok(Detection { stack, command })
     }
@@ -180,6 +207,47 @@ impl Detector {
         resolve_name_collisions(&mut drafts);
         Ok(drafts)
     }
+}
+
+fn detect_scripts(
+    folder: &Path,
+    package: Option<&Value>,
+    app: Option<&Value>,
+) -> (DetectedStack, Option<&'static str>) {
+    let scripts = package.and_then(|v| v.get("scripts"));
+    let script = |name: &str| scripts.and_then(|v| v.get(name)).and_then(Value::as_str);
+    let dev = script("dev");
+    let start = script("start");
+    let expo = package.is_some_and(|v| has_dependency(v, "expo"))
+        || app
+            .and_then(|v| v.get("expo"))
+            .is_some_and(Value::is_object);
+    let vite = package.is_some_and(|v| has_dependency(v, "vite")) || dev.is_some_and(runs_vite);
+    let next_pair = package.is_some_and(|v| has_dependency(v, "next"))
+        && dev.is_some_and(|script| runs_next(script, "dev"))
+        && start.is_some_and(|script| runs_next(script, "start"));
+
+    let stack = if expo {
+        DetectedStack::Expo
+    } else if vite {
+        DetectedStack::Vite
+    } else if start.is_some() || dev.is_some() {
+        DetectedStack::Node
+    } else {
+        DetectedStack::Unknown
+    };
+    let selected = match stack {
+        DetectedStack::Vite => dev.map(|script| ("dev", script)),
+        DetectedStack::Node if next_pair && next_static_export(folder) => {
+            dev.map(|script| ("dev", script))
+        }
+        DetectedStack::Expo | DetectedStack::Node => start
+            .map(|script| ("start", script))
+            .or(dev.map(|script| ("dev", script))),
+        _ => None,
+    };
+    let selected = selected.and_then(|(name, script)| (!script.trim().is_empty()).then_some(name));
+    (stack, selected)
 }
 
 fn cargo_rule(folder: &Path) -> Result<Vec<DetectedInstanceDraft>, DetectError> {
@@ -586,14 +654,7 @@ fn scan_with_rules(
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & 0x400 != 0 {
-                    continue;
-                }
-            }
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if metadata.is_dir() && !is_link(&metadata) {
                 children.push(path);
             }
         }
@@ -603,8 +664,43 @@ fn scan_with_rules(
     Ok(drafts)
 }
 
-fn read_json(path: &Path) -> Result<Option<Value>, DetectError> {
-    let metadata = match fs::metadata(path) {
+fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, DetectError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok((!is_link(&metadata)).then_some(metadata)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(DetectError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn read_json(path: &Path, local_only: bool) -> Result<Option<Value>, DetectError> {
+    let metadata = if local_only {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -614,6 +710,12 @@ fn read_json(path: &Path) -> Result<Option<Value>, DetectError> {
             });
         }
     };
+    if local_only && is_link(&metadata) {
+        return Err(DetectError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, "Linked project metadata"),
+        });
+    }
     if !metadata.is_file() {
         return Ok(None);
     }
@@ -640,6 +742,194 @@ fn runs_vite(script: &str) -> bool {
         (before.is_none_or(char::is_whitespace) || before == Some('/') || before == Some('\\'))
             && (after.is_none_or(char::is_whitespace) || after == Some('.'))
     })
+}
+
+fn runs_next(script: &str, subcommand: &str) -> bool {
+    script
+        .split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .eq(["next", subcommand])
+}
+
+fn next_static_export(folder: &Path) -> bool {
+    const MAX_CONFIG_BYTES: usize = 64 * 1024;
+    for name in ["next.config.js", "next.config.mjs", "next.config.ts"] {
+        let path = folder.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            _ => return false,
+        }
+        // An unreadable or unsupported higher-priority config must not select a lower one.
+        let mut text = String::new();
+        return fs::File::open(path)
+            .and_then(|file| {
+                file.take((MAX_CONFIG_BYTES + 1) as u64)
+                    .read_to_string(&mut text)
+            })
+            .is_ok()
+            && text.len() <= MAX_CONFIG_BYTES
+            && config_tokens(&text)
+                .and_then(|tokens| exported_config(&tokens, name))
+                .unwrap_or(false);
+    }
+    false
+}
+
+fn config_identifier_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$')
+}
+
+fn config_string(token: &str) -> bool {
+    token.starts_with(['\'', '"'])
+}
+
+fn config_tokens(mut text: &str) -> Option<Vec<&str>> {
+    let mut tokens = Vec::new();
+    text = text.trim_start_matches('\u{feff}');
+    loop {
+        text = text.trim_start();
+        let Some(&first) = text.as_bytes().first() else {
+            return Some(tokens);
+        };
+        if let Some(comment) = text.strip_prefix("//") {
+            text = comment
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |end| &comment[end..]);
+            continue;
+        }
+        if let Some(comment) = text.strip_prefix("/*") {
+            text = &comment[comment.find("*/")? + 2..];
+            continue;
+        }
+        let end = match first {
+            b'\'' | b'"' => {
+                let mut escaped = false;
+                let mut closing = None;
+                for (index, character) in text[1..].char_indices() {
+                    if matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                        return None;
+                    }
+                    if escaped {
+                        escaped = false;
+                    } else if character == '\\' {
+                        escaped = true;
+                    } else if character == char::from(first) {
+                        closing = Some(index + 2);
+                        break;
+                    }
+                }
+                closing?
+            }
+            b'{' | b'}' | b'[' | b']' | b'=' | b':' | b';' | b',' | b'.' => 1,
+            byte if config_identifier_start(byte) => text
+                .bytes()
+                .take_while(|byte| config_identifier_start(*byte) || byte.is_ascii_digit())
+                .count(),
+            byte if byte.is_ascii_digit() || byte == b'-' => text
+                .bytes()
+                .take_while(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')
+                })
+                .count(),
+            _ => return None,
+        };
+        tokens.push(&text[..end]);
+        text = &text[end..];
+    }
+}
+
+// Recognize data-only config declarations and a final direct export. Reject
+// runtime imports, mutations, wrappers, spreads and computed property names.
+fn exported_config(mut tokens: &[&str], name: &str) -> Option<bool> {
+    if name.ends_with(".ts")
+        && let [
+            "import",
+            "type",
+            "{",
+            "NextConfig",
+            "}",
+            "from",
+            "'next'" | "\"next\"",
+            rest @ ..,
+        ] = tokens
+    {
+        tokens = rest.strip_prefix(&[";"]).unwrap_or(rest);
+    }
+    let mut bindings = BTreeMap::new();
+    while let ["const", binding, rest @ ..] = tokens {
+        if !binding.bytes().next().is_some_and(config_identifier_start) || *binding == "module" {
+            return None;
+        }
+        let rest = if name.ends_with(".ts") {
+            rest.strip_prefix(&[":", "NextConfig"]).unwrap_or(rest)
+        } else {
+            rest
+        };
+        let (is_export, rest) = config_value(rest.strip_prefix(&["="])?, 0)?;
+        if bindings.insert(*binding, is_export).is_some() {
+            return None;
+        }
+        tokens = rest.strip_prefix(&[";"]).unwrap_or(rest);
+    }
+    let value = match tokens {
+        ["export", "default", rest @ ..] => rest,
+        ["module", ".", "exports", "=", rest @ ..] if !name.ends_with(".mjs") => rest,
+        _ => return None,
+    };
+    match value {
+        [binding] | [binding, ";"] => bindings.get(binding).copied(),
+        ["{", ..] => {
+            let (is_export, rest) = config_value(value, 0)?;
+            matches!(rest, [] | [";"]).then_some(is_export)
+        }
+        _ => None,
+    }
+}
+
+fn config_value<'tokens, 'text>(
+    tokens: &'tokens [&'text str],
+    depth: usize,
+) -> Option<(bool, &'tokens [&'text str])> {
+    if depth == 32 {
+        return None;
+    }
+    let (&first, rest) = tokens.split_first()?;
+    let closing = match first {
+        "{" => "}",
+        "[" => "]",
+        "true" | "false" | "null" => return Some((false, rest)),
+        _ if config_string(first) || first.parse::<f64>().is_ok() => return Some((false, rest)),
+        _ => return None,
+    };
+    let mut rest = rest;
+    let mut output = None;
+    while rest.first() != Some(&closing) {
+        if first == "{" {
+            let [key, ":", value @ ..] = rest else {
+                return None;
+            };
+            let key = if config_string(key) && !key.contains('\\') {
+                &key[1..key.len() - 1]
+            } else if key.bytes().next().is_some_and(config_identifier_start) {
+                key
+            } else {
+                return None;
+            };
+            if key == "output" {
+                if output.is_some() {
+                    return None;
+                }
+                output = Some(matches!(value.first(), Some(&("'export'" | "\"export\""))));
+            }
+            rest = value;
+        }
+        (_, rest) = config_value(rest, depth + 1)?;
+        if rest.first() != Some(&closing) {
+            rest = rest.strip_prefix(&[","])?;
+        }
+    }
+    Some((output == Some(true), &rest[1..]))
 }
 
 #[cfg(test)]

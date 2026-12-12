@@ -1226,6 +1226,111 @@ test("Detected setup separates selection from labelled fields and preserves the 
   layout.done();
 });
 
+for (const [outcome, response] of [
+  ["picker cancellation", { value: false }],
+  ["success", { value: true }],
+  ["unavailable index", {
+    error: {
+      code: "static_preview_unavailable",
+      message: "Choose a standalone folder containing index.html.",
+    },
+  }],
+]) {
+  test(`Local HTML preview stays in Add Project after ${outcome}`, async t => {
+    const page = await openDesktop(t, { open_local_html_preview: response });
+    await openAdd(page);
+    const add = addScreen(page);
+    const folder = add.locator("#folder-card");
+    const preview = button(folder, "Open local HTML");
+    const browse = button(folder, "Browse folder");
+    const clone = button(add, "Clone from URL");
+    const requestCount = await page.evaluate(() => window.projectsFixture.requests.length);
+    const originalUrl = page.url();
+    assert.ok(await browse.isVisible());
+
+    await preview.click();
+    const alert = add.getByRole("alert");
+    if (response.error) {
+      await alert.filter({ hasText: /index\.html/i }).waitFor();
+    } else {
+      assert.equal(await alert.count(), 0, "success and cancellation should not display an error");
+    }
+
+    assert.ok(await add.getByRole("heading", { name: "Add project", exact: true }).isVisible());
+    assert.ok(await add.getByText(/choose a folder or clone a repository to detect/i).isVisible());
+    assert.equal(await add.getByRole("article").count(), 0);
+    assert.ok(await saveProject(page).isDisabled());
+    assert.ok(await browse.isEnabled());
+    assert.equal(await clone.getAttribute("aria-pressed"), "false");
+    assert.equal(page.url(), originalUrl);
+    assert.equal(page.context().pages().length, 1);
+
+    const requests = await page.evaluate(start => window.projectsFixture.requests
+      .slice(start).map(({ command, args }) => [command, args ?? {}]), requestCount);
+    assert.deepEqual(requests, [["open_local_html_preview", {}]]);
+  });
+}
+
+test("Local HTML picker cancellation preserves a deferred folder drop", async t => {
+  const dropCommand = "add_project_detect_dropped_folder";
+  const previewCommand = "open_local_html_preview";
+  const page = await openDesktop(t, {
+    [dropCommand]: { deferred: true },
+    [previewCommand]: { value: false },
+  });
+  await openAdd(page);
+  const add = addScreen(page);
+  const folderCard = add.locator("#folder-card");
+  const preview = button(folderCard, "Open local HTML");
+  const requestCount = await folderCard.evaluate((card, path) => {
+    const fixture = window.projectsFixture;
+    const before = fixture.requests.length;
+    const rect = card.getBoundingClientRect();
+    fixture.emit("tauri://drag-drop", {
+      paths: [path],
+      position: {
+        x: (rect.left + rect.width / 2) * devicePixelRatio,
+        y: (rect.top + rect.height / 2) * devicePixelRatio,
+      },
+    });
+    return before;
+  }, draft.folder);
+  assert.deepEqual(await calls(page, dropCommand), [{ paths: [draft.folder] }]);
+
+  // Try while detection is pending; click() here must not wait for the button to become enabled.
+  await preview.evaluate(button => button.click());
+  const prematurePreviews = (await calls(page, previewCommand)).length;
+  await page.evaluate(async ({ command, result }) => {
+    window.projectsFixture.resolve(command, result);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  }, { command: dropCommand, result: draft });
+  const droppedFolder = folderCard.getByText(draft.folder, { exact: true });
+  assert.deepEqual({
+    prematurePreviews,
+    dropApplied: await droppedFolder.isVisible(),
+  }, { prematurePreviews: 0, dropApplied: true });
+
+  await preview.click();
+  assert.ok(await droppedFolder.isVisible());
+  assert.equal(await add.getByRole("alert").count(), 0);
+  const cards = add.getByRole("article");
+  assert.equal(await cards.count(), draft.instances.length);
+  for (const [index, instance] of draft.instances.entries()) {
+    const card = cards.nth(index);
+    assert.equal(await card.getByRole("checkbox", { name: instance.name }).isChecked(), instance.selected);
+    await expectValue(card.getByRole("textbox", { name: /name/i }), instance.name);
+    await expectValue(card.getByRole("textbox", { name: /working directory/i }), instance.workingDir);
+    await expectValue(card.getByRole("textbox", { name: /command/i }), [instance.executable, ...instance.args].join(" "));
+  }
+  assert.ok(await saveProject(page).isEnabled());
+
+  const requests = await page.evaluate(start => window.projectsFixture.requests
+    .slice(start)
+    .map(({ command }) => command)
+    .filter(command => !["draft_environment_example", "draft_environment_file_preview"].includes(command)), requestCount);
+  assert.deepEqual(requests, [dropCommand, previewCommand]);
+});
+
 test("Add instance keeps a single selection and saves only the selected draft", async t => {
   const page = await openDesktop(t);
   await openDetail(page);

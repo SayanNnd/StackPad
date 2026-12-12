@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,12 +11,14 @@ struct TempDirectory(PathBuf);
 
 impl TempDirectory {
     fn new() -> Self {
-        let unique = SystemTime::now()
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "stackpad-discovery-{}-{unique}",
+            "stackpad-discovery-{}-{timestamp}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
@@ -302,4 +305,301 @@ fn unreadable_nested_package_is_omitted_but_readable_descendant_is_found() {
         .unwrap();
 
     assert_eq!(suggested_paths(&temp.0), vec![child]);
+}
+
+#[test]
+fn root_html_is_a_static_entry_without_a_runnable_draft() {
+    let temp = TempDirectory::new();
+    let index = temp.0.join("index.html");
+    fs::write(&index, "<!doctype html><title>Portfolio</title>").unwrap();
+
+    assert!(suggested_paths(&temp.0).is_empty());
+    assert_eq!(Detector.static_entry(&temp.0).unwrap(), Some(index));
+}
+
+#[test]
+fn static_entry_requires_a_file() {
+    let temp = TempDirectory::new();
+    fs::create_dir(temp.0.join("index.html")).unwrap();
+
+    assert_eq!(Detector.static_entry(&temp.0).unwrap(), None);
+}
+
+#[test]
+fn static_entry_does_not_search_export_or_build_subfolders() {
+    let temp = TempDirectory::new();
+    for name in ["out", "dist"] {
+        let folder = temp.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("index.html"), "<!doctype html>").unwrap();
+    }
+
+    assert_eq!(Detector.static_entry(&temp.0).unwrap(), None);
+    assert!(suggested_paths(&temp.0).is_empty());
+}
+
+#[test]
+fn explicitly_selected_export_folder_has_a_static_entry() {
+    let temp = TempDirectory::new();
+    let out = temp.0.join("out");
+    fs::create_dir(&out).unwrap();
+    let index = out.join("index.html");
+    fs::write(&index, "<!doctype html><title>Exported Portfolio</title>").unwrap();
+
+    assert_eq!(Detector.static_entry(&out).unwrap(), Some(index));
+}
+
+#[test]
+fn root_html_preserves_existing_stack_defaults() {
+    let temp = TempDirectory::new();
+    for (name, manifest, stack, script) in [
+        (
+            "vite",
+            r#"{"scripts":{"dev":"vite","start":"vite preview"},"devDependencies":{"vite":"^7.0.0"}}"#,
+            DetectedStack::Vite,
+            "dev",
+        ),
+        (
+            "node",
+            r#"{"scripts":{"dev":"node --watch server.js","start":"node server.js"}}"#,
+            DetectedStack::Node,
+            "start",
+        ),
+        (
+            "expo",
+            r#"{"scripts":{"dev":"expo start --web","start":"expo start"},"dependencies":{"expo":"^54.0.0"}}"#,
+            DetectedStack::Expo,
+            "start",
+        ),
+    ] {
+        let folder = temp.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("package.json"), manifest).unwrap();
+        fs::write(folder.join("index.html"), "<!doctype html>").unwrap();
+
+        assert_eq!(Detector.static_entry(&folder).unwrap(), None, "{name}");
+        let drafts = Detector.suggest_instances(&folder).unwrap();
+        assert_eq!(drafts.len(), 1, "{name}");
+        assert_eq!(drafts[0].stack, stack, "{name}");
+        assert_eq!(drafts[0].command.executable, Path::new("npm"), "{name}");
+        assert_eq!(drafts[0].command.args, ["run", script], "{name}");
+    }
+}
+
+#[test]
+fn expo_config_without_scripts_still_takes_precedence_over_root_html() {
+    let temp = TempDirectory::new();
+    fs::write(temp.0.join("app.json"), r#"{"expo":{"name":"mobile"}}"#).unwrap();
+    fs::write(temp.0.join("index.html"), "<!doctype html>").unwrap();
+
+    assert_eq!(Detector.static_entry(&temp.0).unwrap(), None);
+    assert!(suggested_paths(&temp.0).is_empty());
+}
+
+#[test]
+fn vite_dependency_without_scripts_still_takes_precedence_over_root_html() {
+    let temp = TempDirectory::new();
+    fs::write(
+        temp.0.join("package.json"),
+        r#"{"name":"frontend","devDependencies":{"vite":"^7.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(temp.0.join("index.html"), "<!doctype html>").unwrap();
+
+    assert_eq!(Detector.static_entry(&temp.0).unwrap(), None);
+    assert!(suggested_paths(&temp.0).is_empty());
+}
+
+#[test]
+fn next_export_suggests_package_manager_dev_instead_of_next_start() {
+    let temp = TempDirectory::new();
+    fs::write(
+        temp.0.join("package.json"),
+        r#"{"name":"portfolio","private":true,"scripts":{"dev":"next dev","build":"next build","start":"next start"},"dependencies":{"next":"^15.0.0","react":"^19.0.0","react-dom":"^19.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("next.config.ts"),
+        "import type { NextConfig } from 'next';\nconst config: NextConfig = { output: \"export\" };\nexport default config;\n",
+    )
+    .unwrap();
+    fs::write(temp.0.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+    let drafts = Detector.suggest_instances(&temp.0).unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].command.executable, Path::new("pnpm"));
+    assert_eq!(drafts[0].command.args, ["run", "dev"]);
+}
+
+#[test]
+fn next_without_the_conventional_script_pair_keeps_start() {
+    let temp = TempDirectory::new();
+    for (name, scripts) in [
+        (
+            "custom-start",
+            r#"{"dev":"next dev","start":"node server.js"}"#,
+        ),
+        ("missing-dev", r#"{"start":"next start"}"#),
+        (
+            "unrelated-dev",
+            r#"{"dev":"node scripts/dev.js","start":"next start"}"#,
+        ),
+    ] {
+        let folder = temp.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("package.json"),
+            format!(r#"{{"scripts":{scripts},"dependencies":{{"next":"^15.0.0"}}}}"#),
+        )
+        .unwrap();
+
+        let drafts = Detector.suggest_instances(&folder).unwrap();
+        assert_eq!(drafts.len(), 1, "{name}");
+        assert_eq!(drafts[0].command.executable, Path::new("npm"), "{name}");
+        assert_eq!(drafts[0].command.args, ["run", "start"], "{name}");
+    }
+}
+
+fn next_project(temp: &TempDirectory, name: &str) -> PathBuf {
+    let folder = temp.0.join(name);
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join("package.json"),
+        r#"{"scripts":{"dev":"next dev","build":"next build","start":"next start"},"dependencies":{"next":"^15.0.0"}}"#,
+    )
+    .unwrap();
+    folder
+}
+
+#[test]
+fn conventional_next_server_keeps_start_without_literal_export_config() {
+    let temp = TempDirectory::new();
+    for (name, config) in [
+        ("no-config", None),
+        (
+            "standalone",
+            Some("module.exports = { output: 'standalone' };"),
+        ),
+    ] {
+        let folder = next_project(&temp, name);
+        if let Some(config) = config {
+            fs::write(folder.join("next.config.js"), config).unwrap();
+        }
+
+        let drafts = Detector.suggest_instances(&folder).unwrap();
+        assert_eq!(drafts.len(), 1, "{name}");
+        assert_eq!(drafts[0].command.args, ["run", "start"], "{name}");
+    }
+}
+
+#[test]
+fn root_next_export_preserves_start_that_targets_another_app_after_flags() {
+    let temp = TempDirectory::new();
+    fs::write(
+        temp.0.join("package.json"),
+        r#"{"scripts":{"dev":"next dev","build":"next build","start":"next start --port 4000 apps/server"},"dependencies":{"next":"^15.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("next.config.js"),
+        "module.exports = { output: 'export' };",
+    )
+    .unwrap();
+
+    let drafts = Detector.suggest_instances(&temp.0).unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].command.args, ["run", "start"]);
+}
+
+#[test]
+fn only_literal_output_on_the_exported_next_config_selects_dev() {
+    let temp = TempDirectory::new();
+    for (name, config) in [
+        (
+            "comment",
+            "/* module.exports = { output: 'export' }; */\nmodule.exports = {};",
+        ),
+        (
+            "string",
+            "const mention = \"module.exports = { output: 'export' };\";\nmodule.exports = {};",
+        ),
+        ("nested", "module.exports = { env: { output: 'export' } };"),
+        (
+            "unexported",
+            "const other = { output: 'export' };\nmodule.exports = {};",
+        ),
+    ] {
+        let folder = next_project(&temp, name);
+        fs::write(folder.join("next.config.js"), config).unwrap();
+
+        let drafts = Detector.suggest_instances(&folder).unwrap();
+        assert_eq!(drafts.len(), 1, "{name}");
+        assert_eq!(drafts[0].command.args, ["run", "start"], "{name}");
+    }
+}
+
+#[test]
+fn next_config_is_not_executed_to_resolve_a_dynamic_output() {
+    let temp = TempDirectory::new();
+    let folder = next_project(&temp, "dynamic");
+    fs::write(
+        folder.join("next.config.js"),
+        r#"
+function mode() {
+    require('node:fs').writeFileSync(__dirname + '/config-executed', '');
+    return 'export';
+}
+module.exports = { output: mode() };
+"#,
+    )
+    .unwrap();
+
+    let drafts = Detector.suggest_instances(&folder).unwrap();
+    assert!(!folder.join("config-executed").exists());
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].command.args, ["run", "start"]);
+}
+
+#[test]
+fn direct_commonjs_and_es_module_next_export_configs_select_dev() {
+    let temp = TempDirectory::new();
+    for (file, config) in [
+        ("next.config.js", "module.exports = { output: 'export' };"),
+        ("next.config.mjs", "export default { output: \"export\" };"),
+    ] {
+        let folder = next_project(&temp, file);
+        fs::write(folder.join(file), config).unwrap();
+
+        let drafts = Detector.suggest_instances(&folder).unwrap();
+        assert_eq!(drafts.len(), 1, "{file}");
+        assert_eq!(drafts[0].command.args, ["run", "dev"], "{file}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn static_entry_rejects_a_child_beneath_a_junction() {
+    let temp = TempDirectory::new();
+    let site = temp.0.join("target").join("site");
+    fs::create_dir_all(&site).unwrap();
+    let index = site.join("index.html");
+    fs::write(&index, "<!doctype html>").unwrap();
+
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "linked", "target"])
+        .current_dir(&temp.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "create scratch junction: {:?}",
+        output.status
+    );
+
+    let linked = temp.0.join("linked");
+    let result = Detector.static_entry(&linked.join("site"));
+    fs::remove_dir(&linked).unwrap();
+
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(Detector.static_entry(&site).unwrap(), Some(index));
 }

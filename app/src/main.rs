@@ -1211,6 +1211,36 @@ async fn add_project_pick_folder(
 }
 
 #[tauri::command]
+async fn open_local_html_preview(
+    window: tauri::WebviewWindow,
+) -> Result<bool, stackpad_app::CommandError> {
+    let open_failed = || stackpad_app::CommandError {
+        code: "static_preview_open_failed".into(),
+        message: "Could not open index.html. Try again.".into(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .blocking_pick_folder()
+        else {
+            return Ok(false);
+        };
+        let folder = folder.into_path().map_err(|_| stackpad_app::CommandError {
+            code: "static_preview_unavailable".into(),
+            message: "Choose a standalone folder containing index.html.".into(),
+        })?;
+        stackpad_app::open_local_html_preview(&folder, |path| {
+            tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| open_failed())
+        })?;
+        Ok(true)
+    })
+    .await
+    .unwrap_or_else(|_| Err(open_failed()))
+}
+
+#[tauri::command]
 async fn project_instance_detect(
     project_id: String,
     state: tauri::State<'_, Arc<AppState>>,
@@ -1465,6 +1495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_settings_get,
             instance_settings_save,
             add_project_pick_folder,
+            open_local_html_preview,
             add_project_detect_dropped_folder,
             project_add,
             dependency_setup_preview,
