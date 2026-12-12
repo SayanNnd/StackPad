@@ -429,6 +429,62 @@ fn session_for<'a>(
     Session::new(project, backend, logs, store, events)
 }
 
+#[test]
+fn starting_an_unsaved_session_does_not_create_project_store_files() {
+    let (temp, logs) = temporary_logs();
+    let store_path = temp.0.join("projects.json");
+    let lock_path = temp.0.join("projects.json.lock");
+    let mut store = ProjectStore::open(store_path.clone());
+    let project = session_project("frontend");
+    let id = project.instances[0].id.clone();
+    let backend = FakeBackend::default();
+    let (sender, _receiver) = mpsc::channel();
+    let mut session = session_for(project, &backend, sender, &logs, &mut store);
+
+    assert!(!store_path.try_exists().unwrap());
+    assert!(!lock_path.try_exists().unwrap());
+    session.start(&id).unwrap();
+    assert_eq!(session.status(&id).unwrap().state(), InstanceState::Running);
+
+    assert!(
+        !store_path.try_exists().unwrap(),
+        "an unsaved run must not create projects.json"
+    );
+    assert!(
+        !lock_path.try_exists().unwrap(),
+        "an unsaved run must not create projects.json.lock"
+    );
+}
+
+#[test]
+fn starting_an_unsaved_session_leaves_an_unrelated_project_store_untouched() {
+    let (temp, logs) = temporary_logs();
+    let stored = session_project("saved");
+    let mut store = saved_session_store(&temp, &stored);
+    let store_path = temp.0.join("projects.json");
+    let lock_path = temp.0.join("projects.json.lock");
+    fs::remove_file(&lock_path).unwrap();
+    let original = fs::read(&store_path).unwrap();
+
+    let mut project = session_project("frontend");
+    project.id = ProjectId::new("unsaved-project".into()).unwrap();
+    let id = project.instances[0].id.clone();
+    let backend = FakeBackend::default();
+    let (sender, _receiver) = mpsc::channel();
+    let mut session = session_for(project, &backend, sender, &logs, &mut store);
+
+    session.start(&id).unwrap();
+    assert_eq!(session.status(&id).unwrap().state(), InstanceState::Running);
+    assert!(
+        fs::read(&store_path).unwrap() == original,
+        "an unsaved run must not rewrite unrelated project metadata"
+    );
+    assert!(
+        !lock_path.try_exists().unwrap(),
+        "an unsaved run must not create a lock for unrelated project metadata"
+    );
+}
+
 impl FakeBackend {
     fn emit(&self, id: &str, event: ProcessEvent) {
         let terminal = matches!(event, ProcessEvent::Exited { .. });

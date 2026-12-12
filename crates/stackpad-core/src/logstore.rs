@@ -34,10 +34,23 @@ impl LogStore {
         project: &ProjectId,
         instance: &InstanceId,
     ) -> Result<LogFile, LogStoreError> {
+        self.open_run(&encode_id(project.as_str()), &encode_id(instance.as_str()))
+    }
+
+    pub(crate) fn open_named(
+        &self,
+        project: &str,
+        instance: &str,
+    ) -> Result<LogFile, LogStoreError> {
+        self.open_run(
+            &filename_label(project, 72, "Project"),
+            &filename_label(instance, 48, "Instance"),
+        )
+    }
+
+    fn open_run(&self, project: &str, instance: &str) -> Result<LogFile, LogStoreError> {
         fs::create_dir_all(&self.directory).map_err(LogStoreError::Io)?;
         let timestamp = utc_timestamp(SystemTime::now()).map_err(LogStoreError::Io)?;
-        let project = encode_id(project.as_str());
-        let instance = encode_id(instance.as_str());
 
         for attempt in 0..=999 {
             let path = self
@@ -60,6 +73,32 @@ impl LogStore {
             io::ErrorKind::AlreadyExists,
             "all log filename attempts already exist",
         )))
+    }
+}
+
+fn filename_label(value: &str, max_bytes: usize, fallback: &str) -> String {
+    // Without dots, neither label can terminate the filename at a Windows device name.
+    // The suffix keeps names like CON and COM1 from being device names themselves.
+    let mut label = String::new();
+    let mut separate = false;
+    for ch in value.chars() {
+        if !(ch.is_alphanumeric() || matches!(ch, '-' | '_')) {
+            separate = !label.is_empty();
+            continue;
+        }
+        if label.len() + usize::from(separate) + ch.len_utf8() > max_bytes {
+            break;
+        }
+        if separate {
+            label.push(' ');
+            separate = false;
+        }
+        label.push(ch);
+    }
+    if label.is_empty() {
+        fallback.to_owned()
+    } else {
+        label
     }
 }
 

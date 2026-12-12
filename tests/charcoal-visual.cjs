@@ -568,6 +568,64 @@ async function centeredDialog(dialog, layout, label) {
 }
 
 // 03 Project Detail, 04 Environment, 05 App Settings.
+test("Detail instance rows leave vertical space around centered content", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  const layout = checkLayout();
+  for (const [width, height] of [[1440, 900], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    const rows = page.locator("#detail-instances tbody tr");
+    assert.equal(await rows.count(), 3);
+    for (const row of await rows.all()) {
+      const { name, rowHeight, gaps } = await row.evaluate(element => {
+        const rowBox = element.getBoundingClientRect();
+        const identity = element.querySelector(".instance-identity");
+        return {
+          name: identity.querySelector("button").textContent,
+          rowHeight: rowBox.height,
+          gaps: [identity, element.querySelector(".detail-actions")].map(content => {
+            const box = content.getBoundingClientRect();
+            return [box.top - rowBox.top, rowBox.bottom - box.bottom];
+          }),
+        };
+      });
+      layout.check(rowHeight >= 48, `${width}px: ${name} row should be at least 48px tall; got ${rowHeight}px`);
+      for (const [top, bottom] of gaps) {
+        layout.check(top >= 7.5 && bottom >= 7.5 && Math.abs(top - bottom) <= 2,
+          `${width}px: ${name} content should be centered with at least 8px above and below; got ${top}px and ${bottom}px`);
+      }
+    }
+  }
+  layout.done();
+});
+
+test("Projects shows the running count close to its status pill without clipping", async t => {
+  const page = await openProjects(t, populated);
+  const row = projectsPanel(page).getByRole("row", { name: /Orbit workspace/ });
+  const count = row.getByText("2 of 3 running", { exact: true });
+  const layout = checkLayout();
+  await count.waitFor();
+  for (const [width, height] of [[1440, 900], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    await count.scrollIntoViewIfNeeded();
+    const { gap, fits } = await count.evaluate(element => {
+      const countBox = element.getBoundingClientRect();
+      const cell = element.closest("td").getBoundingClientRect();
+      const pill = element.closest("td").querySelector(".status-pill").getBoundingClientRect();
+      return {
+        gap: countBox.top - pill.bottom,
+        fits: element.scrollWidth <= element.clientWidth && countBox.left >= Math.max(cell.left, 0)
+          && countBox.right <= Math.min(cell.right, innerWidth) && pill.top >= Math.max(cell.top, 0)
+          && countBox.bottom <= Math.min(cell.bottom, innerHeight)
+          && element.contains(document.elementFromPoint(countBox.x + countBox.width / 2, countBox.y + countBox.height / 2)),
+      };
+    });
+    layout.check(gap >= 5.5 && gap <= 8.5, `${width}px: expected 6–8px below the status pill; got ${gap}px`);
+    layout.check(fits, `${width}px: running count should be readable without clipping`);
+  }
+  layout.done();
+});
+
 test("Detail shows a compact three-row table and a full-width selected-instance inspector", async t => {
   const page = await openDesktop(t);
   await openDetail(page);
@@ -575,8 +633,9 @@ test("Detail shows a compact three-row table and a full-width selected-instance 
   const row = table.getByRole("row", { name: /Backend API/ });
   await button(row, "Backend API").click();
   const layout = checkLayout();
-  await layout.bounds("three-row instances table", table, { x: 272, y: 287, width: 1140, height: 158 });
-  await layout.bounds("selected-instance inspector", inspector(page), { x: 272, y: 462, width: 1140 });
+  await layout.bounds("three-row instances table", table, { x: 272, y: 287, width: 1140, height: 182 });
+  await layout.bounds("selected instance row", row, { height: 50 });
+  await layout.bounds("selected-instance inspector", inspector(page), { x: 272, y: 486, width: 1140 });
   layout.check(await button(row, "Backend API").getAttribute("aria-current") === "true", "selected instance should be identifiable");
   const selectedFill = await row.evaluate(element => {
     const cell = getComputedStyle(element.cells[0]).backgroundColor;
@@ -595,8 +654,8 @@ test("Logs has a bounded bordered output and forwards filter controls", async t 
   const output = pane.getByRole("log", { name: "Log output" });
   await output.getByText(/EADDRINUSE/).waitFor();
   const layout = checkLayout();
-  await layout.bounds("inspector tabs", inspector(page).getByRole("tablist"), { y: 502, height: 33 }, 4);
-  await layout.bounds("log output", output, { x: 288, y: 598, width: 1108, height: 236 });
+  await layout.bounds("inspector tabs", inspector(page).getByRole("tablist"), { y: 526, height: 33 }, 4);
+  await layout.bounds("log output", output, { x: 288, y: 622, width: 1108, height: 236 });
   layout.check(await output.evaluate(el => parseFloat(getComputedStyle(el).borderTopWidth) > 0), "log output should have a visible border");
   await pane.getByRole("searchbox", { name: "Search logs" }).fill("3001");
   await pane.getByRole("checkbox", { name: "Errors only" }).check();
@@ -614,8 +673,8 @@ test("Expo displays its URL and QR inline above the Logs toolbar", async t => {
   const qr = pane.getByRole("img", { name: /Expo Go QR/ });
   await qr.waitFor();
   const layout = checkLayout();
-  await layout.bounds("inline Expo card", page.locator("#expo-card"), { x: 288, y: 550, width: 1108, height: 124 });
-  await layout.bounds("Expo QR", qr, { x: 1281, y: 562, width: 99, height: 99 }, 6);
+  await layout.bounds("inline Expo card", page.locator("#expo-card"), { x: 288, y: 574, width: 1108, height: 124 });
+  await layout.bounds("Expo QR", qr, { x: 1281, y: 586, width: 99, height: 99 }, 6);
   const urlBox = await url.boundingBox();
   const qrBox = await qr.boundingBox();
   layout.check(urlBox && urlBox.y >= qrBox.y && urlBox.y + urlBox.height <= qrBox.y + qrBox.height,
@@ -633,8 +692,8 @@ test("Instance Settings puts Command and Working folder in two columns", async t
   await command.waitFor();
   await expectValue(command, "npm");
   const layout = checkLayout();
-  await layout.bounds("Command", command, { x: 289, y: 574, width: 540, height: 38 }, 5);
-  await layout.bounds("Working folder", pane.getByRole("textbox", { name: "Working folder" }), { x: 845, y: 574, width: 550, height: 38 }, 5);
+  await layout.bounds("Command", command, { x: 289, y: 598, width: 540, height: 38 }, 5);
+  await layout.bounds("Working folder", pane.getByRole("textbox", { name: "Working folder" }), { x: 845, y: 598, width: 550, height: 38 }, 5);
   const argumentsFields = pane.getByRole("textbox", { name: /^Argument \d+$/ });
   assert.deepEqual(await argumentsFields.evaluateAll(fields => fields.map(field => field.value)), ["run", "dev"]);
   for (const control of [
@@ -650,6 +709,22 @@ test("Instance Settings puts Command and Working folder in two columns", async t
   }
   await screenshot(page, "detail-settings");
   layout.done();
+});
+
+test("Instance Settings leaves at least 8px between Save changes and the workspace status footer", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  await inspector(page).getByRole("tab", { name: "Settings" }).click();
+  const save = button(inspector(page).getByRole("tabpanel", { name: "Settings" }), "Save changes");
+  const footer = page.getByRole("contentinfo", { name: "Workspace status" });
+  await save.waitFor();
+  const buttonBox = await save.boundingBox();
+  const footerBox = await footer.boundingBox();
+  assert.ok(buttonBox && footerBox, "Save changes and the workspace status footer should be visible");
+  const buttonBottom = buttonBox.y + buttonBox.height;
+  const gap = footerBox.y - buttonBottom;
+  assert.ok(gap >= 8,
+    `1440×900: expected at least 8px of clearance; button bottom=${buttonBottom}px, footer top=${footerBox.y}px, gap=${gap}px`);
 });
 
 test("Instance Settings submits the loaded baseline and keeps stale edits with reload guidance", async t => {
@@ -683,8 +758,8 @@ test("Environment aligns selects, distinguishes the plaintext warning, masks val
   const value = pane.getByLabel("Variable value 1", { exact: true });
   const warning = pane.getByText(/plaintext.*outside vault protection/i);
   const layout = checkLayout();
-  await layout.bounds("Launch profile", launch, { x: 418, y: 544, width: 208, height: 38 }, 5);
-  await layout.bounds("Configuration", config, { x: 418, y: 590, width: 208, height: 38 }, 5);
+  await layout.bounds("Launch profile", launch, { x: 418, y: 568, width: 208, height: 38 }, 5);
+  await layout.bounds("Configuration", config, { x: 418, y: 614, width: 208, height: 38 }, 5);
   layout.check(await value.getAttribute("type") === "password" && await value.inputValue() === "", "saved values should stay masked and unfetched");
   layout.check(await warning.isVisible(), "plaintext warning should be visible");
   if (await warning.isVisible()) {

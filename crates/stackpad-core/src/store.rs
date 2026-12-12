@@ -10,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -464,29 +464,22 @@ fn instance_json(i: &Instance) -> Result<Value, StoreError> {
     }))
 }
 
+fn last_run_seconds(time: SystemTime) -> Result<i64, StoreError> {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => {
+            let duration = error.duration();
+            i64::try_from(duration.as_secs())
+                .ok()
+                .and_then(|seconds| seconds.checked_neg())
+                .and_then(|seconds| seconds.checked_sub(i64::from(duration.subsec_nanos() != 0)))
+        }
+    };
+    seconds.ok_or(StoreError::InvalidProject)
+}
+
 fn project_json(project: &Project) -> Result<Value, StoreError> {
-    let last_run = project
-        .last_run
-        .map(|time| {
-            let seconds = match time.duration_since(UNIX_EPOCH) {
-                Ok(duration) => i64::try_from(duration.as_secs()).ok(),
-                Err(error) => {
-                    let duration = error.duration();
-                    i64::try_from(duration.as_secs())
-                        .ok()
-                        .and_then(|seconds| seconds.checked_neg())
-                        .and_then(|seconds| {
-                            if duration.subsec_nanos() == 0 {
-                                Some(seconds)
-                            } else {
-                                seconds.checked_sub(1)
-                            }
-                        })
-                }
-            };
-            seconds.ok_or(StoreError::InvalidProject)
-        })
-        .transpose()?;
+    let last_run = project.last_run.map(last_run_seconds).transpose()?;
     Ok(json!({
         "id": project.id.as_str(),
         "name": project.name,
@@ -2324,6 +2317,59 @@ impl ProjectStore {
         record["metadata"] = project_json(project)?;
         save(&write, &data)
     }
+
+    pub(crate) fn record_last_run(
+        &self,
+        project: &ProjectId,
+        time: SystemTime,
+    ) -> Result<(), StoreError> {
+        let is_project = |record: &Value| record["metadata"]["id"] == project.as_str();
+        let is_saved = {
+            // Check membership without creating a sidecar or a corruption backup.
+            let file = match File::open(&self.path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(StoreError::Io(error)),
+            };
+            let mut bytes = Vec::new();
+            file.take(MAX_STORE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(StoreError::Io)?;
+            if bytes.len() > MAX_STORE_BYTES {
+                return Err(StoreError::CorruptFile { backup: None });
+            }
+            let snapshot: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| StoreError::CorruptFile { backup: None })?;
+            snapshot["projects"]
+                .as_array()
+                .ok_or(StoreError::CorruptFile { backup: None })?
+                .iter()
+                .any(is_project)
+        };
+        if !is_saved {
+            return Ok(());
+        }
+
+        let seconds = last_run_seconds(time)?;
+        let write = StoreWrite::lock(&self.path)?;
+        let mut data = write.load()?;
+        verify_metadata_state(self, &data)?;
+        let Some(record) = data["projects"]
+            .as_array_mut()
+            .ok_or(StoreError::CorruptFile { backup: None })?
+            .iter_mut()
+            .find(|record| is_project(record))
+        else {
+            return Ok(());
+        };
+        let last_run = &mut record["metadata"]["lastRun"];
+        if last_run.as_i64().is_some_and(|saved| saved >= seconds) {
+            return Ok(());
+        }
+        *last_run = json!(seconds);
+        save(&write, &data)
+    }
+
     pub fn remove(&mut self, id: &ProjectId) -> Result<(), StoreError> {
         if id.as_str().is_empty() {
             return Err(StoreError::InvalidProject);

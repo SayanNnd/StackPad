@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use stackpad_app::{
@@ -60,6 +60,7 @@ struct FakeBackend {
     started_with_expected_environment: Mutex<Vec<bool>>,
     stops: Mutex<Vec<String>>,
     stop_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    fail_starts: Mutex<BTreeSet<String>>,
     fail_stops: Mutex<BTreeSet<String>>,
 }
 
@@ -71,6 +72,11 @@ impl ProcessBackend for FakeBackend {
     ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
         let id = instance.id.as_str().to_owned();
         self.starts.lock().unwrap().push(id.clone());
+        if self.fail_starts.lock().unwrap().contains(&id) {
+            return Err(ProcessError::Launch(std::io::Error::other(
+                "injected launch failure",
+            )));
+        }
         self.started_environments
             .lock()
             .unwrap()
@@ -246,6 +252,97 @@ fn one_running_app(temp: &TempDir, backend: Arc<FakeBackend>) -> AppState {
         )],
         backend,
     )
+}
+
+#[test]
+fn successful_launch_persists_project_last_run() {
+    let unix_now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let mut missing_launches = Vec::new();
+    for (label, launch) in [
+        ("Run", AppState::project_run as fn(&AppState, &str) -> _),
+        ("Start", |state: &AppState, project| {
+            state.instance_start(project, "one-instance")
+        }),
+        ("Restart", |state: &AppState, project| {
+            state.instance_restart(project, "one-instance")
+        }),
+    ] {
+        let temp = TempDir::new();
+        let state = one_running_app(&temp, Arc::default());
+        assert_eq!(
+            state.projects_list().unwrap().projects[0].last_run_unix_seconds,
+            None
+        );
+
+        let before = unix_now();
+        launch(&state, "one").unwrap();
+        let after = unix_now();
+        let last_run = state.projects_list().unwrap().projects[0].last_run_unix_seconds;
+        let reopened = AppState::with_backend(
+            temp.path().join("projects.json"),
+            temp.path().join("logs"),
+            Arc::new(FakeBackend::default()),
+        );
+        assert_eq!(
+            reopened.projects_list().unwrap().projects[0].last_run_unix_seconds,
+            last_run,
+            "{label}: Last run should already be persisted when launch returns"
+        );
+        state.shutdown().unwrap();
+        assert_eq!(
+            state.projects_list().unwrap().projects[0].last_run_unix_seconds,
+            last_run
+        );
+        if !last_run.is_some_and(|seconds| (before..=after).contains(&seconds)) {
+            missing_launches.push((label, last_run, before..=after));
+        }
+    }
+    assert!(
+        missing_launches.is_empty(),
+        "launches without a Last run in their wall-time interval: {missing_launches:?}"
+    );
+}
+
+#[test]
+fn failed_launch_and_stop_without_a_run_preserve_project_last_run() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    backend
+        .fail_starts
+        .lock()
+        .unwrap()
+        .insert("one-instance".into());
+    let mut saved = project("one", vec![instance("one-instance", BTreeMap::new())]);
+    saved.last_run = Some(UNIX_EPOCH + Duration::from_secs(1));
+    let state = app(&temp, &[saved], backend.clone());
+
+    state.instance_stop("one", "one-instance").unwrap();
+    assert_eq!(
+        state.projects_list().unwrap().projects[0].last_run_unix_seconds,
+        Some(1)
+    );
+    assert_eq!(state.project_run("one").unwrap_err().code, "run_failed");
+    assert_eq!(
+        state.projects_list().unwrap().projects[0].last_run_unix_seconds,
+        Some(1)
+    );
+    assert_eq!(*backend.starts.lock().unwrap(), ["one-instance"]);
+    assert!(backend.stops.lock().unwrap().is_empty());
+
+    let reopened = AppState::with_backend(
+        temp.path().join("projects.json"),
+        temp.path().join("logs"),
+        Arc::new(FakeBackend::default()),
+    );
+    assert_eq!(
+        reopened.projects_list().unwrap().projects[0].last_run_unix_seconds,
+        Some(1)
+    );
 }
 
 #[test]
@@ -2322,6 +2419,54 @@ fn clearing_instance_logs_preserves_disk_log_and_runtime_buffer() {
 
     drop(state);
     backend.active.lock().unwrap().clear();
+}
+
+#[test]
+fn desktop_log_basename_uses_safe_display_names_and_a_utc_timestamp() {
+    let temp = TempDir::new();
+    let backend = Arc::new(FakeBackend::default());
+    let mut api = instance("first", BTreeMap::new());
+    api.name = "Preview API".into();
+    let mut saved = project("saved", vec![api]);
+    saved.name = r#"../München \ Orbit:<>|?*""#.into();
+    let state = app(&temp, &[saved], backend.clone());
+
+    state.instance_start("saved", "first").unwrap();
+    send_line(&backend, "first", "synthetic preview output");
+    state.instance_stop("saved", "first").unwrap();
+    let path = state.instance_log_path("saved", "first").unwrap().unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("synthetic preview output")
+    );
+    assert!(
+        path.canonicalize()
+            .unwrap()
+            .starts_with(temp.path().join("logs").canonicalize().unwrap()),
+        "the generated path must stay under the log directory"
+    );
+
+    let basename = path.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(path.extension().unwrap(), "log");
+    assert!(!basename.contains(['/', '\\', ':', '<', '>', '|', '?', '*', '"']));
+    assert!(
+        basename.contains("München") && basename.contains("Orbit"),
+        "{basename:?} should preserve readable project display words, including Unicode"
+    );
+    assert!(
+        basename.contains("Preview") && basename.contains("API"),
+        "{basename:?} should identify the instance by display name"
+    );
+    assert!(
+        basename.as_bytes().windows(19).any(|part| {
+            part[..8].iter().all(u8::is_ascii_digit)
+                && part[8] == b'T'
+                && part[9..18].iter().all(u8::is_ascii_digit)
+                && part[18] == b'Z'
+        }),
+        "{basename:?} should include a filesystem-safe UTC timestamp"
+    );
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
+    time::SystemTime,
 };
 
 pub struct SessionLogLine {
@@ -295,7 +296,11 @@ impl<'a> Session<'a> {
             }
         };
         self.log_paths.remove(id);
-        let (mut log, open_error) = match self._services.0.open(&self.project.id, id) {
+        let (mut log, open_error) = match self
+            ._services
+            .0
+            .open_named(&self.project.name, &instance.0.name)
+        {
             Ok(log) => {
                 self.log_paths.insert(id.clone(), log.path().to_path_buf());
                 (Some(log), None)
@@ -327,6 +332,7 @@ impl<'a> Session<'a> {
             drop(handle);
             return Err(SessionError::Unsupported);
         }
+        let started_at = SystemTime::now();
         self.emit_status(id);
 
         let events = self.events.clone();
@@ -402,6 +408,11 @@ impl<'a> Session<'a> {
             }
         });
         self.runs.insert(id.clone(), Run { handle, drain });
+        // Saving metadata is best effort once the process is live.
+        let _ = self
+            ._services
+            .1
+            .record_last_run(&self.project.id, started_at);
         Ok(())
     }
 
