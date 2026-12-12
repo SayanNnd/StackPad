@@ -152,6 +152,42 @@ fn settings_round_trip_and_unchanged_save_is_saved_only() {
 }
 
 #[test]
+fn settings_save_rejects_a_stale_editor_baseline_and_accepts_a_fresh_one() {
+    let temp = TempDir::new();
+    let store_path = temp.0.join("projects.json");
+    seed(store_path.clone(), vec![instance()]);
+    let editor = AppState::open(store_path.clone());
+    let peer = AppState::open(store_path.clone());
+    let baseline = editor.instance_settings_get("project", "instance").unwrap();
+
+    let mut peer_settings = peer.instance_settings_get("project", "instance").unwrap();
+    peer_settings.flags = vec!["--peer".into()];
+    peer.instance_settings_save("project", "instance", peer_settings.clone())
+        .unwrap();
+
+    let mut stale_edit = baseline.clone();
+    stale_edit.manual_url = Some("http://localhost:4321".into());
+    let outcome =
+        editor.instance_settings_save_with_baseline("project", "instance", stale_edit, baseline);
+    let saved = AppState::open(store_path);
+    let fresh = saved.instance_settings_get("project", "instance").unwrap();
+    assert_eq!(
+        (outcome.err().map(|error| error.code), &fresh),
+        (Some("instance_settings_stale".into()), &peer_settings)
+    );
+
+    let mut updated = fresh.clone();
+    updated.manual_url = Some("http://localhost:4321".into());
+    editor
+        .instance_settings_save_with_baseline("project", "instance", updated.clone(), fresh)
+        .unwrap();
+    assert_eq!(
+        saved.instance_settings_get("project", "instance").unwrap(),
+        updated
+    );
+}
+
+#[test]
 fn invalid_settings_are_rejected_before_runtime_changes() {
     let temp = TempDir::new();
     let store_path = temp.0.join("projects.json");

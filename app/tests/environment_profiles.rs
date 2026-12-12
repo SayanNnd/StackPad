@@ -1,8 +1,20 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+};
 
 use stackpad_app::AppState;
 use stackpad_core::{
-    model::{Command, DetectedStack, Instance, InstanceId, Project, ProjectId},
+    model::{
+        Command, DetectedStack, Instance, InstanceId, InstanceState, ProcessMetrics, Project,
+        ProjectId,
+    },
+    process::{ProcessBackend, ProcessError, ProcessEvent, ProcessHandle},
     store::{EnvironmentChange, ProjectStore},
 };
 
@@ -518,4 +530,748 @@ fn failed_legacy_profile_migration_preserves_source_values() {
         "synthetic-legacy-value",
         "rejected migrations must leave the legacy source intact"
     );
+}
+
+fn new_profile_state(temp: &TempDir) -> (AppState, PathBuf, PathBuf) {
+    let working = temp.0.join("working");
+    fs::create_dir(&working).unwrap();
+    let store_path = temp.0.join("projects.json");
+    let mut store = ProjectStore::open(store_path.clone());
+    store
+        .add_metadata(&project(
+            "project",
+            temp.0.clone(),
+            vec![instance("server", PathBuf::from("working"))],
+        ))
+        .unwrap();
+    (AppState::open(store_path.clone()), store_path, working)
+}
+
+#[test]
+fn new_profile_import_preview_returns_only_working_folder_keys_and_revision_metadata() {
+    let temp = TempDir::new();
+    let (state, _, working) = new_profile_state(&temp);
+    let env_file = working.join(".env");
+    let value = "synthetic-preview-only-value";
+    fs::write(temp.0.join(".env"), "ROOT_ONLY=ignored\n").unwrap();
+    fs::write(&env_file, format!("FILE_TOKEN={value}\r\nEMPTY_KEY=\r\n")).unwrap();
+
+    let preview = state
+        .environment_profile_import_preview("project", "server")
+        .expect("preview should work without unlocking the vault");
+    assert!(preview.exists);
+    assert_eq!(preview.keys, ["EMPTY_KEY", "FILE_TOKEN"]);
+    assert!(!preview.revision.is_empty());
+    let payload = serde_json::to_value(&preview).unwrap();
+    let fields: Vec<_> = payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(fields, ["exists", "gitTracking", "keys", "revision"]);
+    assert!(
+        !payload.to_string().contains(value),
+        "preview must not expose values"
+    );
+
+    fs::remove_file(&env_file).unwrap();
+    let missing = state
+        .environment_profile_import_preview("project", "server")
+        .expect("missing .env should have a preview");
+    assert!(!missing.exists);
+    assert!(missing.keys.is_empty());
+    assert!(
+        missing.revision != preview.revision,
+        "file removal invalidates the revision"
+    );
+}
+
+#[test]
+fn new_profile_import_saves_only_consented_keys_and_leaves_source_bytes_unchanged() {
+    let temp = TempDir::new();
+    let (state, store_path, working) = new_profile_state(&temp);
+    let env_file = working.join(".env");
+    let value = "synthetic-import-selected-value";
+    let contents =
+        format!("# keep this comment\r\nSKIPPED=synthetic-unselected-value\r\nTOKEN={value}");
+    fs::write(&env_file, &contents).unwrap();
+    let preview = state
+        .environment_profile_import_preview("project", "server")
+        .expect("existing .env should be available to review");
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+
+    assert!(
+        state
+            .environment_profile_create_with_entries(
+                "project",
+                "server",
+                "Imported",
+                &[],
+                Some(stackpad_app::EnvironmentProfileImport {
+                    keys: vec!["TOKEN".into()],
+                    expected_revision: preview.revision,
+                    consent: true,
+                }),
+            )
+            .is_ok(),
+        "create a profile with the explicitly selected file key"
+    );
+    assert_eq!(
+        state
+            .environment_profile_keys("project", "server", "Imported")
+            .unwrap(),
+        ["TOKEN"]
+    );
+    assert!(
+        state
+            .environment_profile_reveal("project", "server", "Imported", "TOKEN")
+            .is_ok_and(|saved| saved == value),
+        "the copied entry matches the source value"
+    );
+    assert!(!fs::read_to_string(store_path).unwrap().contains(value));
+    assert!(fs::read(env_file).is_ok_and(|saved| saved == contents.as_bytes()));
+    assert_eq!(
+        state
+            .instance_environment_profile("project", "server")
+            .unwrap()
+            .as_deref(),
+        Some("Default")
+    );
+}
+
+#[test]
+fn new_profile_import_rejects_unapproved_keys_or_changed_source_without_saving() {
+    let temp = TempDir::new();
+    let (state, _, working) = new_profile_state(&temp);
+    let env_file = working.join(".env");
+    let original = b"TOKEN=synthetic-original-value\r\n";
+    fs::write(&env_file, original).unwrap();
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    let revision = state
+        .environment_profile_import_preview("project", "server")
+        .expect("existing .env should be available to review")
+        .revision;
+    let import = |name, keys: &[&str], consent| {
+        state.environment_profile_create_with_entries(
+            "project",
+            "server",
+            name,
+            &[],
+            Some(stackpad_app::EnvironmentProfileImport {
+                keys: keys.iter().copied().map(str::to_owned).collect(),
+                expected_revision: revision.clone(),
+                consent,
+            }),
+        )
+    };
+
+    for (name, keys, consent) in [
+        ("No consent", &["TOKEN"][..], false),
+        ("Empty selection", &[][..], true),
+        ("Unknown key", &["TOKEN", "UNKNOWN"][..], true),
+        ("Duplicate key", &["TOKEN", "TOKEN"][..], true),
+    ] {
+        assert!(
+            import(name, keys, consent).is_err(),
+            "{name} must be rejected"
+        );
+    }
+    state.vault_lock().unwrap();
+    assert!(
+        import("Locked", &["TOKEN"], true).is_err(),
+        "vault must be unlocked"
+    );
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    assert!(fs::read(&env_file).is_ok_and(|bytes| bytes == original));
+
+    let edited = b"TOKEN=synthetic-edited-value\r\n";
+    fs::write(&env_file, edited).unwrap();
+    assert!(
+        import("Edited", &["TOKEN"], true).is_err(),
+        "changed values invalidate review even when keys match"
+    );
+    assert!(fs::read(&env_file).is_ok_and(|bytes| bytes == edited));
+    fs::remove_file(&env_file).unwrap();
+    assert!(
+        import("Deleted", &["TOKEN"], true).is_err(),
+        "a deleted source invalidates review"
+    );
+    assert!(
+        !env_file.exists(),
+        "a rejected import must not recreate .env"
+    );
+    assert_eq!(
+        state
+            .environment_profile_names("project", "server")
+            .unwrap(),
+        ["Default"]
+    );
+}
+
+#[test]
+fn new_profile_import_excludes_nul_values_but_accepts_usable_keys() {
+    let temp = TempDir::new();
+    let (state, _, working) = new_profile_state(&temp);
+    let env_file = working.join(".env");
+    let contents = b"BAD=synthetic\0invalid\nGOOD=synthetic-usable\n";
+    fs::write(&env_file, contents).unwrap();
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    let preview = state
+        .environment_profile_import_preview("project", "server")
+        .unwrap();
+    let import = |name, keys: Vec<String>| {
+        state.environment_profile_create_with_entries(
+            "project",
+            "server",
+            name,
+            &[],
+            Some(stackpad_app::EnvironmentProfileImport {
+                keys,
+                expected_revision: preview.revision.clone(),
+                consent: true,
+            }),
+        )
+    };
+
+    assert_eq!(
+        import("Invalid", vec!["BAD".into()]).unwrap_err().code,
+        "invalid_request"
+    );
+    import("Usable", vec!["GOOD".into()]).unwrap();
+    assert!(
+        state
+            .environment_profile_reveal("project", "server", "Usable", "GOOD")
+            .is_ok_and(|value| value == "synthetic-usable")
+    );
+    assert_eq!(
+        state
+            .environment_profile_names("project", "server")
+            .unwrap(),
+        ["Default", "Usable"]
+    );
+    assert!(fs::read(env_file).is_ok_and(|bytes| bytes == contents));
+    assert_eq!(
+        preview.keys,
+        ["GOOD"],
+        "preview should offer only usable keys"
+    );
+}
+
+#[test]
+fn new_profile_import_returns_typed_consent_locked_and_stale_errors() {
+    let temp = TempDir::new();
+    let (state, _, working) = new_profile_state(&temp);
+    let env_file = working.join(".env");
+    fs::write(&env_file, b"TOKEN=synthetic-original\n").unwrap();
+    let revision = state
+        .environment_profile_import_preview("project", "server")
+        .unwrap()
+        .revision;
+    let import = |consent| {
+        state.environment_profile_create_with_entries(
+            "project",
+            "server",
+            "Imported",
+            &[],
+            Some(stackpad_app::EnvironmentProfileImport {
+                keys: vec!["TOKEN".into()],
+                expected_revision: revision.clone(),
+                consent,
+            }),
+        )
+    };
+
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    assert_eq!(import(false).unwrap_err().code, "invalid_request");
+    state.vault_lock().unwrap();
+    assert_eq!(import(true).unwrap_err().code, "vault_locked");
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    fs::write(&env_file, b"TOKEN=synthetic-edited\n").unwrap();
+    assert_eq!(import(true).unwrap_err().code, "environment_file_stale");
+    assert_eq!(
+        state
+            .environment_profile_names("project", "server")
+            .unwrap(),
+        ["Default"]
+    );
+}
+
+#[test]
+fn new_profile_typed_entries_are_created_atomically_and_cannot_replace_an_existing_profile() {
+    let temp = TempDir::new();
+    let (state, _, working) = new_profile_state(&temp);
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    let value = "synthetic-typed-entry";
+    let url = "http://localhost:3000";
+    let set = |key: &str, value: &str| EnvironmentChange::Set {
+        key: key.into(),
+        value: value.into(),
+    };
+    let create = |name, entries: &[EnvironmentChange]| {
+        state.environment_profile_create_with_entries("project", "server", name, entries, None)
+    };
+
+    assert!(create("QA", &[set("TOKEN", value), set("INVALID=KEY", "unused")]).is_err());
+    assert_eq!(
+        state
+            .environment_profile_names("project", "server")
+            .unwrap(),
+        ["Default"]
+    );
+    assert!(
+        create("QA", &[set("TOKEN", value), set("URL", url)]).is_ok(),
+        "a new profile should persist all valid typed entries together"
+    );
+    assert!(create("QA", &[set("TOKEN", "synthetic-replacement")]).is_err());
+    assert_eq!(
+        state
+            .environment_profile_keys("project", "server", "QA")
+            .unwrap(),
+        ["TOKEN", "URL"]
+    );
+    for (key, expected) in [("TOKEN", value), ("URL", url)] {
+        assert!(
+            state
+                .environment_profile_reveal("project", "server", "QA", key)
+                .is_ok_and(|saved| saved == expected),
+            "duplicate names must leave the original entries intact"
+        );
+    }
+    assert!(
+        !working.join(".env").exists(),
+        "typed values belong to the encrypted profile"
+    );
+}
+
+#[derive(Default)]
+struct ProfileTestBackend {
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+struct ProfileTestRun {
+    _events: mpsc::Sender<ProcessEvent>,
+}
+
+impl ProcessHandle for ProfileTestRun {}
+
+impl ProcessBackend for ProfileTestBackend {
+    fn start(
+        &self,
+        _: &Instance,
+        events: mpsc::Sender<ProcessEvent>,
+    ) -> Result<Box<dyn ProcessHandle>, ProcessError> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(ProfileTestRun { _events: events }))
+    }
+
+    fn stop(&self, _: &dyn ProcessHandle) -> Result<(), ProcessError> {
+        self.stop_all()
+    }
+
+    fn stop_all(&self) -> Result<(), ProcessError> {
+        self.stops.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn sample_metrics(&self, _: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
+        Err(ProcessError::MetricsUnavailable)
+    }
+}
+
+#[test]
+fn delete_profile_removes_only_the_named_folder_profile_and_leaves_running_instances_alone() {
+    let temp = TempDir::new();
+    for folder in ["shared", "other"] {
+        fs::create_dir(temp.0.join(folder)).unwrap();
+    }
+    let env_file = temp.0.join("shared").join(".env");
+    let original = b"# Preserve formatting\r\nFILE_KEY=synthetic\r\n";
+    fs::write(&env_file, original).unwrap();
+    let store_path = temp.0.join("projects.json");
+    ProjectStore::open(store_path.clone())
+        .add_metadata(&project(
+            "project",
+            temp.0.clone(),
+            vec![
+                instance("editor", "shared".into()),
+                instance("running", "shared".into()),
+                instance("elsewhere", "other".into()),
+            ],
+        ))
+        .unwrap();
+    let backend = Arc::new(ProfileTestBackend::default());
+    let state = AppState::with_backend(store_path.clone(), temp.0.join("logs"), backend.clone());
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    for (instance, name, key) in [
+        ("editor", "Staging", "SHARED_KEY"),
+        ("editor", "Preview", "PREVIEW_KEY"),
+        ("elsewhere", "Staging", "OTHER_KEY"),
+    ] {
+        state
+            .environment_profile_create_with_entries(
+                "project",
+                instance,
+                name,
+                &[EnvironmentChange::Set {
+                    key: key.into(),
+                    value: "synthetic-profile-value".into(),
+                }],
+                None,
+            )
+            .unwrap();
+    }
+    state
+        .instance_environment_profile_select("project", "elsewhere", Some("Staging"))
+        .unwrap();
+    state
+        .instance_environment_profile_select("project", "running", Some("Staging"))
+        .unwrap();
+    state.instance_start("project", "running").unwrap();
+    state
+        .instance_environment_profile_select("project", "running", Some("Preview"))
+        .unwrap();
+
+    let editor = state
+        .environment_profile_editor("project", "editor", "Staging")
+        .unwrap();
+    state
+        .environment_profile_delete(
+            "project",
+            "editor",
+            "Staging",
+            Path::new("shared"),
+            &editor.revision,
+        )
+        .expect("delete the unused launch profile even if a live run used it at startup");
+
+    for instance in ["editor", "running"] {
+        assert_eq!(
+            state
+                .environment_profile_names("project", instance)
+                .unwrap(),
+            ["Default", "Preview"]
+        );
+    }
+    assert_eq!(
+        AppState::open(store_path)
+            .environment_profile_names("project", "editor")
+            .unwrap(),
+        ["Default", "Preview"],
+        "the deletion must persist"
+    );
+    assert_eq!(
+        state
+            .environment_profile_keys("project", "elsewhere", "Staging")
+            .unwrap(),
+        ["OTHER_KEY"]
+    );
+    assert_eq!(
+        state.default_environment_keys("project", "editor").unwrap(),
+        ["FILE_KEY"]
+    );
+    assert!(
+        fs::read(env_file).unwrap() == original,
+        "deletion must preserve the source .env bytes"
+    );
+    for (instance, selection) in [
+        ("editor", "Default"),
+        ("running", "Preview"),
+        ("elsewhere", "Staging"),
+    ] {
+        assert_eq!(
+            state
+                .instance_environment_profile("project", instance)
+                .unwrap()
+                .as_deref(),
+            Some(selection)
+        );
+    }
+    assert!(
+        state
+            .project_detail("project")
+            .unwrap()
+            .instances
+            .iter()
+            .any(|instance| instance.id == "running" && instance.state == InstanceState::Running)
+    );
+    assert_eq!(backend.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.stops.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn delete_profile_rejects_a_launch_selection_on_another_instance_in_the_same_folder() {
+    let temp = TempDir::new();
+    let store_path = temp.0.join("projects.json");
+    ProjectStore::open(store_path.clone())
+        .add_metadata(&project(
+            "project",
+            temp.0.clone(),
+            vec![instance("editor", ".".into()), instance("peer", ".".into())],
+        ))
+        .unwrap();
+    let state = AppState::open(store_path);
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_create("project", "editor", "Staging")
+        .unwrap();
+    state
+        .instance_environment_profile_select("project", "peer", Some("Staging"))
+        .unwrap();
+
+    let editor = state
+        .environment_profile_editor("project", "editor", "Staging")
+        .unwrap();
+    assert_eq!(
+        state
+            .environment_profile_delete(
+                "project",
+                "editor",
+                "Staging",
+                Path::new("."),
+                &editor.revision,
+            )
+            .unwrap_err()
+            .code,
+        "environment_profile_in_use"
+    );
+    assert_eq!(
+        state.environment_profile_names("project", "peer").unwrap(),
+        ["Default", "Staging"]
+    );
+    assert_eq!(
+        state
+            .instance_environment_profile("project", "peer")
+            .unwrap()
+            .as_deref(),
+        Some("Staging")
+    );
+}
+
+#[test]
+fn delete_profile_rejects_reserved_default_and_requires_an_unlocked_vault() {
+    let temp = TempDir::new();
+    let (state, _, _) = new_profile_state(&temp);
+    state
+        .vault_unlock("synthetic test passphrase".into())
+        .unwrap();
+    state
+        .environment_profile_create("project", "server", "Staging")
+        .unwrap();
+    let editor = state
+        .environment_profile_editor("project", "server", "Staging")
+        .unwrap();
+    for name in ["Default", "default"] {
+        assert_eq!(
+            state
+                .environment_profile_delete(
+                    "project",
+                    "server",
+                    name,
+                    Path::new("working"),
+                    &editor.revision,
+                )
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    state.vault_lock().unwrap();
+    assert_eq!(
+        state
+            .environment_profile_delete(
+                "project",
+                "server",
+                "Staging",
+                Path::new("working"),
+                &editor.revision,
+            )
+            .unwrap_err()
+            .code,
+        "vault_locked"
+    );
+    assert_eq!(
+        state
+            .environment_profile_names("project", "server")
+            .unwrap(),
+        ["Default", "Staging"]
+    );
+}
+
+#[test]
+fn delete_profile_rejects_confirmation_from_a_previous_working_folder() {
+    let temp = TempDir::new();
+    let store_path = temp.0.join("projects.json");
+    let original_folder = Path::new("original");
+    let new_folder = Path::new("new");
+    let mut saved = project(
+        "project",
+        temp.0.clone(),
+        vec![
+            instance("editor", original_folder.into()),
+            instance("original-peer", original_folder.into()),
+            instance("new-peer", new_folder.into()),
+        ],
+    );
+    let passphrase = "synthetic test passphrase";
+    let mut store = ProjectStore::open(store_path.clone());
+    store.add_metadata(&saved).unwrap();
+    store.unlock_for_desktop(passphrase.into()).unwrap();
+    for (folder, key) in [(original_folder, "ORIGINAL_KEY"), (new_folder, "NEW_KEY")] {
+        store
+            .create_environment_profile_with_entries(
+                &saved.id,
+                folder,
+                "Staging",
+                &[EnvironmentChange::Set {
+                    key: key.into(),
+                    value: "synthetic".into(),
+                }],
+            )
+            .unwrap();
+    }
+    let state = AppState::open(store_path.clone());
+    state.vault_unlock(passphrase.into()).unwrap();
+    let confirmed_folder = state
+        .instance_settings_get("project", "editor")
+        .unwrap()
+        .working_directory;
+    assert_eq!(confirmed_folder, original_folder);
+    let editor = state
+        .environment_profile_editor("project", "editor", "Staging")
+        .expect("load keys and delete confirmation from the instance's saved folder");
+    assert_eq!(editor.keys, ["ORIGINAL_KEY"]);
+    assert_eq!(editor.working_dir, confirmed_folder);
+    assert!(!editor.revision.is_empty());
+    saved.instances[0].working_dir = new_folder.into();
+    store.update_metadata(&saved).unwrap();
+    let before_delete = fs::read(&store_path).unwrap();
+
+    let result = state.environment_profile_delete(
+        "project",
+        "editor",
+        "Staging",
+        &confirmed_folder,
+        &editor.revision,
+    );
+
+    assert_eq!(result.unwrap_err().code, "environment_profile_stale");
+    assert!(
+        fs::read(&store_path).is_ok_and(|bytes| bytes == before_delete),
+        "stale confirmation must not modify either profile or project metadata"
+    );
+    for (instance, key) in [("original-peer", "ORIGINAL_KEY"), ("editor", "NEW_KEY")] {
+        assert_eq!(
+            state
+                .environment_profile_keys("project", instance, "Staging")
+                .unwrap(),
+            [key]
+        );
+    }
+    let current_editor = state
+        .environment_profile_editor("project", "editor", "Staging")
+        .unwrap();
+    assert_eq!(current_editor.keys, ["NEW_KEY"]);
+    assert_eq!(current_editor.working_dir, new_folder);
+    assert_ne!(current_editor.revision, editor.revision);
+    assert_eq!(
+        state
+            .instance_settings_get("project", "editor")
+            .unwrap()
+            .working_directory,
+        new_folder
+    );
+}
+
+#[test]
+fn delete_profile_clears_only_matching_legacy_launch_assignments() {
+    let temp = TempDir::new();
+    let store_path = temp.0.join("projects.json");
+    let shared = Path::new("shared");
+    let other = Path::new("other");
+    let saved = project(
+        "project",
+        temp.0.clone(),
+        vec![
+            instance("editor", shared.into()),
+            instance("peer", shared.into()),
+            instance("other-profile", shared.into()),
+            instance("other-folder", other.into()),
+        ],
+    );
+    let assignments = ["Staging", "Staging", "Preview", "Staging"];
+    let passphrase = "synthetic test passphrase";
+    let mut store = ProjectStore::open(store_path.clone());
+    store.add_metadata(&saved).unwrap();
+    store.unlock_for_desktop(passphrase.into()).unwrap();
+    for (folder, name) in [(shared, "Staging"), (shared, "Preview"), (other, "Staging")] {
+        store
+            .create_environment_profile(&saved.id, folder, name)
+            .unwrap();
+    }
+    for (instance, name) in saved.instances.iter().zip(assignments) {
+        store
+            .set_environment_profile_selection(&saved.id, &instance.id, Some(name))
+            .unwrap();
+    }
+    drop(store);
+
+    let state = AppState::open(store_path.clone());
+    state.vault_unlock(passphrase.into()).unwrap();
+    let editor = state
+        .environment_profile_editor("project", "editor", "Staging")
+        .unwrap();
+    state
+        .environment_profile_delete("project", "editor", "Staging", shared, &editor.revision)
+        .expect("legacy persisted assignments should be cleared with the profile");
+
+    let reopened = ProjectStore::open(store_path);
+    assert_eq!(
+        reopened
+            .environment_profile_names(&saved.id, shared)
+            .unwrap(),
+        ["Default", "Preview"]
+    );
+    assert_eq!(
+        reopened
+            .environment_profile_names(&saved.id, other)
+            .unwrap(),
+        ["Default", "Staging"]
+    );
+    for (instance, expected) in
+        saved
+            .instances
+            .iter()
+            .zip([None, None, Some("Preview"), Some("Staging")])
+    {
+        assert_eq!(
+            reopened
+                .environment_profile_selection(&saved.id, &instance.id)
+                .unwrap()
+                .as_deref(),
+            expected,
+            "unexpected persisted assignment for {}",
+            instance.id
+        );
+    }
 }

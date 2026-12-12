@@ -1,0 +1,1984 @@
+// After `npm run build` in app, run `node --test tests/charcoal-visual.cjs` from the repo root.
+// Requires Playwright with BrowserContext.routeWebSocket: set PLAYWRIGHT_MODULE to the local module path
+// if `require("playwright")` cannot resolve it.
+// Requires a local Chromium browser separately: set PLAYWRIGHT_EXECUTABLE to its executable
+// path (Chromium or Edge) if Playwright-managed Chromium is unavailable.
+// Optionally set CHARCOAL_SCREENSHOTS to an output directory.
+const assert = require("node:assert/strict");
+const { once } = require("node:events");
+const { mkdir, readFile } = require("node:fs/promises");
+const { createServer } = require("node:http");
+const { extname, join, resolve, sep } = require("node:path");
+const { after, before, test } = require("node:test");
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+
+const dist = resolve(__dirname, "../app/ui/dist");
+const mimeTypes = {
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".svg": "image/svg+xml",
+};
+const server = createServer(async (request, response) => {
+  const path = resolve(dist, `.${request.url === "/" ? "/index.html" : request.url}`);
+  if (path.startsWith(dist + sep)) {
+    try {
+      const contents = await readFile(path);
+      response.writeHead(200, { "Content-Type": mimeTypes[extname(path)] || "application/octet-stream" });
+      response.end(contents);
+      return;
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "EISDIR") {
+        response.writeHead(500).end();
+        return;
+      }
+    }
+  }
+  response.writeHead(404).end();
+});
+
+let browser;
+before(async () => {
+  await readFile(join(dist, "index.html"));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE });
+});
+after(async () => {
+  try {
+    await browser?.close();
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
+});
+
+function project(id, name, stackBadges, instanceNames, runningCount, status) {
+  return {
+    id, name, path: `C:\\dev\\${id}`, stackBadges, instanceNames,
+    instanceCount: instanceNames.length, runningCount, status, lastRunUnixSeconds: null,
+  };
+}
+
+const empty = { projects: [], totalCount: 0, runningCount: 0, cpuPercent: 0, memoryBytes: 0 };
+const populated = {
+  projects: [
+    project("orbit", "Orbit workspace", ["Vite", "Node"], ["Frontend", "Mobile app", "API"], 2, "running"),
+    project("pocket", "Pocket mobile", ["Expo"], ["Expo server"], 0, "stopped"),
+    project("docs", "Docs site", ["Vite"], ["Docs preview"], 0, "starting"),
+    project("api-playground", "API playground", ["Node"], ["API sandbox"], 0, "stopped"),
+  ],
+  totalCount: 4, runningCount: 2, cpuPercent: 6.4, memoryBytes: 386 * 1048576,
+};
+
+async function openProjects(t, snapshot, state = "ready", responses = {}) {
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  t.after(() => context.close());
+  const blockedRequests = [];
+  await context.route(/^https?:\/\//, route => {
+    const url = route.request().url();
+    // This static server never redirects.
+    if (new URL(url).origin === origin) return route.continue();
+    blockedRequests.push(url);
+    return route.abort();
+  });
+  await context.routeWebSocket(/.*/, route => {
+    blockedRequests.push(route.url());
+    route.close({ code: 1008, reason: "WebSockets are blocked in browser tests" });
+  });
+  t.after(() => assert.deepEqual(blockedRequests, [], "unexpected browser HTTP or WebSocket requests"));
+  const page = await context.newPage();
+  page.setDefaultTimeout(3000);
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  t.after(() => assert.deepEqual(pageErrors, [], "uncaught frontend errors"));
+  await page.addInitScript(({ snapshot, state, responses }) => {
+    let nextEventId = 0;
+    let resolveLoading;
+    const loading = new Promise(resolve => { resolveLoading = resolve; });
+    const callbacks = new Map();
+    const listeners = new Map();
+    const pending = new Map();
+    const fixture = window.projectsFixture = {
+      calls: 0,
+      requests: [],
+      finish(next = snapshot) { snapshot = next; state = "ready"; resolveLoading(snapshot); },
+      setResponse(command, value) { responses[command] = { value }; },
+      emit(event, payload) {
+        const callback = listeners.get(event);
+        if (!callback) throw new Error(`No listener for ${event}`);
+        callbacks.get(callback)({ event, id: callback, payload });
+      },
+      resolve(command, value) { pending.get(command).resolve(value); pending.delete(command); },
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback) {
+        callbacks.set(++nextEventId, callback);
+        return nextEventId;
+      },
+      async invoke(command, args) {
+        fixture.requests.push({ command, args });
+        if (Object.hasOwn(responses, command)) {
+          let response = responses[command];
+          if (response.byRepository) {
+            if (!Object.hasOwn(response.byRepository, args.repository)) {
+              throw new Error(`Unmocked repository for ${command}: ${args.repository}`);
+            }
+            response = response.byRepository[args.repository];
+          }
+          const { value, error, deferred, sequence } = response;
+          if (sequence) {
+            const next = sequence.shift();
+            if (!next) throw new Error(`Unexpected extra ${command}`);
+            if ("error" in next) throw next.error;
+            if (!next.deferred) return next.value;
+          } else {
+            if (error) throw error;
+            if (!deferred) return value;
+          }
+          return new Promise((resolve, reject) => pending.set(command, { resolve, reject }));
+        }
+        switch (command) {
+          case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
+          case "close_handshake_ready": return null;
+          case "app_settings_get": return { defaultAddProjectFolder: null };
+          case "projects_list":
+            fixture.calls++;
+            if (state === "error") throw { code: "load_failed" };
+            return state === "loading" ? loading : snapshot;
+          case "github_clone_cancel":
+            pending.get("github_clone_start").reject({ code: "clone_cancelled" });
+            pending.delete("github_clone_start");
+            return true;
+          default: throw new Error(`Unmocked Tauri command: ${command}`);
+        }
+      },
+    };
+  }, { snapshot, state, responses });
+  await page.goto(`${origin}/`);
+  await page.waitForFunction(() => window.projectsFixture.calls > 0);
+  return page;
+}
+
+function checkLayout() {
+  const failures = [];
+  function check(condition, message) {
+    if (!condition) failures.push(message);
+  }
+  async function bounds(label, locator, expected, tolerance = 3) {
+    const count = await locator.count();
+    check(count <= 1, `${label} should be unique; found ${count}`);
+    if (count > 1) return;
+    if (!await locator.isVisible()) {
+      check(false, `${label} should be visible`);
+      return;
+    }
+    const box = await locator.boundingBox();
+    check(box, `${label} should be visible`);
+    if (!box) return;
+    for (const [property, target] of Object.entries(expected)) {
+      const actual = box[property];
+      check(Math.abs(actual - target) <= tolerance, `${label} ${property}: ${actual}, expected ${target} ±${tolerance}`);
+    }
+  }
+  return {
+    bounds,
+    check,
+    done() { assert.ok(failures.length === 0, `\n${failures.join("\n")}`); },
+  };
+}
+
+async function screenshot(page, name) {
+  const directory = process.env.CHARCOAL_SCREENSHOTS;
+  if (!directory) return;
+  await mkdir(directory, { recursive: true });
+  await page.screenshot({ path: join(directory, `${name}.png`), timeout: 15000 });
+}
+
+// Geometry is measured against figma-images/charcoal-ui/01-projects at 1440×900.
+const statePanel = { x: 272, y: 174, width: 1140, height: 302 };
+const projectsPanel = page => page.locator("#projects-region");
+const projectSearch = page => page.getByRole("searchbox", { name: /search projects or instances/i });
+
+test("empty Projects and shared shell match the charcoal reference", async t => {
+  const page = await openProjects(t, empty);
+  const panel = projectsPanel(page);
+  const sidebar = page.getByRole("complementary", { name: "Primary navigation" });
+  const add = sidebar.getByRole("button", { name: /add project/i });
+  await panel.getByRole("heading", { name: /no projects yet/i }).waitFor();
+  const { bounds, check, done } = checkLayout();
+  await bounds("empty panel", panel, statePanel);
+  await bounds("empty action", panel.getByRole("button", { name: /add.*project/i }), { x: 750, y: 378, width: 184, height: 36 });
+  check(!await page.getByText("CPU usage", { exact: true }).isVisible(), "empty Projects should hide summary cards");
+  check(!await page.getByText(/projects stay on your machine/i).isVisible(), "empty Projects should hide the privacy line");
+  await bounds("sidebar", sidebar, { x: 0, y: 0, width: 244, height: 900 }, 1);
+  await bounds("Projects navigation", sidebar.getByRole("button", { name: "Projects", exact: true }), { y: 66, height: 36 }, 1);
+  await bounds("sidebar add action", add, { x: 16, y: 829, width: 212, height: 36 });
+  await bounds("search frame", page.locator(".search-box"), { x: 569, y: 13, width: 350, height: 32 }, 1);
+  check(await projectSearch(page).isVisible(), "searchbox should be visible");
+  await bounds("workspace status footer", page.getByRole("contentinfo", { name: "Workspace status" }), { x: 244, y: 866, width: 1196, height: 34 }, 1);
+  await screenshot(page, "projects-empty");
+  if (await add.isVisible()) {
+    await add.click();
+    check(await page.getByRole("heading", { name: "Add project", exact: true }).isVisible(), "sidebar add action should open Add Project");
+    await page.getByRole("button", { name: /back to projects/i }).click();
+    check(await panel.getByRole("heading", { name: /no projects yet/i }).isVisible(), "Back to Projects should restore the empty state");
+  }
+  done();
+});
+
+test("populated Projects shows live rows, bounded summary and stable row actions", async t => {
+  const page = await openProjects(t, populated);
+  const panel = projectsPanel(page);
+  const running = panel.getByRole("row", { name: /Orbit workspace/ });
+  const stopped = panel.getByRole("row", { name: /Pocket mobile/ });
+  await running.waitFor();
+  const { bounds, check, done } = checkLayout();
+  const sidebar = page.getByRole("complementary", { name: "Primary navigation" });
+  await bounds("first live run", sidebar.getByRole("button", { name: /orbit workspace|frontend/i }).first(), { x: 16, y: 218, width: 212, height: 60 });
+  check(await sidebar.getByRole("button", { name: /pocket mobile|expo server/i }).count() === 0, "sidebar should omit stopped runs");
+  check(await page.getByRole("contentinfo").getByText(/2 instances running/i).isVisible(), "footer should show the snapshot running count");
+  const stats = page.getByRole("region", { name: "Project summary" }).getByRole("article");
+  check(await stats.count() === 4, "populated Projects should show four summary cards");
+  for (const [index, [label, value]] of [["Saved projects", "4"], ["Running instances", "2"], ["CPU usage", "6.4%"], ["Memory", "386"]].entries()) {
+    const card = stats.filter({ hasText: label });
+    await bounds(`${label} summary card`, card, { x: 272 + index * 289, y: 174, width: 273, height: 95 });
+    if (await card.count() === 1) check((await card.innerText()).includes(value), `${label} summary should show ${value} from the snapshot`);
+  }
+  await bounds("Saved projects panel", panel, { x: 272, y: 291, width: 1140 });
+  check(await panel.getByRole("heading", { name: "Saved projects" }).isVisible(), "Saved projects panel should have a heading");
+  await bounds("first project row", running, { height: 82 });
+  const runningActions = running.getByRole("cell").last();
+  const stoppedActions = stopped.getByRole("cell").last();
+  const stop = runningActions.getByRole("button", { name: /^stop\b/i });
+  const run = stoppedActions.getByRole("button", { name: /^run\b/i });
+  await bounds("Stop action slot", stop, { width: 79, height: 36 });
+  await bounds("Run action slot", run, { width: 79, height: 36 });
+  const stopBox = await stop.isVisible() ? await stop.boundingBox() : null;
+  const runBox = await run.isVisible() ? await run.boundingBox() : null;
+  if (stopBox && runBox) {
+    for (const property of ["x", "width", "height"]) {
+      check(Math.abs(stopBox[property] - runBox[property]) <= 1, `Run and Stop should have the same ${property}`);
+    }
+  }
+  for (const [actions, state] of [[runningActions, "running"], [stoppedActions, "stopped"]]) {
+    check(await actions.getByRole("button").count() === 3, `${state} row should have one Run/Stop slot, Open and Delete`);
+    for (const name of [/^open\b/i, /^(delete|remove)\b/i]) {
+      const button = actions.getByRole("button", { name });
+      await bounds(`${state} row ${name} icon button`, button, { width: 36, height: 36 });
+      if (await button.count() === 1) {
+        check(await button.locator("svg, img").count() > 0, `${state} row ${name} should have an icon`);
+        check((await button.innerText()).trim() === "", `${state} row ${name} should use an icon with an accessible name`);
+      }
+    }
+  }
+  await screenshot(page, "projects-full");
+  done();
+});
+
+test("search matches instance names and enters and leaves the no-results state", async t => {
+  const page = await openProjects(t, populated);
+  const panel = projectsPanel(page);
+  const search = projectSearch(page);
+  const orbit = panel.getByRole("row", { name: /Orbit workspace/ });
+  const pocket = panel.getByRole("row", { name: /Pocket mobile/ });
+  await orbit.waitFor();
+  await page.keyboard.press("Control+k");
+  assert.equal(await search.evaluate(input => input === document.activeElement), true, "Ctrl+K should focus search");
+  await search.fill("expo server");
+  assert.equal(await pocket.isVisible(), true, "instance name should match its project");
+  assert.equal(await orbit.isVisible(), false, "unmatched project should be filtered out");
+  await search.fill("rust workspace");
+  const { bounds, check, done } = checkLayout();
+  check(await panel.getByRole("heading", { name: /no matching projects/i }).isVisible(), "unmatched query should show a no-results state");
+  check(!await panel.getByRole("table").isVisible(), "no-results state should hide the project table");
+  check(!await page.getByText("CPU usage", { exact: true }).isVisible(), "no-results state should hide summary cards");
+  await bounds("no-results panel", panel, statePanel);
+  await screenshot(page, "projects-no-results");
+  await search.clear();
+  check(await orbit.isVisible() && await pocket.isVisible(), "clearing search should restore all projects");
+  done();
+});
+
+test("loading Projects has a dedicated panel and resolves to empty", async t => {
+  const page = await openProjects(t, empty, "loading");
+  const panel = projectsPanel(page);
+  const { bounds, check, done } = checkLayout();
+  check(await panel.getByRole("heading", { name: /loading projects/i }).isVisible(), "pending IPC should show a loading heading");
+  check(!await panel.getByRole("button").isVisible(), "loading panel should not offer an action");
+  await bounds("loading panel", panel, statePanel);
+  await screenshot(page, "projects-loading");
+  await page.evaluate(() => window.projectsFixture.finish());
+  await panel.getByRole("heading", { name: /no projects yet/i }).waitFor();
+  done();
+});
+
+test("Projects load error shows an in-panel Retry that recovers", async t => {
+  const page = await openProjects(t, empty, "error");
+  const panel = projectsPanel(page);
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await retry.waitFor();
+  const { bounds, check, done } = checkLayout();
+  check(await panel.getByRole("heading", { name: /could not (be )?load(ed)?(?: projects)?/i }).isVisible(), "failed IPC should show a project load error heading");
+  await bounds("load error panel", panel, statePanel);
+  await bounds("in-panel Retry", panel.getByRole("button", { name: "Retry", exact: true }), { x: 750, y: 378, width: 184, height: 36 });
+  await screenshot(page, "projects-error");
+  // Change the IPC response in the same turn as the real Retry handler, before periodic polling can recover.
+  const invoked = await retry.evaluate(button => {
+    const before = window.projectsFixture.calls;
+    window.projectsFixture.finish();
+    button.click();
+    return window.projectsFixture.calls > before;
+  });
+  check(invoked, "Retry should issue a new projects_list request");
+  await panel.getByRole("heading", { name: /no projects yet/i }).waitFor();
+  done();
+});
+
+test("Projects fits normal and minimum windows without document horizontal overflow", async t => {
+  const page = await openProjects(t, populated);
+  await projectsPanel(page).getByRole("row", { name: /Orbit workspace/ }).waitFor();
+  const { check, done } = checkLayout();
+  for (const [width, height] of [[1100, 720], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+    check(scrollWidth === width, `${width}×${height}: document scroll width is ${scrollWidth}`);
+    await screenshot(page, `projects-${width}x${height}`);
+  }
+  done();
+});
+
+const root = "C:\\dev\\orbit";
+const repository = "https://github.com/acme/orbit/tree/preview";
+const expoUrl = "exp://192.0.2.8:8081";
+const draft = {
+  folder: root,
+  instances: [
+    { name: "Frontend", workingDir: "apps\\web", executable: "npm", args: ["run", "dev"], stack: "vite", selected: true },
+    { name: "Backend API", workingDir: "apps\\api", executable: "npm", args: ["run", "dev"], stack: "node", selected: true },
+  ],
+};
+const detail = {
+  id: "orbit", name: "Orbit workspace", path: root, status: "running", uptimeSeconds: 1122,
+  instances: [
+    { id: "web", name: "Frontend", stack: "Vite", command: "npm run dev", state: "running", loopbackPort: 5173,
+      metrics: { cpuPercent: 2.3, workingSetBytes: 148 * 1048576 }, exitCode: null, canOpenBrowser: true, environmentAvailable: true, expoUrl: null, expoQr: null },
+    { id: "api", name: "Backend API", stack: "Node", command: "npm run dev", state: "failed", loopbackPort: null,
+      metrics: null, exitCode: 1, canOpenBrowser: false, environmentAvailable: true, expoUrl: null, expoQr: null },
+    { id: "mobile", name: "Mobile app", stack: "Expo", command: "npx expo start", state: "running", loopbackPort: 8081,
+      metrics: { cpuPercent: 4.1, workingSetBytes: 238 * 1048576 }, exitCode: null, canOpenBrowser: true, environmentAvailable: false,
+      expoUrl, expoQr: { size: 21, modules: Array.from({ length: 441 }, (_, i) => i % 3 === 0) } },
+  ],
+};
+const noEnvironment = { exists: false, hasEnv: false, gitTracking: "unknown", entries: [] };
+const desktopResponses = {
+  app_settings_get: { value: { defaultAddProjectFolder: "C:\\dev" } },
+  app_settings_open_logs_folder: { value: null },
+  project_detail: { value: detail },
+  instance_settings_get: { value: { command: { executable: "npm", args: ["run", "dev"] }, workingDirectory: `${root}\\apps\\web`, flags: ["--host"], manualUrl: "http://localhost:5173" } },
+  instance_environment_example: { value: { ...noEnvironment, hasEnv: true, gitTracking: "tracked" } },
+  environment_file_preview: { value: { path: `${root}\\apps\\web\\.env`, exists: true, revision: "revision-1" } },
+  environment_profile_names: { value: ["Default", "Staging"] },
+  instance_environment_profile: { value: null },
+  environment_migration_sources: { value: { encryptedDefault: false, legacyOverrides: false } },
+  vault_get_state: { value: { configured: true, unlocked: false } },
+  default_environment_keys: { value: ["VITE_API_URL"] },
+  environment_file_save: { value: null },
+  instance_logs: { value: [{ stream: "stderr", timestamp: "1760000000000", errorLooking: true, text: "listen EADDRINUSE: address already in use :::3001" }] },
+  instance_log_available: { value: true },
+  add_project_pick_folder: { value: draft },
+  project_instance_detect: { value: draft },
+  draft_environment_example: { value: noEnvironment },
+  draft_environment_file_preview: { value: { path: `${root}\\.env`, exists: false, revision: "missing" } },
+  dependency_setup_preview: { value: [] },
+  project_add: { value: "orbit" },
+  project_instance_add: { value: "api" },
+};
+
+const button = (scope, name) => scope.getByRole("button", { name, exact: typeof name === "string" });
+const addScreen = page => page.locator("#add-project-page");
+const inspector = page => page.getByRole("region", { name: "Selected instance" });
+const saveProject = page => button(addScreen(page), "Save project");
+
+function openDesktop(t, responses = {}) {
+  return openProjects(t, populated, "ready", { ...desktopResponses, ...responses });
+}
+
+async function openDetail(page) {
+  await button(projectsPanel(page), "Open Orbit workspace").click();
+  await page.getByRole("heading", { name: "Orbit workspace", exact: true }).waitFor();
+}
+
+async function openAdd(page) {
+  await button(page.getByRole("complementary", { name: "Primary navigation" }), "Add project").click();
+  await addScreen(page).getByRole("heading", { name: "Add project", exact: true }).waitFor();
+}
+
+async function openEnvironment(page) {
+  await openDetail(page);
+  await inspector(page).getByRole("tab", { name: "Environment" }).click();
+  await page.getByLabel("Variable value 1", { exact: true }).waitFor();
+  return inspector(page).getByRole("tabpanel", { name: "Environment" });
+}
+
+function calls(page, command) {
+  return page.evaluate(command => window.projectsFixture.requests
+    .filter(request => request.command === command).map(request => request.args), command);
+}
+
+const captionResponses = {
+  window_control: { value: null },
+  window_control_state: { value: false },
+  window_control_bounds: { value: null },
+};
+
+test("caption buttons are flat and flush at normal and minimum window sizes", async t => {
+  const page = await openProjects(t, empty, "ready", captionResponses);
+  const layout = checkLayout();
+  const names = ["Minimize", "Maximize", "Close"];
+  for (const [width, height] of [[1100, 720], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    await layout.bounds(`${width}px titlebar`, page.locator(".topbar"), { y: 0, height: 57 }, 0);
+    for (const [index, name] of names.entries()) {
+      const control = button(page, name);
+      const label = `${width}px ${name}`;
+      await layout.bounds(label, control, { x: width - 46 * (names.length - index), y: 0, width: 46, height: 57 }, 0);
+      const style = await control.evaluate(element => {
+        const css = getComputedStyle(element);
+        return { background: css.backgroundColor, border: css.borderWidth, radius: css.borderRadius, shadow: css.boxShadow };
+      });
+      layout.check(style.background === "rgba(0, 0, 0, 0)" && style.border === "0px"
+        && style.radius === "0px" && style.shadow === "none", `${label} should blend into the titlebar at rest`);
+    }
+  }
+  for (const name of names) {
+    const glyph = button(page, name).locator("svg");
+    const box = await glyph.boundingBox();
+    layout.check(box && box.width >= 10 && box.width <= 12 && box.height >= 10 && box.height <= 12,
+      `${name} SVG should fit a 10–12px box`);
+    const ink = await glyph.evaluate(svg => {
+      const box = svg.getBBox();
+      const scale = svg.getScreenCTM();
+      return Math.max(box.width * scale.a, box.height * scale.d);
+    });
+    layout.check(ink >= 8.5 && ink <= 11, `${name} glyph should be about 10px, measured ${ink}px`);
+  }
+  layout.done();
+});
+
+test("caption buttons expose hover and focus states and invoke window controls directly", async t => {
+  const page = await openProjects(t, empty, "ready", captionResponses);
+  const minimize = button(page, "Minimize");
+  const maximize = button(page, "Maximize");
+  const close = button(page, "Close");
+  const background = control => control.evaluate(element => getComputedStyle(element).backgroundColor);
+  const resting = await background(minimize);
+  await minimize.hover();
+  const neutral = await background(minimize);
+  assert.notEqual(neutral, resting, "Minimize should show a neutral hover fill");
+  await maximize.hover();
+  assert.equal(await background(maximize), neutral, "Maximize should share the neutral hover fill");
+  await close.hover();
+  assert.equal(await background(close), "rgb(196, 43, 28)", "Close should use Windows red on hover");
+
+  await projectSearch(page).press("Tab");
+  for (const control of [minimize, maximize, close]) {
+    assert.ok(await control.evaluate(element => {
+      const style = getComputedStyle(element);
+      return element === document.activeElement && element.matches(":focus-visible")
+        && style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0;
+    }), `${control} should show a visible keyboard focus indicator`);
+    await page.keyboard.press("Tab");
+  }
+  await minimize.click();
+  await maximize.click();
+  await close.click();
+  assert.deepEqual(await calls(page, "window_control"), [
+    { action: "minimize" }, { action: "toggle-maximize" }, { action: "close" },
+  ]);
+});
+
+test("caption maximize refreshes its glyph, accessible name, tooltip and native hit bounds", async t => {
+  const page = await openProjects(t, empty, "ready", captionResponses);
+  const maximize = button(page, "Maximize");
+  const restore = button(page, "Restore");
+  const glyphGeometry = control => control.locator("svg").evaluate(svg => Array.from(svg.querySelectorAll("*"))
+    .filter(shape => shape instanceof SVGGeometryElement && shape.getClientRects().length
+      && getComputedStyle(shape).visibility === "visible")
+    .map(shape => {
+      const { x, y, width, height } = shape.getBBox();
+      return { box: { x, y, width, height }, length: shape.getTotalLength() };
+    }));
+  const maximizeGlyph = await glyphGeometry(maximize);
+  assert.ok(maximizeGlyph.length > 0, "Maximize should draw a glyph");
+  assert.equal(await maximize.getAttribute("title"), "Maximize");
+  const initialBounds = (await calls(page, "window_control_bounds")).at(-1);
+  await page.evaluate(() => window.projectsFixture.setResponse("window_control_state", true));
+  await page.setViewportSize({ width: 720, height: 480 });
+  await restore.waitFor();
+  assert.equal(await restore.getAttribute("title"), "Restore");
+  const restoreGlyph = await glyphGeometry(restore);
+  assert.ok(restoreGlyph.length > 0, "Restore should draw a glyph");
+  assert.notDeepEqual(restoreGlyph, maximizeGlyph, "Restore should draw a distinct glyph");
+  const { x, y, width, height } = await restore.boundingBox();
+  const scale = await page.evaluate(() => devicePixelRatio);
+  const reportedBounds = (await calls(page, "window_control_bounds")).at(-1);
+  assert.notDeepEqual(reportedBounds, initialBounds, "resize should update the native hit area");
+  assert.deepEqual(reportedBounds, {
+    left: x * scale, top: y * scale, right: (x + width) * scale, bottom: (y + height) * scale,
+  }, "native hit area should cover the actual middle caption button");
+
+  await page.evaluate(() => {
+    window.projectsFixture.setResponse("window_control_state", false);
+    window.dispatchEvent(new Event("focus"));
+  });
+  await maximize.waitFor();
+  assert.equal(await maximize.getAttribute("title"), "Maximize");
+  assert.deepEqual(await glyphGeometry(maximize), maximizeGlyph, "unmaximized window should restore the original glyph");
+});
+
+async function expectValue(locator, value) {
+  assert.equal(await locator.inputValue(), value);
+}
+
+async function viewportFit(page, layout, controls) {
+  for (const [width, height] of [[1100, 720], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    for (const [label, control] of controls) {
+      if (!await control.isVisible()) {
+        layout.check(false, `${width}×${height}: ${label} should be visible`);
+        continue;
+      }
+      await control.scrollIntoViewIfNeeded();
+      const fits = await control.evaluate(element => {
+        const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
+        const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+        return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight && element.contains(hit);
+      });
+      layout.check(fits, `${width}×${height}: ${label} should fit and be reachable without clipping`);
+    }
+  }
+}
+
+async function centeredDialog(dialog, layout, label) {
+  await layout.bounds(`${label} surface`, dialog, { x: 395, width: 650 }, 3);
+  if (!await dialog.isVisible()) return;
+  const box = await dialog.boundingBox();
+  layout.check(Math.abs(box.y + box.height / 2 - 450) <= 3, `${label} should be vertically centered at y=450`);
+}
+
+// 03 Project Detail, 04 Environment, 05 App Settings.
+test("Detail shows a compact three-row table and a full-width selected-instance inspector", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  const table = page.locator("#detail-instances");
+  const row = table.getByRole("row", { name: /Backend API/ });
+  await button(row, "Backend API").click();
+  const layout = checkLayout();
+  await layout.bounds("three-row instances table", table, { x: 272, y: 287, width: 1140, height: 158 });
+  await layout.bounds("selected-instance inspector", inspector(page), { x: 272, y: 462, width: 1140 });
+  layout.check(await button(row, "Backend API").getAttribute("aria-current") === "true", "selected instance should be identifiable");
+  const selectedFill = await row.evaluate(element => {
+    const cell = getComputedStyle(element.cells[0]).backgroundColor;
+    return cell === "rgba(0, 0, 0, 0)" ? getComputedStyle(element).backgroundColor : cell;
+  });
+  layout.check(selectedFill === "rgb(32, 43, 67)", `selected row fill: ${selectedFill}, expected #202B43`);
+  await screenshot(page, "detail-logs");
+  layout.done();
+});
+
+test("Logs has a bounded bordered output and forwards filter controls", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  await button(page.locator("#detail-instances"), "Backend API").click();
+  const pane = inspector(page).getByRole("tabpanel", { name: "Logs" });
+  const output = pane.getByRole("log", { name: "Log output" });
+  await output.getByText(/EADDRINUSE/).waitFor();
+  const layout = checkLayout();
+  await layout.bounds("inspector tabs", inspector(page).getByRole("tablist"), { y: 502, height: 33 }, 4);
+  await layout.bounds("log output", output, { x: 288, y: 598, width: 1108, height: 236 });
+  layout.check(await output.evaluate(el => parseFloat(getComputedStyle(el).borderTopWidth) > 0), "log output should have a visible border");
+  await pane.getByRole("searchbox", { name: "Search logs" }).fill("3001");
+  await pane.getByRole("checkbox", { name: "Errors only" }).check();
+  await page.waitForFunction(() => window.projectsFixture.requests.some(({ command, args }) =>
+    command === "instance_logs" && args.instanceId === "api" && args.search === "3001" && args.errorsOnly));
+  layout.done();
+});
+
+test("Expo displays its URL and QR inline above the Logs toolbar", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  await button(page.locator("#detail-instances"), "Mobile app").click();
+  const pane = inspector(page).getByRole("tabpanel", { name: "Logs" });
+  const url = pane.getByText(expoUrl, { exact: true });
+  const qr = pane.getByRole("img", { name: /Expo Go QR/ });
+  await qr.waitFor();
+  const layout = checkLayout();
+  await layout.bounds("inline Expo card", page.locator("#expo-card"), { x: 288, y: 550, width: 1108, height: 124 });
+  await layout.bounds("Expo QR", qr, { x: 1281, y: 562, width: 99, height: 99 }, 6);
+  const urlBox = await url.boundingBox();
+  const qrBox = await qr.boundingBox();
+  layout.check(urlBox && urlBox.y >= qrBox.y && urlBox.y + urlBox.height <= qrBox.y + qrBox.height,
+    "Expo URL and QR should share the same row");
+  await screenshot(page, "detail-expo");
+  layout.done();
+});
+
+test("Instance Settings puts Command and Working folder in two columns", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  await inspector(page).getByRole("tab", { name: "Settings" }).click();
+  const pane = inspector(page).getByRole("tabpanel", { name: "Settings" });
+  const command = pane.getByRole("textbox", { name: "Command", exact: true });
+  await command.waitFor();
+  await expectValue(command, "npm");
+  const layout = checkLayout();
+  await layout.bounds("Command", command, { x: 289, y: 574, width: 540, height: 38 }, 5);
+  await layout.bounds("Working folder", pane.getByRole("textbox", { name: "Working folder" }), { x: 845, y: 574, width: 550, height: 38 }, 5);
+  const argumentsFields = pane.getByRole("textbox", { name: /^Argument \d+$/ });
+  assert.deepEqual(await argumentsFields.evaluateAll(fields => fields.map(field => field.value)), ["run", "dev"]);
+  for (const control of [
+    command, pane.getByRole("textbox", { name: "Working folder" }), ...await argumentsFields.all(),
+    pane.getByRole("textbox", { name: "Flag 1" }), pane.getByRole("textbox", { name: "URL" }), button(pane, "Save changes"),
+  ]) {
+    const fits = await control.isVisible() && await control.evaluate(element => {
+      const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
+      return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight
+        && element.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    });
+    layout.check(fits, `1440×900: ${control} should fit without scrolling`);
+  }
+  await screenshot(page, "detail-settings");
+  layout.done();
+});
+
+test("Instance Settings submits the loaded baseline and keeps stale edits with reload guidance", async t => {
+  const baseline = { ...desktopResponses.instance_settings_get.value, flags: ["--baseline"] };
+  const message = "Instance settings changed. Reopen the project to reload them before saving again.";
+  const page = await openDesktop(t, {
+    instance_settings_get: { value: baseline },
+    instance_settings_save: { error: { code: "instance_settings_stale", message } },
+  });
+  await openDetail(page);
+  await inspector(page).getByRole("tab", { name: "Settings" }).click();
+  const pane = inspector(page).getByRole("tabpanel", { name: "Settings" });
+  await expectValue(pane.getByRole("textbox", { name: "Flag 1" }), "--baseline");
+  const url = pane.getByRole("textbox", { name: "URL", exact: true });
+  const manualUrl = "http://localhost:4321";
+  await url.fill(manualUrl);
+  await button(pane, "Save changes").click();
+  await pane.getByRole("alert").filter({ hasText: message }).waitFor();
+  await expectValue(url, manualUrl);
+  assert.deepEqual(await calls(page, "instance_settings_save"), [{
+    projectId: "orbit", instanceId: "web",
+    settings: { ...baseline, manualUrl }, expectedSettings: baseline,
+  }]);
+});
+
+test("Environment aligns selects, distinguishes the plaintext warning, masks values and reflows", async t => {
+  const page = await openDesktop(t);
+  const pane = await openEnvironment(page);
+  const launch = pane.getByRole("combobox", { name: "Launch profile" });
+  const config = pane.getByRole("combobox", { name: /Configuration|Edit profile/i });
+  const value = pane.getByLabel("Variable value 1", { exact: true });
+  const warning = pane.getByText(/plaintext.*outside vault protection/i);
+  const layout = checkLayout();
+  await layout.bounds("Launch profile", launch, { x: 418, y: 544, width: 208, height: 38 }, 5);
+  await layout.bounds("Configuration", config, { x: 418, y: 590, width: 208, height: 38 }, 5);
+  layout.check(await value.getAttribute("type") === "password" && await value.inputValue() === "", "saved values should stay masked and unfetched");
+  layout.check(await warning.isVisible(), "plaintext warning should be visible");
+  if (await warning.isVisible()) {
+    const callout = await warning.evaluate(element => {
+      for (let current = element; current && !current.matches('[role="tabpanel"]'); current = current.parentElement) {
+        const style = getComputedStyle(current);
+        if (parseFloat(style.borderTopWidth) > 0 && style.backgroundColor !== "rgba(0, 0, 0, 0)") return true;
+      }
+      return false;
+    });
+    layout.check(callout, "plaintext warning should have a bordered, distinct callout");
+  }
+  await screenshot(page, "detail-environment");
+  await viewportFit(page, layout, [["Launch profile", launch], ["Configuration", config], ["masked value", value],
+    ["remove variable", button(pane, "Remove variable 1")], ["save environment", button(pane, /^Save (Default|changes)$/i)]]);
+  layout.done();
+});
+
+const setupOptions = {
+  manual: "Enter manually",
+  example: "Use .env.example",
+  existing: "Import .env (read-only)",
+};
+const deleteProfileWorkingDir = "apps\\frontend workspace";
+const editorWorkingDir = "apps\\current frontend";
+const editorRevision = "profile-revision-current";
+const profileEditorResponse = (keys, workingDir = editorWorkingDir, revision = editorRevision) => ({
+  value: { keys, workingDir, revision },
+});
+const deleteProfileWorkingDirResponses = {
+  project_detail: { value: { ...detail, instances: detail.instances.map(instance => ({
+    ...instance, workingDir: instance.id === "web" ? deleteProfileWorkingDir : `apps\\${instance.id}`,
+  })) } },
+  instance_settings_get: { value: {
+    ...desktopResponses.instance_settings_get.value, workingDirectory: deleteProfileWorkingDir,
+  } },
+};
+
+test("Delete environment profile confirms once and returns only the editor to Default", async t => {
+  const page = await openDesktop(t, {
+    ...deleteProfileWorkingDirResponses,
+    environment_profile_names: { value: ["Default", "Staging", "Preview"] },
+    instance_environment_profile: { value: "Preview" },
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    environment_profile_editor: profileEditorResponse(["STAGING_KEY"], deleteProfileWorkingDir),
+    environment_profile_delete: { deferred: true },
+  });
+  const pane = await openEnvironment(page);
+  const configuration = pane.getByRole("combobox", { name: "Configuration" });
+  const launch = pane.getByRole("combobox", { name: "Launch profile" });
+  const remove = button(pane, "Delete profile");
+  const dialog = page.getByRole("dialog", { name: "Delete environment profile?", exact: true });
+  const request = {
+    projectId: "orbit", instanceId: "web", name: "Staging", expectedWorkingDir: deleteProfileWorkingDir,
+    expectedRevision: editorRevision,
+  };
+  assert.equal(await remove.isVisible(), false, "Default cannot be deleted even when unlocked");
+
+  await configuration.selectOption({ label: "Staging" });
+  await pane.getByLabel("Variable name 1", { exact: true }).waitFor();
+  await remove.click();
+  await dialog.waitFor();
+  const layout = checkLayout();
+  await centeredDialog(dialog, layout, "Delete environment profile");
+  layout.done();
+  const confirmWidth = (await button(dialog, "Delete").boundingBox()).width;
+  const copy = await dialog.innerText();
+  assert.match(copy, /\bStaging\b/);
+  assert.match(copy, /\bpermanent(?:ly)?\b/i);
+  assert.deepEqual(await calls(page, "environment_profile_delete"), []);
+
+  await button(dialog, "Cancel").click();
+  await dialog.waitFor({ state: "hidden" });
+  await remove.click();
+  await dialog.waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(await calls(page, "environment_profile_delete"), []);
+  assert.equal(await configuration.locator("option:checked").innerText(), "Staging");
+
+  await remove.click();
+  await button(dialog, "Delete").click();
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command }) => command === "environment_profile_delete"));
+  assert.deepEqual(await calls(page, "environment_profile_delete"), [request]);
+  await page.evaluate(() => {
+    window.projectsFixture.setResponse("environment_profile_names", ["Default", "Preview"]);
+    window.projectsFixture.resolve("environment_profile_delete", null);
+  });
+  await dialog.waitFor({ state: "hidden" });
+  await configuration.locator("option:checked").filter({ hasText: /^Default\b/ }).waitFor({ state: "attached" });
+  await configuration.locator("option").filter({ hasText: /^Staging$/ }).waitFor({ state: "detached" });
+  assert.equal(await launch.locator("option:checked").innerText(), "Preview");
+  assert.deepEqual(await calls(page, "instance_environment_profile_select"), []);
+  assert.equal(await remove.isVisible(), false);
+  assert.equal(confirmWidth, 106, "confirmation uses the shared destructive action width");
+});
+
+test("Delete confirmation uses the folder and revision paired with the displayed editor keys", async t => {
+  const page = await openDesktop(t, {
+    ...deleteProfileWorkingDirResponses,
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    environment_profile_editor: { deferred: true },
+    environment_profile_delete: { deferred: true },
+  });
+  const pane = await openEnvironment(page);
+  const remove = button(pane, "Delete profile");
+  await pane.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Staging" });
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command }) => ["environment_profile_editor", "environment_profile_keys"].includes(command)));
+  assert.deepEqual(await calls(page, "environment_profile_editor"), [{
+    projectId: "orbit", instanceId: "web", name: "Staging",
+  }], "named keys must come from the editor snapshot");
+  assert.ok(!(await remove.isVisible() && await remove.isEnabled()), "Delete must wait for the editor response");
+
+  await page.evaluate(editor => window.projectsFixture.resolve("environment_profile_editor", editor),
+    profileEditorResponse(["CURRENT_FOLDER_KEY"]).value);
+  await expectValue(pane.getByLabel("Variable name 1", { exact: true }), "CURRENT_FOLDER_KEY");
+  await remove.click();
+  const dialog = page.getByRole("dialog", { name: "Delete environment profile?", exact: true });
+  await button(dialog, "Delete").click();
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command }) => command === "environment_profile_delete"));
+  assert.deepEqual(await calls(page, "environment_profile_delete"), [{
+    projectId: "orbit", instanceId: "web", name: "Staging",
+    expectedWorkingDir: editorWorkingDir, expectedRevision: editorRevision,
+  }]);
+});
+
+test("Delete environment profile uses the post-save editor revision and fresh masked keys", async t => {
+  const freshRevision = "profile-revision-after-save";
+  const page = await openDesktop(t, {
+    ...deleteProfileWorkingDirResponses,
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    environment_profile_editor: { sequence: [
+      profileEditorResponse(["STAGING_KEY"], deleteProfileWorkingDir),
+      profileEditorResponse(["STAGING_KEY", "FRESH_KEY"], deleteProfileWorkingDir, freshRevision),
+    ] },
+    environment_profile_save: { value: null },
+    environment_profile_delete: { deferred: true },
+  });
+  const pane = await openEnvironment(page);
+  await pane.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Staging" });
+  await expectValue(pane.getByLabel("Variable name 1", { exact: true }), "STAGING_KEY");
+  const value = pane.getByLabel("Variable value 1", { exact: true });
+  await value.fill("synthetic-edit");
+  await button(pane, "Save changes").click();
+  await expectValue(value, "");
+  assert.equal(await value.getAttribute("type"), "password");
+  assert.equal((await calls(page, "environment_profile_save")).length, 1);
+
+  await button(pane, "Delete profile").click();
+  const dialog = page.getByRole("dialog", { name: "Delete environment profile?", exact: true });
+  await button(dialog, "Delete").click();
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command }) => command === "environment_profile_delete"));
+  assert.deepEqual(await calls(page, "environment_profile_delete"), [{
+    projectId: "orbit", instanceId: "web", name: "Staging",
+    expectedWorkingDir: deleteProfileWorkingDir, expectedRevision: freshRevision,
+  }]);
+  await expectValue(pane.getByLabel("Variable name 2", { exact: true }), "FRESH_KEY");
+  const freshValue = pane.getByLabel("Variable value 2", { exact: true });
+  assert.equal(await freshValue.getAttribute("type"), "password");
+  await expectValue(freshValue, "");
+});
+
+test("Failed and late named editor responses cannot offer Delete", async t => {
+  const page = await openDesktop(t, {
+    ...deleteProfileWorkingDirResponses,
+    environment_profile_names: { value: ["Default", "Staging", "Preview"] },
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    environment_profile_editor: { sequence: [
+      profileEditorResponse(["STAGING_KEY"]), { deferred: true }, { error: { code: "environment_profile_not_found" } },
+    ] },
+  });
+  const pane = await openEnvironment(page);
+  const configuration = pane.getByRole("combobox", { name: "Configuration" });
+  const remove = button(pane, "Delete profile");
+  await configuration.selectOption({ label: "Staging" });
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command }) => ["environment_profile_editor", "environment_profile_keys"].includes(command)));
+  assert.equal((await calls(page, "environment_profile_editor")).length, 1);
+  await expectValue(pane.getByLabel("Variable name 1", { exact: true }), "STAGING_KEY");
+  assert.equal(await remove.isEnabled(), true);
+  await configuration.selectOption({ label: "Preview" });
+  await page.waitForFunction(() => window.projectsFixture.requests.some(
+    ({ command, args }) => command === "environment_profile_editor" && args.name === "Preview"));
+
+  const environmentTab = inspector(page).getByRole("tab", { name: "Environment" });
+  const cachedDetail = deleteProfileWorkingDirResponses.project_detail.value;
+  const refreshDetail = value => page.evaluate(value => {
+    window.projectsFixture.setResponse("project_detail", value);
+    window.projectsFixture.emit("stackpad://app-event", null);
+  }, value);
+  await refreshDetail({ ...cachedDetail, instances: cachedDetail.instances.map(instance =>
+    instance.id === "web" ? { ...instance, environmentAvailable: false } : instance) });
+  await environmentTab.waitFor({ state: "hidden" });
+  await refreshDetail(cachedDetail);
+  await environmentTab.click();
+  await pane.getByLabel("Variable value 1", { exact: true }).waitFor();
+  await configuration.selectOption({ label: "Preview" });
+  await pane.getByText("Could not load encrypted profile variables.", { exact: true }).waitFor();
+  assert.ok(!(await remove.isVisible() && await remove.isEnabled()), "failed editor must not reuse any confirmation");
+
+  const lateEditor = profileEditorResponse(["LATE_KEY"], "apps\\previous", "previous-revision").value;
+  await page.evaluate(editor => window.projectsFixture.resolve("environment_profile_editor", editor), lateEditor);
+  assert.equal(await pane.getByLabel("Variable name 1", { exact: true }).count(), 0);
+  assert.ok(!(await remove.isVisible() && await remove.isEnabled()), "late editor must not replace the current failed editor");
+  assert.deepEqual(await calls(page, "environment_profile_delete"), []);
+});
+
+test("Delete environment profile is unavailable for a named profile while the vault is locked", async t => {
+  const page = await openDesktop(t);
+  const pane = await openEnvironment(page);
+  const configuration = pane.getByRole("combobox", { name: "Configuration" });
+  await configuration.selectOption({ label: "Staging" });
+  const unlock = page.getByRole("dialog", { name: "Unlock vault" });
+  await button(unlock, "Cancel").click();
+  await pane.getByText("Vault locked", { exact: true }).waitFor();
+  assert.equal(await configuration.locator("option:checked").innerText(), "Staging");
+  assert.equal(await button(pane, "Delete profile").isVisible(), false);
+  assert.deepEqual(await calls(page, "environment_profile_delete"), []);
+});
+
+test("Delete environment profile in-use error keeps the editor and explains how to free the profile", async t => {
+  const page = await openDesktop(t, {
+    ...deleteProfileWorkingDirResponses,
+    environment_profile_names: { value: ["Default", "Staging", "Preview"] },
+    instance_environment_profile: { value: "Preview" },
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    environment_profile_editor: profileEditorResponse(["STAGING_KEY"], deleteProfileWorkingDir),
+    environment_profile_delete: { error: { code: "environment_profile_in_use" } },
+  });
+  const pane = await openEnvironment(page);
+  const configuration = pane.getByRole("combobox", { name: "Configuration" });
+  await configuration.selectOption({ label: "Staging" });
+  await button(pane, "Delete profile").click();
+  const dialog = page.getByRole("dialog", { name: "Delete environment profile?", exact: true });
+  await button(dialog, "Delete").click();
+
+  const guidance = pane.getByRole("alert").filter({ hasText: /\b(?:change|choose|select|switch)\b[^.]*\blaunch (?:profiles?|selections?)\b/i });
+  await guidance.waitFor();
+  assert.equal(await configuration.locator("option:checked").innerText(), "Staging");
+  assert.equal(await pane.getByRole("combobox", { name: "Launch profile" }).locator("option:checked").innerText(), "Preview");
+  assert.deepEqual(await calls(page, "environment_profile_delete"), [
+    { projectId: "orbit", instanceId: "web", name: "Staging", expectedWorkingDir: deleteProfileWorkingDir,
+      expectedRevision: editorRevision },
+  ]);
+  assert.deepEqual(await calls(page, "instance_environment_profile_select"), []);
+});
+
+const profileExample = { key: "EXAMPLE_ONLY_URL", placeholder: "http://example.test:3000" };
+const unusedProfileExample = { key: "EXAMPLE_ONLY_TOKEN", placeholder: "Replace this token" };
+const importKeys = ["FILE_ONLY_TOKEN", "FILE_ONLY_URL"];
+const importRevision = "import-revision-1";
+
+async function openProfileSetup(t, { example = false, existing = false, responses = {} } = {}) {
+  const page = await openDesktop(t, {
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    instance_environment_example: { value: {
+      ...noEnvironment, exists: example, hasEnv: existing, entries: example ? [profileExample, unusedProfileExample] : [],
+    } },
+    environment_file_preview: { value: { ...desktopResponses.environment_file_preview.value, exists: existing } },
+    environment_profile_import_preview: { value: {
+      exists: existing, keys: existing ? importKeys : [], revision: existing ? importRevision : "missing",
+      gitTracking: existing ? "tracked" : "unknown",
+    } },
+    ...responses,
+  });
+  const pane = await openEnvironment(page);
+  await button(pane, "+ New profile").click();
+  const setup = page.getByRole("dialog", { name: "Set up environment profile" });
+  await setup.waitFor();
+  return { page, pane, setup, source: setup.getByRole("combobox", { name: "Environment setup" }) };
+}
+
+async function assertEnvironmentReadsOnly(page) {
+  const commands = await page.evaluate(() => window.projectsFixture.requests
+    .map(request => request.command).filter(command => command.includes("environment")));
+  const reads = [
+    "instance_environment_example", "environment_file_preview", "environment_profile_names",
+    "instance_environment_profile", "environment_migration_sources", "default_environment_keys",
+    "environment_profile_keys", "environment_profile_editor", "environment_profile_import_preview",
+  ];
+  assert.deepEqual(commands.filter(command => !reads.includes(command)), [],
+    "review must not request values, create profiles, or write environment data");
+}
+
+test("New profile offers each setup source only when its file is available", async t => {
+  for (const { example, existing } of [
+    { example: false, existing: false }, { example: true, existing: false },
+    { example: false, existing: true }, { example: true, existing: true },
+  ]) {
+    const { setup, source } = await openProfileSetup(t, { example, existing });
+    assert.equal(await source.locator("option:checked").innerText(), setupOptions.manual);
+    for (const [label, available] of [
+      [setupOptions.manual, true], [setupOptions.example, example], [setupOptions.existing, existing],
+    ]) {
+      const option = source.getByRole("option", { name: label, exact: true });
+      assert.equal(await option.count() === 1 && await option.isEnabled(), available, label);
+    }
+    await button(setup, "Cancel").click();
+  }
+});
+
+test("New profile manual setup creates an empty profile through the existing command", async t => {
+  const name = "QA";
+  const { page, pane, setup } = await openProfileSetup(t, { responses: {
+    environment_profile_create: { value: null },
+    environment_profile_names: { sequence: [{ value: ["Default", "Staging"] }, { value: ["Default", "Staging", name] }] },
+    environment_profile_editor: profileEditorResponse([]),
+  } });
+  await setup.getByLabel("Profile name", { exact: true }).fill(name);
+  assert.ok(await setup.getByText("Start with an empty profile").isVisible());
+  await assertEnvironmentReadsOnly(page);
+  await button(setup, "Create profile").click();
+  await setup.waitFor({ state: "hidden" });
+  const configuration = pane.getByRole("combobox", { name: /Configuration|Edit profile/i });
+  assert.equal(await configuration.locator("option:checked").innerText(), name);
+  assert.deepEqual(await calls(page, "environment_profile_create"), [{ projectId: "orbit", instanceId: "web", name }]);
+  assert.deepEqual(await calls(page, "environment_profile_save"), []);
+  assert.deepEqual(await calls(page, "environment_file_save"), []);
+  await assertProfileWasNotApplied(page);
+});
+
+async function assertProfileWasNotApplied(page) {
+  for (const command of ["instance_environment_profile_select", "instance_start", "instance_restart", "project_start", "project_restart"]) {
+    assert.equal((await calls(page, command)).length, 0, `creating a profile must not invoke ${command}`);
+  }
+}
+
+function createdProfileResponses(name, keys) {
+  return {
+    environment_profile_create_with_entries: { value: null },
+    environment_profile_names: { sequence: [{ value: ["Default", "Staging"] }, { value: ["Default", "Staging", name] }] },
+    environment_profile_editor: profileEditorResponse(keys),
+  };
+}
+
+test("New profile example review suggests keys without prefilling values and Back or Cancel creates nothing", async t => {
+  const { page, setup, source } = await openProfileSetup(t, { example: true });
+  const name = setup.getByLabel("Profile name", { exact: true });
+  await name.fill("QA");
+  await source.selectOption({ label: setupOptions.example });
+  await button(setup, "Review variables").click();
+  const review = page.getByRole("dialog", { name: "Review profile variables" });
+  await review.waitFor();
+  const visibleText = await review.innerText();
+  const enteredValues = await review.locator('input:not([type]), input[type="text"], input[type="password"], textarea')
+    .evaluateAll(inputs => inputs.map(input => input.value));
+  assert.ok(visibleText.includes(profileExample.key) || enteredValues.includes(profileExample.key), "show the suggested key");
+  assert.ok(!enteredValues.includes(profileExample.placeholder), "never prefill an example value");
+  await assertEnvironmentReadsOnly(page);
+  await button(review, "Back").click();
+  await setup.waitFor();
+  await expectValue(name, "QA");
+  assert.equal(await source.locator("option:checked").innerText(), setupOptions.example);
+  await assertEnvironmentReadsOnly(page);
+  await button(setup, "Cancel").click();
+  await setup.waitFor({ state: "hidden" });
+  await assertEnvironmentReadsOnly(page);
+});
+
+test("New profile existing .env review masks file values and requires consent and selected keys", async t => {
+  const { page, setup, source } = await openProfileSetup(t, {
+    example: true, existing: true,
+  });
+  await setup.getByLabel("Profile name", { exact: true }).fill("QA");
+  await source.selectOption({ label: setupOptions.existing });
+  await button(setup, "Review variables").click();
+  const review = page.getByRole("dialog", { name: "Review profile variables" });
+  await review.waitFor();
+  assert.ok(await review.getByText(/original \.env stays unchanged/i).isVisible());
+  assert.equal(await review.getByText(/^[•●*]{4,}$/).count(), importKeys.length, "show one masked value per key");
+  const consent = review.getByRole("checkbox", { name: /I want to copy these values to the encrypted profile/i });
+  const submit = button(review, "Create profile");
+  assert.equal(await consent.isChecked(), false);
+  assert.ok(await submit.isDisabled(), "explicit consent is required even with keys selected");
+  await consent.check();
+  for (const key of importKeys) {
+    const selection = review.getByRole("checkbox", { name: key, exact: true });
+    assert.ok(await selection.isChecked(), `${key} should come from the existing .env key source`);
+    await selection.uncheck();
+  }
+  assert.ok(await submit.isDisabled(), "consent alone does not allow an empty selection");
+  await review.getByRole("checkbox", { name: importKeys[0], exact: true }).check();
+  assert.ok(await submit.isEnabled(), "consent and a selected key allow confirmation");
+  await consent.uncheck();
+  assert.ok(await submit.isDisabled(), "withdrawing consent disables confirmation again");
+  assert.equal(await review.getByRole("button", { name: /reveal|show value/i }).count(), 0);
+  assert.equal(await review.getByText(profileExample.key, { exact: true }).count(), 0, "template-only keys are not in the existing file");
+  const previews = await calls(page, "environment_profile_import_preview");
+  assert.ok(previews.length > 0, "review must request a revision-backed preview");
+  for (const request of previews) assert.deepEqual(request, { projectId: "orbit", instanceId: "web" });
+  await assertEnvironmentReadsOnly(page);
+  await button(review, "Back").click();
+  await button(setup, "Cancel").click();
+  await assertEnvironmentReadsOnly(page);
+});
+
+test("New profile submits a consented .env import by key and revision only", async t => {
+  const name = "QA";
+  const [selected, skipped] = importKeys;
+  const { page, pane, setup, source } = await openProfileSetup(t, {
+    existing: true, responses: createdProfileResponses(name, [selected]),
+  });
+  await setup.getByLabel("Profile name", { exact: true }).fill(name);
+  await source.selectOption({ label: setupOptions.existing });
+  await button(setup, "Review variables").click();
+  const review = page.getByRole("dialog", { name: "Review profile variables" });
+  await review.waitFor();
+  assert.ok(await review.getByText(/tracked by Git|Git tracks/i).isVisible());
+  await review.getByRole("checkbox", { name: skipped, exact: true }).uncheck();
+  await review.getByRole("checkbox", { name: /I want to copy these values to the encrypted profile/i }).check();
+  await assertEnvironmentReadsOnly(page);
+  await button(review, "Create profile").click();
+  await review.waitFor({ state: "hidden" });
+  assert.equal(await pane.getByRole("combobox", { name: /Configuration|Edit profile/i }).locator("option:checked").innerText(), name);
+  const writes = await calls(page, "environment_profile_create_with_entries");
+  assert.equal(writes.length, 1);
+  const [{ projectId, instanceId, name: submittedName, entries, import: selection, ...extra }] = writes;
+  assert.deepEqual({ projectId, instanceId, name: submittedName }, { projectId: "orbit", instanceId: "web", name });
+  assert.ok(Array.isArray(entries) && entries.length === 0 && Object.keys(extra).length === 0, "import must not send values");
+  assert.ok(selection?.consent === true && selection.expectedRevision === importRevision &&
+    Array.isArray(selection.keys) && selection.keys.length === 1 && selection.keys[0] === selected &&
+    Object.keys(selection).length === 3, "import must include only consent, revision, and the selected key");
+  for (const command of ["environment_profile_create", "environment_profile_save", "environment_file_save"]) {
+    assert.equal((await calls(page, command)).length, 0, `import must not invoke ${command}`);
+  }
+  await assertProfileWasNotApplied(page);
+});
+
+test("New profile saves only nonempty values explicitly typed for example keys", async t => {
+  const name = "QA";
+  const typed = "http://localhost:4321";
+  const { page, pane, setup, source } = await openProfileSetup(t, {
+    example: true, responses: createdProfileResponses(name, [profileExample.key]),
+  });
+  await setup.getByLabel("Profile name", { exact: true }).fill(name);
+  await source.selectOption({ label: setupOptions.example });
+  await button(setup, "Review variables").click();
+  const review = page.getByRole("dialog", { name: "Review profile variables" });
+  await review.waitFor();
+  const entered = review.locator(`input[placeholder="${profileExample.placeholder}"]`);
+  const untouched = review.locator(`input[placeholder="${unusedProfileExample.placeholder}"]`);
+  assert.ok(await entered.inputValue() === "" && await untouched.inputValue() === "", "examples must stay as placeholders");
+  await entered.fill(typed);
+  await assertEnvironmentReadsOnly(page);
+  await button(review, "Create profile").click();
+  await review.waitFor({ state: "hidden" });
+  assert.equal(await pane.getByRole("combobox", { name: /Configuration|Edit profile/i }).locator("option:checked").innerText(), name);
+  const writes = await calls(page, "environment_profile_create_with_entries");
+  assert.equal(writes.length, 1);
+  const [{ projectId, instanceId, name: submittedName, entries, import: selection }] = writes;
+  assert.deepEqual({ projectId, instanceId, name: submittedName }, { projectId: "orbit", instanceId: "web", name });
+  assert.ok(Array.isArray(entries) && entries.length === 1, "only the entered key should be saved");
+  const [{ type, key, value }] = entries;
+  assert.ok(type === "set" && key === profileExample.key && value === typed, "save the explicitly typed value as a Set entry");
+  assert.ok(selection == null, "example values must not use the import path");
+  for (const command of ["environment_profile_create", "environment_profile_save", "environment_file_save"]) {
+    assert.equal((await calls(page, command)).length, 0, `example save must not invoke ${command}`);
+  }
+  await assertProfileWasNotApplied(page);
+});
+
+test("App Settings replaces the search with its breadcrumb and aligns settings cards", async t => {
+  const page = await openDesktop(t);
+  await button(page.getByRole("complementary", { name: "Primary navigation" }), "App Settings").click();
+  const settings = page.getByRole("region", { name: "App Settings" });
+  const folder = settings.getByRole("region", { name: "Default Add Project folder" });
+  const logs = settings.getByRole("region", { name: "Logs" });
+  const layout = checkLayout();
+  await layout.bounds("App Settings breadcrumb", page.locator(".topbar").getByText("App Settings", { exact: true }), { x: 272, y: 22 }, 4);
+  layout.check(!await projectSearch(page).isVisible(), "App Settings should hide project search");
+  await layout.bounds("default folder card", folder, { x: 272, y: 160, width: 1140 });
+  await layout.bounds("Logs card", logs, { x: 272, y: 318, width: 1140 });
+  await expectValue(folder.getByRole("textbox"), "C:\\dev");
+  await button(logs, "Open logs folder").click();
+  assert.equal((await calls(page, "app_settings_open_logs_folder")).length, 1);
+  await screenshot(page, "app-settings");
+  layout.done();
+});
+
+test("App Settings drops the Detail breadcrumb when entered from Add instance", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  const detailBreadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+  await detailBreadcrumb.getByText("Orbit workspace", { exact: true }).waitFor();
+  await button(page, /Add instance/i).click();
+  await addScreen(page).getByRole("heading", { name: "Add instance", exact: true }).waitFor();
+  await button(page.getByRole("complementary", { name: "Primary navigation" }), "App Settings").click();
+  await page.getByRole("heading", { name: "App Settings", exact: true }).waitFor();
+  const topbar = page.locator(".topbar");
+  assert.deepEqual({
+    appSettings: await topbar.getByText("App Settings", { exact: true }).isVisible(),
+    detail: await detailBreadcrumb.getByText("Orbit workspace", { exact: true }).isVisible(),
+  }, { appSettings: true, detail: false }, "top bar should show only the App Settings breadcrumb");
+});
+
+// 02 Add Project and Instance, 08 Clone from URL.
+test("Add entry separates source tabs from the folder card and fills the empty detected area", async t => {
+  const page = await openDesktop(t);
+  await openAdd(page);
+  const add = addScreen(page);
+  const layout = checkLayout();
+  await layout.bounds("source tabs", add.getByRole("group", { name: "Add project source" }), { x: 272, y: 157, height: 36 });
+  await layout.bounds("folder picker card", add.locator("#folder-card"), { x: 272, y: 216, width: 1140, height: 82 });
+  const placeholder = add.getByText(/choose a folder or clone a repository to detect/i);
+  layout.check(await placeholder.isVisible(), "no folder should show a dedicated detected setup placeholder");
+  if (await placeholder.isVisible()) await layout.bounds("detected setup instruction", placeholder, { x: 288, y: 376 }, 5);
+  layout.check(await saveProject(page).isDisabled(), "Save should be disabled before choosing a folder");
+  await layout.bounds("disabled Save slot", saveProject(page), { y: 783, height: 36 }, 4);
+  await screenshot(page, "add-entry");
+  layout.done();
+});
+
+test("Detected setup separates selection from labelled fields and preserves the Save slot", async t => {
+  const page = await openDesktop(t);
+  await openAdd(page);
+  const initialSave = await saveProject(page).boundingBox();
+  const add = addScreen(page);
+  await button(add, "Browse folder").click();
+  const card = add.getByRole("article").filter({ has: page.getByRole("checkbox", { name: /Frontend/ }) });
+  const selection = card.getByRole("checkbox");
+  await selection.waitFor();
+  const layout = checkLayout();
+  await layout.bounds("first detected card", card, { x: 272, y: 338, width: 1140, height: 124 });
+  const inputs = [["Name", 288], ["Working directory", 524], ["Command", 820]];
+  for (const [label, x] of inputs) {
+    layout.check(await card.getByText(new RegExp(`^${label}$`, "i")).isVisible(), `detected card should show a visible ${label} label`);
+    await layout.bounds(`${label} field`, card.getByRole("textbox", { name: new RegExp(label, "i") }), { x, y: 408, height: 38 }, 5);
+  }
+  const selectionBox = await selection.boundingBox();
+  const nameBox = await card.getByRole("textbox", { name: /name/i }).boundingBox();
+  layout.check(selectionBox && nameBox && selectionBox.y + selectionBox.height < nameBox.y, "instance selection should be on its own row above the fields");
+  await layout.bounds("enabled Save slot", saveProject(page), { y: 783, height: initialSave.height, width: initialSave.width, x: initialSave.x }, 4);
+  await screenshot(page, "add-detected");
+  await viewportFit(page, layout, [["detected command", card.getByRole("textbox", { name: /command/i })], ["Save project", saveProject(page)]]);
+  layout.done();
+});
+
+test("Add instance keeps a single selection and saves only the selected draft", async t => {
+  const page = await openDesktop(t);
+  await openDetail(page);
+  await button(page, /Add instance/i).click();
+  const add = addScreen(page);
+  const first = add.getByRole("radio", { name: /Frontend/ });
+  const second = add.getByRole("radio", { name: /Backend API/ });
+  await first.waitFor();
+  assert.equal(await first.isChecked(), true);
+  await second.check();
+  assert.equal(await first.isChecked(), false);
+  assert.equal(await second.isChecked(), true);
+  const layout = checkLayout();
+  await layout.bounds("Add instance first card", add.getByRole("article").first(), { x: 272, y: 338, width: 1140, height: 124 });
+  await layout.bounds("Save instance slot", button(add, "Save instance"), { y: 783, height: 36 }, 5);
+  await button(add, "Save instance").click();
+  assert.deepEqual(await calls(page, "project_instance_add"), [{
+    projectId: "orbit", draft: { ...draft.instances[1], editedCommand: null },
+  }]);
+  layout.done();
+});
+
+const clonePreview = { value: { repository: "https://github.com/acme/orbit.git", branch: "preview", destinationName: "orbit" } };
+const cloneInvalid = { error: "Clone request is invalid." };
+const invalidRepository = "not-a-repository";
+const clonePreviewResponse = { byRepository: { "": cloneInvalid, [invalidRepository]: cloneInvalid, [repository]: clonePreview } };
+const cloneSection = page => page.getByRole("region", { name: /Clone from URL|Repository and destination/i });
+const cloneUrl = page => addScreen(page).getByRole("textbox", { name: /repository URL/i });
+const cloneStart = page => button(addScreen(page), /^Clone( repository)?$/i);
+const cloneDestination = page => cloneSection(page).getByText(/^(?:Branch: preview\s*·\s*)?(?:Clone into )?C:\\dev\\orbit$/i);
+
+async function openClone(page) {
+  await openAdd(page);
+  await button(addScreen(page), "Clone from URL").click();
+  await cloneUrl(page).waitFor();
+}
+
+test("Clone form previews the valid destination and disables known-invalid requests", async t => {
+  const page = await openDesktop(t, {
+    github_clone_preview: clonePreviewResponse,
+  });
+  await openClone(page);
+  const layout = checkLayout();
+  await layout.bounds("clone form card", cloneSection(page), { x: 272, y: 216, width: 1140, height: 442 }, 6);
+  layout.check(await cloneStart(page).isDisabled(), "Clone should be disabled for an empty URL");
+  await cloneUrl(page).fill(repository);
+  await cloneDestination(page).waitFor();
+  layout.check(await cloneStart(page).isEnabled(), "valid preview and parent folder should enable Clone");
+  await cloneUrl(page).fill(invalidRepository);
+  await cloneDestination(page).waitFor({ state: "hidden" });
+  layout.check(await cloneStart(page).isDisabled(), "Clone should be disabled once the invalid URL clears the valid preview");
+  await cloneUrl(page).fill(repository);
+  await cloneDestination(page).waitFor();
+  layout.check(await cloneStart(page).isEnabled(), "valid preview and parent folder should enable Clone");
+  assert.deepEqual(await calls(page, "github_clone_start"), []);
+  await screenshot(page, "clone-ready");
+  await viewportFit(page, layout, [["repository URL", cloneUrl(page)], ["folder name", addScreen(page).getByRole("textbox", { name: "Folder name" })],
+    ["Clone", cloneStart(page)]]);
+  layout.done();
+});
+
+test("Clone progress can cancel and retry without starting, and success opens an editable review", async t => {
+  const page = await openDesktop(t, {
+    github_clone_preview: clonePreviewResponse,
+    github_clone_start: { sequence: [{ deferred: true }, { deferred: true }] },
+  });
+  await openClone(page);
+  await cloneUrl(page).fill(repository);
+  await cloneDestination(page).waitFor();
+  await cloneStart(page).click();
+  const layout = checkLayout();
+  await layout.bounds("clone progress indicator", addScreen(page).getByRole("progressbar"), { x: 288, y: 348, width: 1108 }, 8);
+  await screenshot(page, "clone-progress");
+  // The current form exposes two Cancel buttons; the in-flight action is inside the clone region.
+  const cancelClone = button(addScreen(page), "Cancel clone");
+  await (await cancelClone.isVisible() ? cancelClone : button(cloneSection(page), "Cancel")).click();
+  const [initial] = await calls(page, "github_clone_start");
+  assert.deepEqual(await calls(page, "github_clone_cancel"), [{ operationId: initial.operationId }]);
+  await addScreen(page).getByText(/Clone cancel(?:l)?ed/i).first().waitFor();
+  const retry = button(addScreen(page), /Retry clone/i);
+  layout.check(await retry.isVisible(), "canceled clone should show a dedicated Retry clone action");
+  await screenshot(page, "clone-canceled");
+  await (await retry.isVisible() ? retry : cloneStart(page)).click();
+  const [, retried] = await calls(page, "github_clone_start");
+  assert.notEqual(retried.operationId, initial.operationId);
+  assert.equal(retried.repository, initial.repository);
+  assert.equal(retried.parent, initial.parent);
+  await page.evaluate(draft => window.projectsFixture.resolve("github_clone_start", draft), draft);
+  const review = addScreen(page).getByRole("heading", { name: /Review cloned project/i });
+  const edited = addScreen(page).getByRole("textbox", { name: /Instance 1 command/i });
+  await edited.fill("npm run preview");
+  layout.check(await review.isVisible(), "completed clone should explicitly enter a review state");
+  await expectValue(edited, "npm run preview");
+  assert.deepEqual(await calls(page, "project_add"), [], "clone and review should never save automatically");
+  assert.deepEqual(await calls(page, "dependency_setup_install"), [], "clone and review should never install");
+  assert.deepEqual(await calls(page, "project_run"), [], "clone and review should never run the project");
+  await screenshot(page, "clone-review");
+  layout.done();
+});
+
+test("Clone authentication failure explains Git credentials and offers a retry without saving, installing or starting", async t => {
+  const page = await openDesktop(t, {
+    github_clone_preview: clonePreviewResponse,
+    github_clone_start: {
+      sequence: [
+        { error: { code: "clone_auth_required", message: "Authentication is required to access this repository." } },
+        { error: { code: "clone_network_unavailable", message: "Network connection is unavailable." } },
+      ],
+    },
+  });
+  await openClone(page);
+  await cloneUrl(page).fill(repository);
+  await cloneDestination(page).waitFor();
+  await cloneStart(page).click();
+  const add = addScreen(page);
+  const guidance = cloneSection(page).getByRole("alert").filter({ hasText: /Git credential helper or SSH key/i });
+  await guidance.waitFor();
+  assert.match(await guidance.innerText(), /authenticat.*retry/i);
+  assert.equal(await add.getByRole("progressbar").isVisible(), false, "failed clone should stop showing progress");
+  assert.equal(await cloneUrl(page).isEnabled(), true, "failed clone should allow editing the repository");
+  await expectValue(cloneUrl(page), repository);
+  assert.equal(await saveProject(page).isDisabled(), true, "failed clone should leave Save disabled");
+
+  const retry = button(add, /Retry clone/i);
+  const offersRetry = await retry.isVisible();
+  await (offersRetry ? retry : cloneStart(page)).click();
+  await cloneSection(page).getByRole("alert").filter({ hasText: /Network error\. Check your connection/i }).waitFor();
+  const requests = await calls(page, "github_clone_start");
+  assert.equal(requests.length, 2, "retry should start exactly one new clone");
+  const [{ operationId: initialId, ...initial }, { operationId: retryId, ...retried }] = requests;
+  assert.notEqual(retryId, initialId, "retry should use a new operation ID");
+  assert.deepEqual(retried, initial, "retry should use the same repository and destination");
+  assert.deepEqual(await calls(page, "project_add"), [], "authentication failure and retry should never save");
+  assert.deepEqual(await calls(page, "dependency_setup_install"), [], "authentication failure and retry should never install");
+  assert.deepEqual(await calls(page, "project_run"), [], "authentication failure and retry should never run the project");
+  assert.deepEqual(await calls(page, "instance_start"), [], "authentication failure and retry should never start an instance");
+  assert.ok(offersRetry, "authentication failure should show a dedicated Retry clone action");
+});
+
+// 06 Dialogs and dependency setup.
+test("Delete uses an in-page dialog and submits only after confirmation", async t => {
+  const page = await openDesktop(t, { project_remove: { value: null } });
+  let nativeConfirm = false;
+  page.on("dialog", async dialog => {
+    nativeConfirm = true;
+    await dialog.dismiss();
+  });
+  const remove = button(projectsPanel(page), "Delete Pocket mobile");
+  await remove.click();
+  const dialog = page.getByRole("dialog", { name: /Remove Pocket mobile|Delete Pocket mobile/i });
+  assert.equal(nativeConfirm, false, "Delete should use the charcoal in-page dialog instead of native confirm");
+  await dialog.waitFor();
+  const layout = checkLayout();
+  await centeredDialog(dialog, layout, "Delete");
+  layout.check(await dialog.getByText(/files (are|will) not be deleted/i).isVisible(), "Delete should explain that project files stay on disk");
+  await screenshot(page, "delete-project");
+  await viewportFit(page, layout, [["Cancel delete", button(dialog, "Cancel")], ["Confirm delete", button(dialog, /^(Delete|Remove)$/i)]]);
+  await button(dialog, "Cancel").click();
+  assert.deepEqual(await calls(page, "project_remove"), []);
+  await remove.click();
+  await button(dialog, /^(Delete|Remove)$/i).click();
+  assert.deepEqual(await calls(page, "project_remove"), [{ projectId: "pocket" }]);
+  layout.done();
+});
+
+test("Dependency review updates the same rows and retries only the failed step", async t => {
+  const ci = { workingDir: `${root}\\apps\\web`, executable: "npm", args: ["ci"], mayCreateLockfile: false };
+  const install = { workingDir: `${root}\\apps\\api`, executable: "npm", args: ["install"], mayCreateLockfile: true };
+  const page = await openDesktop(t, {
+    dependency_setup_preview: { value: [ci, install] },
+    dependency_setup_install: { sequence: [
+      { value: [{ step: ci, succeeded: true }] },
+      { deferred: true },
+      { value: [{ step: install, succeeded: true }] },
+    ] },
+  });
+  await openAdd(page);
+  await button(addScreen(page), "Browse folder").click();
+  await saveProject(page).click();
+  const dialog = page.getByRole("dialog", { name: /Install project dependencies/i });
+  await dialog.waitFor();
+  const rows = dialog.getByRole("listitem");
+  const web = rows.filter({ hasText: ci.workingDir });
+  const api = rows.filter({ hasText: install.workingDir });
+  const layout = checkLayout();
+  await centeredDialog(dialog, layout, "Dependency review");
+  assert.equal(await rows.count(), 2);
+  layout.check(await web.getByText(/lockfile.*used|use.*lockfile/i).isVisible(), "review should explain the existing lockfile");
+  layout.check(await api.getByText(/lockfile.*creat|creat.*lockfile/i).isVisible(), "review should identify the command that may create a lockfile");
+  assert.deepEqual(await calls(page, "dependency_setup_install"), []);
+  await screenshot(page, "dependencies-review");
+  const approve = button(dialog, "Install and save");
+  await viewportFit(page, layout, [["install and save", approve], ["save without installing", button(dialog, "Save without installing")],
+    ["back to editing", button(dialog, "Back to editing")]]);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await approve.click();
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "dependency_setup_install").length === 2);
+  layout.check(await api.getByText(/^Installing(?:…|\.\.\.)?$/i).isVisible(), "installing state should be displayed in the active API step row");
+  layout.check(await web.getByText(/^Installed$/i).isVisible(), "finished Web step should already show Installed in its row");
+  await screenshot(page, "dependencies-installing");
+  await page.evaluate(step => window.projectsFixture.resolve("dependency_setup_install", [{ step, succeeded: false }]), install);
+  const retry = button(dialog, "Retry failed");
+  await retry.waitFor();
+  layout.check(await api.getByText(/^Failed$/i).isVisible(), "Failed should replace Installing inside the API step row");
+  layout.check(await web.getByText(/^Installed$/i).isVisible(), "Web step should retain Installed in the same row");
+  await screenshot(page, "dependencies-failed");
+  await retry.click();
+  await retry.waitFor({ state: "hidden" });
+  layout.check(await rows.count() === 2 && await dialog.getByText(/^Installed$/i).count() === 2,
+    "retry success should leave exactly two reviewed rows, both Installed, with no duplicate results");
+  layout.check(!await dialog.getByText(/^Failed$/i).isVisible(), "successful retry should remove stale Failed state");
+  assert.deepEqual((await calls(page, "dependency_setup_install")).map(call => call.steps), [[ci], [install], [install]]);
+  assert.equal((await calls(page, "project_add")).length, 1, "Retry should not save the project a second time");
+  assert.deepEqual(await calls(page, "project_run"), []);
+  await screenshot(page, "dependencies-installed");
+  await button(dialog, "Done").click();
+  layout.done();
+});
+
+test("Plaintext .env confirmation uses the shared surface and cancel never writes", async t => {
+  const page = await openDesktop(t);
+  const pane = await openEnvironment(page);
+  await pane.getByLabel("Variable value 1", { exact: true }).fill("http://localhost:3001");
+  const save = button(pane, /^Save (Default|changes)$/i);
+  await save.click();
+  const dialog = page.getByRole("dialog", { name: /Write plaintext environment file/i });
+  await dialog.waitFor();
+  const layout = checkLayout();
+  await centeredDialog(dialog, layout, "Write .env");
+  layout.check(await dialog.getByText(/Git tracks|tracked by Git/i).isVisible(), "tracked destination should have a Git warning");
+  await screenshot(page, "environment-write-confirmation");
+  await viewportFit(page, layout, [["cancel write", button(dialog, "Cancel")], ["confirm write", button(dialog, "Write .env")]]);
+  await button(dialog, "Cancel").click();
+  assert.deepEqual(await calls(page, "environment_file_save"), []);
+  await save.click();
+  await button(dialog, "Write .env").click();
+  const writes = await calls(page, "environment_file_save");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].expectedRevision, "revision-1");
+  layout.done();
+});
+
+test("Stale .env save replaces the normal callout and keeps edits available for reload", async t => {
+  const page = await openDesktop(t, {
+    environment_file_save: { error: { code: "environment_file_stale" } },
+  });
+  const pane = await openEnvironment(page);
+  const normal = pane.getByText(/plaintext.*outside vault protection/i);
+  await normal.waitFor();
+  const value = pane.getByLabel("Variable value 1", { exact: true });
+  const editedValue = "http://localhost:3001";
+  const save = button(pane, /^Save (Default|changes)$/i);
+  await value.fill(editedValue);
+  await save.click();
+  await button(page.getByRole("dialog", { name: /Write plaintext environment file/i }), "Write .env").click();
+  const stale = pane.getByText(/(?:changed on disk|changed since preview).*reload/i);
+  await stale.waitFor();
+  const reload = button(pane, "Reload .env");
+  await expectValue(value, editedValue);
+  assert.deepEqual({
+    normalCallout: await normal.isVisible(),
+    addDisabled: await button(pane, /Add variable/i).isDisabled(),
+    saveDisabled: await save.isDisabled(),
+    reloadAvailable: await reload.isVisible() && await reload.isEnabled(),
+  }, { normalCallout: false, addDisabled: true, saveDisabled: true, reloadAvailable: true });
+});
+
+test("Vault unlock is centered over the workspace and cancel keeps the launch stopped", async t => {
+  const page = await openDesktop(t, { project_run: { error: { code: "vault_locked" } } });
+  await button(projectsPanel(page), "Run Pocket mobile").click();
+  const dialog = page.getByRole("dialog", { name: "Unlock vault" });
+  await dialog.waitFor();
+  const layout = checkLayout();
+  const surface = dialog.locator("form");
+  // A full-viewport backdrop can wrap the surface; only the visible card needs the shared geometry.
+  const dialogWidth = (await dialog.boundingBox()).width;
+  await centeredDialog(dialogWidth > 700 ? surface : dialog, layout, "Unlock vault");
+  layout.check(await dialog.getByLabel("Password").getAttribute("type") === "password", "vault entry should mask the password");
+  await screenshot(page, "vault-unlock");
+  await button(dialog, "Cancel").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal((await calls(page, "project_run")).length, 1);
+  assert.deepEqual(await calls(page, "vault_unlock"), []);
+  layout.done();
+});
+
+test("Vault unlock uses a blue backdrop and a 20px lock while regular dialogs use black", async t => {
+  const page = await openDesktop(t, { project_run: { error: { code: "vault_locked" } } });
+  await button(projectsPanel(page), "Run Pocket mobile").click();
+  const vault = page.getByRole("dialog", { name: "Unlock vault" });
+  await vault.waitFor();
+  const layout = checkLayout();
+  const scrim = await vault.evaluate(dialog => {
+    const backdrop = getComputedStyle(dialog, "::backdrop").backgroundColor;
+    return backdrop === "rgba(0, 0, 0, 0)" ? getComputedStyle(dialog).backgroundColor : backdrop;
+  });
+  const [red, green, blue, alpha = 1] = scrim.match(/[\d.]+/g).map(Number);
+  layout.check(blue > green && green >= red && alpha > 0 && alpha < 1, `vault backdrop should be translucent blue; got ${scrim}`);
+  await layout.bounds("vault lock", vault.locator('svg[aria-hidden="true"], img[alt=""]'), { width: 20, height: 20 }, 0);
+  await button(vault, "Cancel").click();
+  const pane = await openEnvironment(page);
+  await pane.getByLabel("Variable value 1", { exact: true }).fill("http://localhost:3001");
+  await button(pane, /^Save (Default|changes)$/i).click();
+  const regular = page.getByRole("dialog", { name: /Write plaintext environment file/i });
+  await regular.waitFor();
+  const backdrop = await regular.evaluate(dialog => getComputedStyle(dialog, "::backdrop").backgroundColor);
+  layout.check(/^rgba\(0, 0, 0, 0\.\d+\)$/.test(backdrop) && backdrop !== "rgba(0, 0, 0, 0)", `regular backdrop should be translucent black; got ${backdrop}`);
+  await button(regular, "Cancel").click();
+  layout.done();
+});
+
+test("Quit confirmation fits the minimum window and respects cancel and confirm", async t => {
+  const page = await openDesktop(t, {
+    close_handshake_check: { value: false },
+    close_handshake_reply: { value: null },
+    close_handshake_confirm: { value: null },
+  });
+  const requestClose = request => page.evaluate(request => window.projectsFixture.emit("stackpad://close-request", request), request);
+  await requestClose("close-1");
+  const dialog = page.getByRole("dialog", { name: /Instances still running/i });
+  await dialog.waitFor();
+  const layout = checkLayout();
+  await centeredDialog(dialog, layout, "Quit");
+  await screenshot(page, "quit-confirmation");
+  await viewportFit(page, layout, [["cancel quit", button(dialog, "Cancel")], ["stop all and quit", button(dialog, "Stop all and quit")]]);
+  await button(dialog, "Cancel").click();
+  assert.deepEqual(await calls(page, "close_handshake_reply"), [{ requestId: "close-1", allow: false }]);
+  assert.deepEqual(await calls(page, "close_handshake_confirm"), []);
+  await requestClose("close-2");
+  await button(dialog, "Stop all and quit").click();
+  assert.deepEqual(await calls(page, "close_handshake_confirm"), [{ requestId: "close-2" }]);
+  layout.done();
+});
+
+const reviewedDependency = {
+  workingDir: `${root}\\apps\\web`, executable: "npm", args: ["ci"], mayCreateLockfile: false,
+};
+
+async function openDependencyReview(page) {
+  await openAdd(page);
+  await button(addScreen(page), "Browse folder").click();
+  await saveProject(page).click();
+  const dialog = page.getByRole("dialog", { name: /Install project dependencies/i });
+  await dialog.waitFor();
+  return dialog;
+}
+
+test("Dependency review Escape returns to editing with the Add draft intact", async t => {
+  const page = await openDesktop(t, { dependency_setup_preview: { value: [reviewedDependency] } });
+  const dialog = await openDependencyReview(page);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await addScreen(page).isVisible(), true, "Escape should only dismiss dependency review");
+  assert.equal(await saveProject(page).isEnabled(), true, "the selected project draft should still be saveable");
+  await saveProject(page).click();
+  await dialog.waitFor();
+  assert.deepEqual(await calls(page, "project_add"), []);
+  assert.deepEqual(await calls(page, "dependency_setup_install"), []);
+});
+
+test("Dependency install and retry keep the active dialog and Add screen on Escape", async t => {
+  const page = await openDesktop(t, {
+    dependency_setup_preview: { value: [reviewedDependency] },
+    dependency_setup_install: { sequence: [{ deferred: true }, { deferred: true }] },
+  });
+  const dialog = await openDependencyReview(page);
+  const pendingRuns = ["Install and save", "Retry failed"];
+  for (const action of pendingRuns) {
+    await button(dialog, action).click();
+    await page.keyboard.press("Escape");
+    assert.deepEqual(
+      { dialog: await dialog.isVisible(), add: await addScreen(page).isVisible() },
+      { dialog: true, add: true },
+      `${action} must keep the active dialog and Add screen`,
+    );
+    await page.evaluate(({ step, succeeded }) => {
+      window.projectsFixture.resolve("dependency_setup_install", [{ step, succeeded }]);
+    }, { step: reviewedDependency, succeeded: action === "Retry failed" });
+  }
+  await button(dialog, "Done").click();
+  assert.equal((await calls(page, "project_add")).length, 1);
+});
+
+test("Native close is blocked throughout dependency save and install", async t => {
+  const second = { ...reviewedDependency, workingDir: `${root}\\apps\\api` };
+  const page = await openDesktop(t, {
+    dependency_setup_preview: { value: [reviewedDependency, second] },
+    project_add: { deferred: true },
+    dependency_setup_install: { sequence: [{ deferred: true }, { deferred: true }, { deferred: true }] },
+    close_handshake_check: { value: true },
+    close_handshake_reply: { value: null },
+  });
+  const dialog = await openDependencyReview(page);
+  await page.evaluate(() => {
+    const ipc = window.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    let steps = 0;
+    ipc.invoke = (command, args) => {
+      if (command === "dependency_setup_install") {
+        // Deliver native close before the next install command reaches the bridge.
+        window.projectsFixture.emit("stackpad://close-request", `before-step-${++steps}`);
+      }
+      return invoke(command, args);
+    };
+  });
+  await button(dialog, "Install and save").click();
+  await page.evaluate(() => {
+    window.projectsFixture.emit("stackpad://close-request", "saving");
+    window.projectsFixture.resolve("project_add", "orbit");
+  });
+  const completeStep = (step, succeeded) => page.evaluate(({ step, succeeded }) => {
+    window.projectsFixture.resolve("dependency_setup_install", [{ step, succeeded }]);
+  }, { step, succeeded });
+  await page.evaluate(() => window.projectsFixture.emit("stackpad://close-request", "installing"));
+  await completeStep(reviewedDependency, true);
+  await completeStep(second, false);
+  await button(dialog, "Retry failed").click();
+  await page.evaluate(() => window.projectsFixture.emit("stackpad://close-request", "retrying"));
+  await completeStep(second, true);
+  await button(dialog, "Done").waitFor();
+  assert.deepEqual(await calls(page, "close_handshake_check"), [], "native close must never proceed during setup");
+  assert.deepEqual(await calls(page, "close_handshake_reply"),
+    ["saving", "before-step-1", "installing", "before-step-2", "before-step-3", "retrying"]
+      .map(requestId => ({ requestId, allow: false })));
+});
+
+async function showAppSettings(page) {
+  await button(page.getByRole("complementary", { name: "Primary navigation" }), "App Settings").click();
+  await page.getByRole("heading", { name: "App Settings", exact: true }).waitFor();
+}
+
+test("Launch vault lookup does not open a prompt after leaving Projects", async t => {
+  const page = await openDesktop(t, {
+    project_run: { error: { code: "vault_locked" } },
+    vault_get_state: { deferred: true },
+  });
+  await button(projectsPanel(page), "Run Pocket mobile").click();
+  await page.waitForFunction(() => window.projectsFixture.requests.some(({ command }) => command === "vault_get_state"));
+  await showAppSettings(page);
+  await page.evaluate(() => window.projectsFixture.resolve("vault_get_state", { configured: true, unlocked: false }));
+  assert.equal(await page.getByRole("dialog", { name: "Unlock vault" }).isVisible(), false);
+  assert.equal((await calls(page, "project_run")).length, 1);
+});
+
+for (const action of ["Migrate encrypted Default", "Recover legacy values"]) {
+  test(`${action} vault lookup does not prompt after switching profiles`, async t => {
+    const page = await openDesktop(t, {
+      environment_migration_sources: { value: { encryptedDefault: true, legacyOverrides: true } },
+      vault_get_state: { sequence: [
+        { value: { configured: true, unlocked: false } }, { deferred: true },
+        { value: { configured: true, unlocked: true } },
+      ] },
+      environment_profile_editor: profileEditorResponse(["STAGING_KEY"]),
+    });
+    const pane = await openEnvironment(page);
+    await button(pane, action).click();
+    await page.waitForFunction(() =>
+      window.projectsFixture.requests.filter(({ command }) => command === "vault_get_state").length === 2);
+    await pane.getByRole("combobox", { name: "Configuration" }).selectOption({ label: "Staging" });
+    await page.waitForFunction(() => document.querySelector('[aria-label="Variable name 1"]')?.value === "STAGING_KEY");
+    await page.evaluate(() => window.projectsFixture.resolve("vault_get_state", { configured: true, unlocked: false }));
+    assert.equal(await page.getByRole("dialog", { name: "Unlock vault" }).isVisible(), false, "Staging should not be interrupted");
+    assert.deepEqual(await calls(page, "environment_file_migrate"), []);
+    assert.deepEqual(await calls(page, "instance_environment_legacy_migrate"), []);
+  });
+}
+
+test("Dialog name and password input boundaries contrast at least 3:1", async t => {
+  const { page, pane, setup } = await openProfileSetup(t, { responses: {
+    environment_migration_sources: { value: { encryptedDefault: false, legacyOverrides: true } },
+    project_run: { error: { code: "vault_locked" } },
+  } });
+  const layout = checkLayout();
+  async function checkBoundary(input, name) {
+    const ratios = await input.evaluate(input => {
+      input.blur();
+      const style = getComputedStyle(input);
+      let surface = input.parentElement;
+      while (getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement;
+      const luminance = color => {
+        const [red, green, blue] = color.match(/[\d.]+/g).slice(0, 3).map(channel => {
+          const component = Number(channel) / 255;
+          return component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      };
+      const border = luminance(style.borderTopColor);
+      const ratio = color => {
+        const adjacent = luminance(color);
+        return (Math.max(border, adjacent) + 0.05) / (Math.min(border, adjacent) + 0.05);
+      };
+      return { fill: ratio(style.backgroundColor), surface: ratio(getComputedStyle(surface).backgroundColor) };
+    });
+    for (const [adjacent, ratio] of Object.entries(ratios)) {
+      layout.check(ratio >= 3, `${name} boundary against ${adjacent}: ${ratio.toFixed(2)}:1, expected at least 3:1`);
+    }
+  }
+  await checkBoundary(setup.getByLabel("Profile name"), "Profile name");
+  await button(setup, "Cancel").click();
+  await button(pane, "Recover legacy values").click();
+  const recovery = page.getByRole("dialog", { name: "Recover legacy values" });
+  await checkBoundary(recovery.getByLabel("New profile name"), "Recovery name");
+  await button(recovery, "Cancel").click();
+  await button(page.getByRole("complementary", { name: "Primary navigation" }), "Projects").click();
+  await button(projectsPanel(page), "Run Pocket mobile").click();
+  const vault = page.getByRole("dialog", { name: "Unlock vault" });
+  await checkBoundary(vault.getByLabel("Password"), "Password");
+  layout.done();
+});
+
+for (const { label, initial, configured, submit } of [
+  { label: "locked", initial: { value: { configured: true, unlocked: false } }, configured: true, submit: "Unlock" },
+  { label: "unavailable", initial: { error: { code: "store_unavailable" } }, configured: false, submit: "Create password" },
+]) {
+  test(`New profile continues in the same context when vault state starts ${label}`, async t => {
+    const page = await openDesktop(t, {
+      vault_get_state: { sequence: [
+        initial, { value: { configured, unlocked: false } }, { value: { configured: true, unlocked: true } },
+      ] },
+      vault_unlock: { value: null },
+      environment_profile_create: { value: null },
+      environment_profile_names: { sequence: [{ value: ["Default", "Staging"] }, { value: ["Default", "Staging", "QA"] }] },
+      environment_profile_editor: profileEditorResponse([]),
+    });
+    const pane = await openEnvironment(page);
+    const create = button(pane, "+ New profile");
+    assert.equal(await create.isEnabled(), true, "profile creation must handle an initially inaccessible vault");
+    await create.click();
+    const vault = page.getByRole("dialog", { name: configured ? "Unlock vault" : "Create password" });
+    await vault.getByLabel("Password").fill("synthetic browser passphrase");
+    await button(vault, submit).click();
+    const setup = page.getByRole("dialog", { name: "Set up environment profile" });
+    await setup.getByLabel("Profile name").fill("QA");
+    await button(setup, "Create profile").click();
+    await setup.waitFor({ state: "hidden" });
+    assert.deepEqual(await calls(page, "environment_profile_create"), [{ projectId: "orbit", instanceId: "web", name: "QA" }]);
+  });
+}
+
+test("New manual profile editor loads when plaintext discovery fails", async t => {
+  const page = await openDesktop(t, {
+    vault_get_state: { value: { configured: true, unlocked: true } },
+    instance_environment_example: { sequence: [
+      desktopResponses.instance_environment_example, desktopResponses.instance_environment_example,
+      { error: { code: "environment_file_unreadable" } }, { error: { code: "environment_file_unreadable" } },
+    ] },
+    environment_file_preview: { sequence: [
+      desktopResponses.environment_file_preview, { error: { code: "environment_file_unreadable" } },
+    ] },
+    environment_profile_create: { value: null },
+    environment_profile_names: { sequence: [{ value: ["Default", "Staging"] }, { value: ["Default", "Staging", "QA"] }] },
+    environment_profile_editor: profileEditorResponse([]),
+  });
+  const pane = await openEnvironment(page);
+  await button(pane, "+ New profile").click();
+  const setup = page.getByRole("dialog", { name: "Set up environment profile" });
+  await setup.getByText(/could not check environment files/i).waitFor();
+  await setup.getByLabel("Profile name").fill("QA");
+  await button(setup, "Create profile").click();
+  await setup.waitFor({ state: "hidden" });
+  const configuration = pane.getByRole("combobox", { name: "Configuration" });
+  assert.equal(await configuration.locator("option:checked").innerText(), "QA");
+  assert.deepEqual(await calls(page, "environment_profile_create"), [{ projectId: "orbit", instanceId: "web", name: "QA" }]);
+  assert.deepEqual(await calls(page, "environment_profile_editor"), [{ projectId: "orbit", instanceId: "web", name: "QA" }],
+    "encrypted profile keys should load independently of the plaintext sources");
+  assert.equal(await button(pane, "+ Add variable").isEnabled(), true);
+});
+
+test("Disappearing .env returns focus to profile source without creating on Enter", async t => {
+  const { page, setup, source } = await openProfileSetup(t, { existing: true, responses: {
+    environment_profile_import_preview: { deferred: true },
+    environment_profile_create: { value: null },
+    environment_profile_editor: profileEditorResponse([]),
+  } });
+  await setup.getByLabel("Profile name").fill("QA");
+  await source.selectOption({ label: setupOptions.existing });
+  await button(setup, "Review variables").click();
+  await page.evaluate(() => window.projectsFixture.resolve("environment_profile_import_preview",
+    { exists: false, keys: [], revision: "missing", gitTracking: "unknown" }));
+  await setup.getByText(/\.env file is no longer available/i).waitFor();
+  const importOption = source.getByRole("option", { name: setupOptions.existing, exact: true });
+  const importAvailable = await importOption.count() > 0 && await importOption.isEnabled();
+  const sourceFocused = await source.evaluate(input => document.activeElement === input);
+  await page.keyboard.press("Enter");
+  assert.deepEqual({
+    importAvailable, sourceFocused,
+    emptyCreations: (await calls(page, "environment_profile_create")).length,
+  }, { importAvailable: false, sourceFocused: true, emptyCreations: 0 });
+  assert.deepEqual(await calls(page, "environment_profile_create_with_entries"), []);
+});
+
+// Slice 1 review regressions.
+test("Projects review 1: last-run values and row actions fit at 801px and 720px", async t => {
+  const recent = structuredClone(populated);
+  recent.projects[0].lastRunUnixSeconds = Math.floor(Date.now() / 1000) - 90;
+  const page = await openProjects(t, recent);
+  const panel = projectsPanel(page);
+  const table = panel.getByRole("table");
+  await table.waitFor();
+  const layout = checkLayout();
+  const index = (await table.getByRole("columnheader").allTextContents()).findIndex(text => /last run/i.test(text));
+  assert.ok(index >= 0, "Last run column should remain discoverable");
+  for (const width of [801, 720]) {
+    await page.setViewportSize({ width, height: 480 });
+    for (const [projectName, actions] of [["Orbit workspace", ["Stop", "Open"]], ["Pocket mobile", ["Run", "Open", "Delete"]]]) {
+      const row = table.getByRole("row", { name: new RegExp(projectName) });
+      const cell = row.getByRole("cell").nth(index);
+      await cell.scrollIntoViewIfNeeded();
+      const value = await cell.innerText();
+      assert.ok(projectName === "Pocket mobile" ? /Never/i.test(value) : /\d/.test(value), `${projectName} should have a Last run value`);
+      const readable = await cell.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        let { left, right } = el.getBoundingClientRect();
+        left = Math.max(left, 0);
+        right = Math.min(right, innerWidth);
+        for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+          if (getComputedStyle(parent).overflowX === "visible") continue;
+          const box = parent.getBoundingClientRect();
+          left = Math.max(left, box.left + parent.clientLeft);
+          right = Math.min(right, box.left + parent.clientLeft + parent.clientWidth);
+        }
+        const lines = [...range.getClientRects()];
+        return lines.length > 0 && lines.every(line => line.left >= left - 1 && line.right <= right + 1);
+      });
+      layout.check(readable, `${width}px: ${projectName} Last run value "${value}" should be readable after scrolling it into view`);
+      for (const action of actions) {
+        const control = button(row, `${action} ${projectName}`);
+        await control.scrollIntoViewIfNeeded();
+        const box = await control.boundingBox();
+        layout.check(box && box.x >= 0 && box.x + box.width <= width, `${width}px: ${projectName} ${action} should be reachable`);
+        await control.click({ trial: true });
+      }
+    }
+  }
+  layout.done();
+});
+
+test("Projects review 2: keyboard Retry moves focus into recovery; background recovery preserves focus", async t => {
+  const layout = checkLayout();
+  for (const keyboard of [true, false]) {
+    const page = await openProjects(t, empty, "error");
+    const panel = projectsPanel(page);
+    const retry = button(panel, "Retry");
+    await retry.waitFor();
+    if (keyboard) {
+      await retry.focus();
+      await retry.evaluate(button => button.addEventListener("keydown", event => {
+        if (event.key === "Enter") window.projectsFixture.finish();
+      }, { once: true }));
+      await page.keyboard.press("Enter");
+    } else {
+      await projectSearch(page).focus();
+      await page.evaluate(() => {
+        window.projectsFixture.finish();
+        window.projectsFixture.emit("stackpad://app-event", null);
+      });
+    }
+    await panel.getByRole("heading", { name: /No projects yet/i }).waitFor();
+    if (keyboard) {
+      const active = await panel.evaluate(el => {
+        const focused = document.activeElement;
+        return (el.contains(focused) || focused.matches("main :is(h1, h2)")) && focused.getBoundingClientRect().height > 0;
+      });
+      layout.check(active, "keyboard Retry should focus a visible recovery heading or control instead of dropping focus to the body");
+    } else {
+      layout.check(await projectSearch(page).evaluate(el => el === document.activeElement), "background recovery should preserve search focus");
+    }
+  }
+  layout.done();
+});
+
+test("Projects polling preserves keyboard recovery focus when saved rows change", async t => {
+  const page = await openProjects(t, populated, "error");
+  const panel = projectsPanel(page);
+  const retry = button(panel, "Retry");
+  await retry.evaluate(button => button.addEventListener("keydown", event => {
+    if (event.key === "Enter") window.projectsFixture.finish();
+  }, { once: true }));
+  await retry.press("Enter");
+  await panel.getByRole("row", { name: /Orbit workspace/ }).waitFor();
+  const focusedControl = () => panel.evaluate(el => {
+    const active = document.activeElement;
+    if (!el.contains(active) && !active.matches("main :is(h1, h2)")) return null;
+    return [active.tagName, active.getAttribute("aria-label") ?? active.textContent];
+  });
+  const recoveredFocus = await focusedControl();
+  assert.ok(recoveredFocus, "keyboard Retry should focus a recovery heading or control");
+  const updated = structuredClone(populated);
+  updated.projects[1].name = "Pocket mobile updated";
+  await page.evaluate(snapshot => window.projectsFixture.finish(snapshot), updated);
+  await panel.getByRole("row", { name: /Pocket mobile updated/ }).waitFor({ timeout: 5000 });
+  assert.deepEqual(await focusedControl(), recoveredFocus, "a later poll replacing Projects rows should preserve recovery focus");
+});
+
+test("Projects review 3: keyboard Open icon and Back restore focus to the exact icon", async t => {
+  const page = await openDesktop(t);
+  const open = button(projectsPanel(page), "Open Orbit workspace");
+  await open.focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "Orbit workspace", exact: true }).waitFor();
+  await button(page, /Back to Projects/i).focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("heading", { name: "Projects", exact: true }).waitFor();
+  await open.waitFor();
+  assert.equal(await open.evaluate(element => element === document.activeElement), true,
+    "Back should restore focus to the exact Open icon used to open Detail");
+});
+
+test("title bar caption controls stay flush at 1440px and 720px and distinguish Restore", async t => {
+  const page = await openProjects(t, empty, "ready", captionResponses);
+  const layout = checkLayout();
+  const minimize = button(page, "Minimize");
+  const maximize = button(page, "Maximize");
+  const close = button(page, "Close");
+  const restore = button(page, "Restore");
+  const controls = [["Minimize", minimize], ["Maximize", maximize], ["Close", close]];
+
+  for (const [width, height] of [[1440, 900], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    for (const [index, [name, control]] of controls.entries()) {
+      const label = `${width}px ${name}`;
+      await layout.bounds(label, control, { x: width - (3 - index) * 46, width: 46 }, 0);
+      const glyph = await control.locator("svg").boundingBox();
+      layout.check(glyph && glyph.width >= 10 && glyph.width <= 12 && glyph.height >= 10 && glyph.height <= 12,
+        `${label} should have a visible 10–12px SVG glyph`);
+    }
+  }
+
+  const visibleGeometry = control => control.locator("svg").evaluate(svg =>
+    Array.from(svg.querySelectorAll("*"))
+      .filter(shape => shape instanceof SVGGeometryElement && shape.getClientRects().length
+        && getComputedStyle(shape).visibility === "visible")
+      .map(shape => {
+        const { x, y, width, height } = shape.getBBox();
+        return { x, y, width, height, length: shape.getTotalLength() };
+      }));
+  const maximizeGlyph = await visibleGeometry(maximize);
+  await minimize.click();
+  await maximize.click();
+  await page.evaluate(() => {
+    window.projectsFixture.setResponse("window_control_state", true);
+    window.dispatchEvent(new Event("focus"));
+  });
+  await restore.waitFor();
+  assert.equal(await maximize.count(), 0, "maximized window should replace the Maximize accessible name");
+  const restoreGlyph = await visibleGeometry(restore);
+  assert.ok(maximizeGlyph.length && restoreGlyph.length, "both states should draw a visible glyph");
+  assert.notDeepEqual(restoreGlyph, maximizeGlyph, "Restore should draw a different glyph");
+  await restore.click();
+  await close.click();
+  assert.deepEqual(await calls(page, "window_control"), [
+    { action: "minimize" }, { action: "toggle-maximize" }, { action: "toggle-maximize" }, { action: "close" },
+  ]);
+  layout.done();
+});

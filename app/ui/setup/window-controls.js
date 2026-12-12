@@ -7,11 +7,12 @@ document.querySelectorAll("[data-window-action]").forEach(button => {
   });
 });
 
-const updateMaximizeLabel = async () => {
+const updateMaximizeControl = async () => {
   try {
     const isMaximized = await invoke("window_control_state");
     maximize.setAttribute("aria-label", isMaximized ? "Restore" : "Maximize");
     maximize.title = isMaximized ? "Restore" : "Maximize";
+    maximize.toggleAttribute("data-maximized", isMaximized);
   } catch {}
 };
 
@@ -34,9 +35,9 @@ const watchWindowScale = () => {
 new ResizeObserver(updateMaximizeBounds).observe(maximize);
 window.addEventListener("resize", () => {
   updateMaximizeBounds();
-  void updateMaximizeLabel();
+  void updateMaximizeControl();
 });
-window.addEventListener("focus", updateMaximizeLabel);
+window.addEventListener("focus", updateMaximizeControl);
 watchWindowScale();
 updateMaximizeBounds();
-void updateMaximizeLabel();
+void updateMaximizeControl();

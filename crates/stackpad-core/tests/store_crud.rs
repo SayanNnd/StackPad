@@ -532,11 +532,16 @@ fn atomic_replace_failure_preserves_store_cleans_temp_and_allows_retry() {
     match store.update(&changed) {
         Err(StoreError::Io(_)) => {
             assert_eq!(fs::read(&path).unwrap(), before);
-            let entries: Vec<_> = fs::read_dir(&temp.0)
+            let mut entries: Vec<_> = fs::read_dir(&temp.0)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert_eq!(entries, [path.file_name().unwrap()]);
+            entries.sort_unstable();
+            let vault_name = path.file_name().unwrap().to_os_string();
+            let mut lock_name = vault_name.clone();
+            lock_name.push(".lock");
+            assert_eq!(entries, [vault_name, lock_name.clone()]);
+            assert!(fs::read(path.with_file_name(lock_name)).unwrap().is_empty());
         }
         Ok(()) => {
             drop(restore);

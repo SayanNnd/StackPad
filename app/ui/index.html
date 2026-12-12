@@ -10,7 +10,7 @@
   <body>
     <div class="app-shell">
       <aside class="sidebar" aria-label="Primary navigation">
-        <a class="brand" href="#" aria-label="StackPad home"><span class="brand-icon" aria-hidden="true">›_</span><span class="sidebar-label">StackPad</span></a>
+        <a class="brand" href="#" aria-label="StackPad home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 7 5 5-5 5m8 0h5"/></svg></span><span class="sidebar-label">StackPad</span></a>
         <nav class="side-nav" aria-label="Pages">
           <button class="nav-item is-active" type="button" aria-current="page" aria-label="Projects">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg><span class="sidebar-label">Projects</span>
@@ -22,107 +22,215 @@
             </svg><span class="sidebar-label">App Settings</span>
           </button>
         </nav>
-        <section id="active-local-runs" class="active-local-runs" aria-label="Active local runs" aria-live="polite"><h2>Active local runs</h2><p>No active local runs.</p></section>
+        <section id="active-local-runs" class="active-local-runs" aria-label="Active local runs" aria-live="polite">
+          <div class="active-run-heading"><h2>Live deployments</h2><span class="active-run-count">—</span></div>
+          <p class="active-run-empty">Checking local runs…</p>
+        </section>
+        <div class="sidebar-footer">
+          <button id="sidebar-add-project" class="button button-secondary" type="button" aria-label="Add project" title="Add project">
+            <span aria-hidden="true">+</span><span class="sidebar-label">Add project</span>
+          </button>
+        </div>
       </aside>
       <div class="workspace">
         <header class="topbar" data-tauri-drag-region>
-            <span class="product-name" data-tauri-drag-region>Projects</span>
+          <span class="product-name" data-tauri-drag-region>Projects</span>
+          <nav id="detail-breadcrumb" class="breadcrumb" aria-label="Breadcrumb" hidden><button id="detail-back" class="text-button" type="button" aria-label="Back to Projects">Projects</button><span aria-hidden="true">/</span><span id="detail-crumb" class="breadcrumb-label" aria-current="page"></span></nav>
+          <nav id="add-breadcrumb" class="breadcrumb" aria-label="Breadcrumb" hidden>
+            <button id="add-projects-back" class="text-button" type="button" aria-label="Back to Projects" hidden>Projects</button><span aria-hidden="true">/</span>
+            <button id="add-back" class="text-button breadcrumb-label" type="button" aria-label="Back to Projects">Projects</button><span aria-hidden="true">/</span>
+            <span id="add-crumb-parent" class="breadcrumb-label" hidden>Add project</span><span aria-hidden="true">/</span>
+            <span id="add-crumb" class="breadcrumb-label" aria-current="page"></span>
+          </nav>
           <label class="search-box">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 4.2 4.2"/></svg>
-            <input id="project-search" type="search" aria-label="Search projects or instances" placeholder="Search projects or instances..." />
+            <input id="project-search" type="search" aria-label="Search projects or instances" placeholder="Search projects or instances" />
             <kbd>Ctrl K</kbd>
           </label>
           <div class="window-controls" aria-label="Window controls">
-            <button class="window-control" type="button" aria-label="Minimize" title="Minimize" data-window-action="minimize"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
-            <button class="window-control" type="button" aria-label="Maximize" title="Maximize" data-window-action="toggle-maximize"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button>
-            <button class="window-control window-control-close" type="button" aria-label="Close" title="Close" data-window-action="close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+            <button class="window-control" type="button" aria-label="Minimize" title="Minimize" data-window-action="minimize"><svg viewBox="0 0 11 11" aria-hidden="true"><path d="M.5 5.5h10"/></svg></button>
+            <button class="window-control" type="button" aria-label="Maximize" title="Maximize" data-window-action="toggle-maximize">
+              <svg viewBox="0 0 11 11" aria-hidden="true">
+                <rect class="maximize-glyph" x=".5" y=".5" width="10" height="10"/>
+                <path class="restore-glyph" d="M3.5 3.5v-3h7v7h-3M.5 3.5h7v7h-7z"/>
+              </svg>
+            </button>
+            <button class="window-control window-control-close" type="button" aria-label="Close" title="Close" data-window-action="close"><svg viewBox="0 0 11 11" aria-hidden="true"><path d="m.75 .75 9.5 9.5m0-9.5-9.5 9.5"/></svg></button>
           </div>
         </header>
         <main class="app">
         <section class="page" aria-labelledby="page-title">
         <div class="page-heading">
           <div>
-            <p class="eyebrow">WORKSPACE</p>
-            <h1 id="page-title">Projects</h1>
+            <h1 id="page-title" tabindex="-1">Projects</h1>
             <p class="page-description">Start and stop your local development projects.</p>
           </div>
           <button id="add-project" class="button button-primary button-add" type="button">
             <span aria-hidden="true">+</span> Add project
           </button>
         </div>
-        <div id="projects-only" class="projects-only">
+        <div id="projects-only" class="projects-only" data-state="loading">
         <section id="projects-summary" class="projects-summary" aria-label="Project summary" aria-live="polite"></section>
         <section class="panel empty-panel" id="projects-region" aria-label="Projects" aria-live="polite">
-          <p>Loading projects…</p>
+          <div class="empty-content">
+            <div class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z"/></svg></div>
+            <h2>Loading projects…</h2>
+            <p>Reading saved projects.</p>
+          </div>
         </section>
         <p id="list-error" role="alert" hidden></p>
-        <button id="retry-load" class="button button-primary button-add" type="button" hidden>Retry</button>
+         <button id="retry-load" class="button button-primary button-empty" type="button" hidden>Retry</button>
+         <button id="refresh-projects" class="button button-secondary" type="button" hidden>Refresh</button>
         <p id="action-error" role="alert" hidden></p>
         <p id="shutdown-error" role="alert" hidden>Some projects could not be stopped. Close StackPad again to retry.</p>
         <p class="privacy-note">Projects stay on your machine.</p>
         </div>
         <section id="add-project-page" class="add-page" aria-labelledby="add-title" hidden>
-          <button id="add-back" class="button button-secondary button-back" type="button"><span aria-hidden="true">←</span> Back to Projects</button>
-          <div class="add-heading"><div><h1 id="add-title">Add project</h1><p class="page-description">Choose a folder to detect runnable instances.</p></div><button id="add-cancel" class="button button-secondary button-cancel" type="button">Cancel</button></div>
+          <div class="add-heading"><div><h1 id="add-title" tabindex="-1">Add project</h1><p id="add-description" class="page-description"></p></div><button id="add-cancel" class="button button-secondary button-cancel" type="button">Cancel</button></div>
+          <div id="add-source" class="add-mode" role="group" aria-label="Add project source"><button id="local-mode" class="button button-secondary" type="button" aria-pressed="true">Local folder</button><button id="clone-mode" class="button button-secondary" type="button" aria-pressed="false">Clone from URL</button></div>
           <div id="folder-card" class="folder-card">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z"/></svg>
+            <span class="folder-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.75 6.75h6l2 2h8.5v9.5h-16.5z"/></svg></span>
             <div class="folder-copy"><div id="folder-summary"></div><p class="folder-help">Drop one project folder here, or browse to choose.</p></div>
-            <div class="add-mode" role="group" aria-label="Add project source"><button id="local-mode" class="button button-secondary" type="button" aria-pressed="true">Local folder</button><button id="clone-mode" class="button button-secondary" type="button" aria-pressed="false">Clone from URL</button></div>
             <button id="browse-folder" class="button button-secondary button-browse" type="button">Browse folder</button>
           </div>
           <section id="clone-panel" class="clone-card" aria-label="Clone from URL" hidden>
-            <label for="clone-repository">Repository URL</label><input id="clone-repository" type="text" autocomplete="url">
-            <label for="clone-parent">Parent folder</label><div><input id="clone-parent" readonly><button id="clone-parent-browse" class="button button-secondary" type="button">Choose folder</button></div>
-            <label for="clone-name">Folder name</label><input id="clone-name" autocomplete="off">
-            <p id="clone-preview" role="status"></p><p id="clone-progress" role="status" aria-live="polite" hidden>Cloning repository…</p>
-            <p id="clone-error" role="alert" hidden></p><button id="clone-cancel" class="button button-secondary" type="button" hidden>Cancel</button>
-            <button id="clone-start" class="button button-primary" type="button">Clone</button>
+            <div id="clone-form">
+              <h2>Repository and destination</h2>
+              <label class="draft-field" for="clone-repository">GitHub repository URL<input id="clone-repository" type="text" autocomplete="url" placeholder="https://github.com/owner/repository" aria-describedby="clone-url-hint clone-preview-error"></label>
+              <p id="clone-url-hint">HTTPS or SSH. A GitHub branch link can prefill the branch.</p>
+              <div class="clone-identity"><strong id="clone-repo-label"></strong><strong id="clone-branch"></strong></div>
+              <div class="clone-destination">
+                <div class="draft-field">
+                  <label for="clone-parent">Parent folder</label>
+                  <div class="clone-parent-field"><input id="clone-parent" readonly><button id="clone-parent-browse" class="button button-secondary" type="button">Choose folder</button></div>
+                </div>
+                <label class="draft-field" for="clone-name">Folder name<input id="clone-name" autocomplete="off" aria-describedby="clone-preview-error"></label>
+                <div class="draft-field clone-path">Clone path<p id="clone-destination-path">—</p></div>
+              </div>
+              <p id="clone-preview" class="visually-hidden" role="status"></p>
+              <p id="clone-preview-error" class="field-error" role="status" hidden></p>
+              <div class="clone-callout"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 19 6v5c0 4.5-2.5 7.6-7 10.5C7.5 18.6 5 15.5 5 11V6Z"/></svg><strong>Clone only</strong><p>StackPad detects instances after cloning. It won’t install dependencies or start the project.</p></div>
+            </div>
+            <div id="clone-progress" class="clone-status" hidden>
+              <h2>Cloning repository…</h2>
+              <strong id="clone-progress-path"></strong>
+              <p>StackPad will detect runnable instances when the clone finishes.</p>
+              <progress aria-label="Clone progress"></progress>
+              <p id="clone-progress-message" role="status">Cloning repository</p>
+              <button id="clone-cancel" class="button button-secondary" type="button" hidden>Cancel clone</button>
+            </div>
+            <div id="clone-recovery" class="clone-status" hidden>
+              <h2 id="clone-recovery-title" tabindex="-1"></h2>
+              <p id="clone-error" role="alert" hidden></p>
+              <div id="clone-recovery-warning" class="clone-callout clone-warning"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 22 20H2ZM12 10v4m0 2v1"/></svg><strong>Clone did not complete</strong><p>Your URL and destination are still here.</p></div>
+              <div class="clone-recovery-actions"><button id="clone-edit" class="button button-secondary" type="button">Edit clone details</button><button id="clone-retry" class="button button-primary" type="button">Retry clone</button></div>
+            </div>
           </section>
+          <div id="clone-review" class="clone-callout" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 19 6v5c0 4.5-2.5 7.6-7 10.5C7.5 18.6 5 15.5 5 11V6Z"/></svg><strong>Repository cloned</strong><p>Review the detected instances. Saving alone won’t install dependencies or start them.</p></div>
           <p id="draft-error" role="alert" hidden></p>
-          <div class="setup-heading"><div><h2>Detected setup</h2><p>Select the instances to add to this project.</p></div><span id="selected-count">0 selected</span></div>
-          <div id="setup-cards" class="setup-cards" aria-live="polite"></div>
-          <section id="draft-environment" class="draft-environment" hidden aria-label="Environment example">
-            <label for="draft-environment-mode">Environment setup</label>
-            <div id="draft-environment-cards"></div>
-          </section>
-          <button id="add-custom-instance" class="button button-secondary button-custom" type="button"><span aria-hidden="true">+</span> Add custom instance</button>
-           <div class="add-footer"><p class="add-note">Edit names, folders, and commands before saving.</p><button id="save-project" class="button button-primary button-save" type="button" disabled>Save project</button></div>
+          <div id="detected-setup">
+            <div id="setup-placeholder" class="setup-placeholder"><h2>Detected setup</h2><p id="setup-instruction">Choose a folder or clone a repository to detect runnable instances.</p></div>
+            <div class="setup-heading" id="setup-heading" hidden><div><h2>Detected setup</h2><p id="setup-description">Select the instances to add to this project.</p></div><span id="selected-count">0 selected</span></div>
+            <div id="setup-cards" class="setup-cards" aria-live="polite"></div>
+            <button id="add-custom-instance" class="button button-secondary button-custom" type="button" hidden><span aria-hidden="true">+</span> Add custom instance</button>
+          </div>
+          <div class="add-footer">
+            <p id="add-note" class="add-note" hidden>Edit names, folders, and commands before saving.</p>
+            <button id="save-project" class="button button-primary button-save" type="button" disabled>Save project</button>
+            <button id="clone-start" class="button button-primary" type="button" hidden disabled>Clone repository</button>
+          </div>
         </section>
         <section id="project-detail-page" class="page" hidden aria-labelledby="detail-title">
-          <button id="detail-back" class="button button-secondary button-back" type="button"><span aria-hidden="true">←</span> Back to Projects</button>
-          <div class="add-heading detail-heading"><div><div class="detail-title-line"><h1 id="detail-title"></h1><span id="detail-status" class="status-pill status-stopped">Stopped</span></div><p id="detail-path" class="page-description"></p></div><div class="detail-actions"><button id="detail-run-all" class="button button-primary button-group-action" type="button">Run all</button><button id="detail-open-browser" class="button button-primary" type="button" hidden>Open in browser</button><button id="detail-stop-all" class="button button-secondary button-group-action" type="button" hidden>Stop all</button></div></div>
+          <div class="add-heading detail-heading"><div><div class="detail-title-line"><h1 id="detail-title"></h1><span id="detail-status" class="status-pill status-stopped">Stopped</span></div><p id="detail-path" class="page-description"></p></div><div class="detail-actions"><button id="detail-run-all" class="button button-primary button-group-action" type="button">Run all</button><button id="detail-open-browser" class="button button-secondary" type="button" hidden>Open in browser</button><button id="detail-stop-all" class="button button-danger button-group-action" type="button" hidden>Stop all</button></div></div>
           <div id="detail-stats" class="detail-stats"></div>
           <div class="detail-content" aria-label="Instances and selected instance">
           <section aria-labelledby="instances-title">
-            <div class="instances-heading"><h2 id="instances-title">Instances</h2><p>Manage each process independently</p><button id="add-instance" class="button button-secondary button-custom" type="button">+ Add instance</button></div>
+             <div class="instances-heading"><h2 id="instances-title">Instances</h2><button id="add-instance" class="button button-secondary" type="button">+ Add instance</button></div>
             <div id="detail-instances" class="panel detail-instances-panel"></div>
           </section>
           <section id="inspector" class="panel settings-panel" aria-label="Selected instance" hidden>
-            <div class="settings-identity"><strong id="settings-instance"></strong><span id="settings-stack" class="badge"></span><span id="settings-state" class="status-pill"></span></div>
+             <div class="settings-identity"><strong id="settings-instance"></strong><span id="settings-state" class="status-pill"></span></div>
             <div id="inspector-tabs" class="settings-tabs" role="tablist" aria-label="Instance detail"><button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="log-panel">Logs</button><button id="settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">Settings</button><button id="environment-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="environment-panel">Environment</button></div>
             <div id="environment-panel" role="tabpanel" aria-labelledby="environment-tab" hidden>
               <div id="environment-content">
                 <div class="launch-profile-bar"><label for="launch-profile">Launch profile</label><select id="launch-profile" aria-describedby="launch-profile-note"></select><span id="launch-profile-note">Resets to Default when StackPad closes. Applies on next launch.</span></div>
-                <div class="environment-profile-bar"><label for="environment-profile">Configuration</label><select id="environment-profile"></select><button id="environment-profile-create" class="button button-secondary" type="button">+ New profile</button></div>
-                <section id="environment-example" hidden aria-label="Environment example"><p>Values from .env.example are placeholders only. Type a value to add it to the .env editor; untouched suggestions are not saved.</p><div id="environment-example-rows"></div></section>
-               <div class="settings-footer environment-top-footer"><button id="environment-file-reload" class="button button-secondary environment-action" type="button" hidden>Reload .env</button><button id="environment-unlock" class="button button-secondary environment-action" type="button">Unlock vault</button></div>
-               <p id="environment-status" role="status">Vault locked</p>
-                <p id="environment-file-notice" role="status" hidden></p>
-                 <div id="environment-migrations" class="settings-footer environment-top-footer" hidden><button id="migrate-default" class="button button-secondary" type="button" hidden>Migrate encrypted Default</button><button id="migrate-legacy" class="button button-secondary" type="button" hidden>Recover legacy values</button></div>
-                <p id="environment-error" role="alert" hidden></p><div id="environment-rows"></div>
+                 <div class="environment-profile-bar"><label for="environment-profile">Configuration</label><select id="environment-profile"></select><button id="environment-profile-create" class="button button-secondary" type="button">+ New profile</button><button id="environment-profile-delete" class="button button-danger" type="button" hidden>Delete profile</button><button id="environment-file-reload" class="button button-secondary environment-action" type="button" hidden>Reload .env</button></div>
+                 <div id="environment-callout" role="status">
+                   <strong id="environment-status"></strong>
+                   <p id="environment-file-notice" hidden></p>
+                 </div>
+                 <p id="environment-error" role="alert" hidden></p>
+                 <button id="environment-unlock" class="button button-primary environment-action" type="button">Unlock vault</button>
+                 <section id="environment-example" hidden aria-label="Environment example"><p>Values from .env.example are placeholders only. Type a value to add it to the .env editor; untouched suggestions are not saved.</p><div id="environment-example-rows"></div></section>
+                  <div id="environment-migrations" class="settings-footer environment-top-footer" hidden><button id="migrate-default" class="button button-secondary" type="button" hidden>Migrate encrypted Default</button><button id="migrate-legacy" class="button button-secondary" type="button" hidden>Recover legacy values</button></div>
+                 <div id="environment-rows"></div>
                <div class="environment-add"><button id="environment-add" class="button button-secondary environment-action" type="button">+ Add variable</button></div>
                <div class="settings-footer environment-footer"><p>Changes apply on the next launch.</p><div class="environment-actions"><button id="environment-lock" class="button button-secondary environment-action" type="button">Lock vault</button><button id="environment-save" class="button button-primary button-save" type="button">Save changes</button></div></div>
               </div>
             </div>
-              <dialog id="environment-profile-dialog" class="environment-profile-dialog"><form id="environment-profile-form"><h2>New environment profile</h2><label for="environment-profile-name">Name</label><input id="environment-profile-name" maxlength="128" autocomplete="off" required><p id="environment-profile-error" role="alert" hidden></p><div class="dialog-actions"><button id="environment-profile-cancel" class="button button-secondary" type="button">Cancel</button><button id="environment-profile-submit" class="button button-primary" type="submit">Create profile</button></div></form></dialog>
-              <dialog id="legacy-recovery-dialog" class="environment-profile-dialog"><form id="legacy-recovery-form"><h2>Recover legacy values</h2><p>Move this instance’s legacy values into a new encrypted profile shared with instances using the same working folder. The values are removed from this instance only after the encrypted profile is saved. This does not write .env, change launch selections, or affect sibling legacy values.</p><label for="legacy-recovery-name">New profile name</label><input id="legacy-recovery-name" maxlength="128" autocomplete="off" required><p id="legacy-recovery-error" role="alert" hidden></p><div class="dialog-actions"><button id="legacy-recovery-cancel" class="button button-secondary" type="button">Cancel</button><button id="legacy-recovery-submit" class="button button-primary" type="submit">Recover values</button></div></form></dialog>
+              <dialog id="environment-profile-dialog" class="app-dialog" aria-labelledby="environment-profile-title" aria-describedby="environment-profile-description">
+                <form id="environment-profile-form">
+                  <div class="dialog-body">
+                     <h2 id="environment-profile-title">Set up environment profile</h2>
+                     <p id="environment-profile-description">Name this profile and choose how to add its variables.</p>
+                     <label for="environment-profile-name">Profile name</label>
+                     <input id="environment-profile-name" maxlength="128" autocomplete="off" required>
+                     <label for="environment-profile-mode">Environment setup</label>
+                     <select id="environment-profile-mode" aria-describedby="environment-profile-notice"></select>
+                     <div id="environment-profile-notice" class="profile-notice" role="status">
+                       <strong></strong>
+                       <p></p>
+                     </div>
+                     <p id="environment-profile-error" role="alert" hidden></p>
+                  </div>
+                  <div class="dialog-actions">
+                    <button id="environment-profile-cancel" class="button button-secondary" type="button">Cancel</button>
+                    <button id="environment-profile-submit" class="button button-primary" type="submit">Create profile</button>
+                   </div>
+                 </form>
+                 <form id="environment-profile-review" hidden>
+                   <div class="dialog-body">
+                     <h2 id="environment-profile-review-title" tabindex="-1">Review profile variables</h2>
+                     <p id="environment-profile-review-description"></p>
+                     <p id="environment-profile-tracking" class="profile-notice" hidden>Git tracks this .env file. Its values are plaintext and outside vault protection.</p>
+                     <div id="environment-profile-review-rows"></div>
+                     <label class="profile-check" id="environment-profile-consent-label" hidden>
+                       <input id="environment-profile-consent" type="checkbox">
+                       I want to copy these values to the encrypted profile.
+                     </label>
+                     <p id="environment-profile-review-error" role="alert" hidden></p>
+                   </div>
+                   <div class="dialog-actions">
+                     <button id="environment-profile-back" class="button button-secondary" type="button">Back</button>
+                     <button id="environment-profile-review-cancel" class="button button-secondary" type="button">Cancel</button>
+                     <button id="environment-profile-review-submit" class="button button-primary" type="submit">Create profile</button>
+                   </div>
+                 </form>
+               </dialog>
+              <dialog id="legacy-recovery-dialog" class="app-dialog" aria-labelledby="legacy-recovery-title" aria-describedby="legacy-recovery-description">
+                <form id="legacy-recovery-form">
+                  <div class="dialog-body">
+                    <h2 id="legacy-recovery-title">Recover legacy values</h2>
+                    <p id="legacy-recovery-description">Move this instance’s legacy values into a new encrypted profile shared with instances using the same working folder. The values are removed from this instance only after the encrypted profile is saved. This does not write .env, change launch selections, or affect sibling legacy values.</p>
+                    <label for="legacy-recovery-name">New profile name</label>
+                    <input id="legacy-recovery-name" maxlength="128" autocomplete="off" required>
+                    <p id="legacy-recovery-error" role="alert" hidden></p>
+                  </div>
+                  <div class="dialog-actions">
+                    <button id="legacy-recovery-cancel" class="button button-secondary" type="button">Cancel</button>
+                    <button id="legacy-recovery-submit" class="button button-primary" type="submit">Recover values</button>
+                  </div>
+                </form>
+              </dialog>
             <div id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" hidden>
             <div id="settings-form">
             <div class="settings-grid">
-              <div class="settings-field"><label for="settings-executable">Command</label><input id="settings-executable"><details id="args-details"><summary id="args-summary">Arguments</summary><div id="command-rows" class="token-rows"></div><button id="add-arg" class="button button-secondary token-add" type="button">Add argument</button></details></div>
-              <label>Working folder <input id="settings-folder" autocomplete="off"></label>
-              <div class="settings-field"><details id="flags-details"><summary id="flags-summary">Flags</summary><div id="flag-rows" class="token-rows"></div><button id="add-flag" class="button button-secondary token-add" type="button">Add flag</button></details></div>
-              <div class="settings-field"><label for="settings-url">URL</label><div class="settings-url-row"><input id="settings-url" autocomplete="url"><button id="settings-open-browser" class="button button-secondary" type="button">Open in browser</button></div></div>
+               <label>Command <input id="settings-executable"></label>
+               <label>Working folder <input id="settings-folder" autocomplete="off"></label>
+                <details id="args-details" open><summary id="args-summary">Arguments</summary><div class="token-editor"><div id="command-rows" class="token-rows"></div><button id="add-arg" class="button button-secondary token-add" type="button">Add argument</button></div></details>
+                <details id="flags-details" open><summary id="flags-summary">Flags</summary><div class="token-editor"><div id="flag-rows" class="token-rows"></div><button id="add-flag" class="button button-secondary token-add" type="button">Add flag</button></div></details>
+               <label>URL <input id="settings-url" autocomplete="url"></label>
+               <button id="settings-open-browser" class="button button-secondary" type="button">Open in browser</button>
             </div>
             <p id="settings-error" role="alert" hidden></p>
             <div class="settings-footer"><p>Changes apply immediately to running instances.</p><button id="settings-save" class="button button-primary button-save" type="button">Save changes</button></div>
@@ -130,7 +238,8 @@
           </div>
              <section id="log-panel" class="log-panel" role="tabpanel" aria-labelledby="logs-tab" hidden>
              <div id="expo-card" class="expo-card" hidden>
-               <div><h3>Expo</h3><p id="expo-status"></p><p id="expo-url" class="expo-url"></p><button id="expo-open-browser" class="button button-secondary" type="button">Open in browser</button><p id="expo-error" role="alert" hidden></p></div>
+                <div><h3>Expo</h3><p id="expo-status"></p><p id="expo-url" class="expo-url"></p><p id="expo-error" role="alert" hidden></p></div>
+                <button id="expo-open-browser" class="button button-secondary" type="button">Open in browser</button>
                <svg id="expo-qr" role="img" shape-rendering="crispEdges"></svg>
              </div>
               <div class="log-toolbar">
@@ -149,9 +258,9 @@
         </section>
       </section>
       <section id="app-settings-page" class="page" hidden aria-labelledby="app-settings-title">
-        <p class="eyebrow">STACKPAD</p><h1 id="app-settings-title">App Settings</h1>
+         <h1 id="app-settings-title">App Settings</h1>
         <section class="panel app-settings-panel" aria-label="Default Add Project folder">
-          <h2>Default Add Project folder</h2><p>Start folder picker here when adding a project. Projects are not scanned automatically.</p>
+           <h2>Default Add Project folder</h2><p>Start the folder picker here. StackPad won’t scan this folder automatically.</p>
           <div class="app-settings-folder"><input id="app-settings-folder" readonly aria-label="Default Add Project folder"><button id="app-settings-browse" class="button button-secondary" type="button">Choose folder</button><button id="app-settings-clear" class="button button-secondary" type="button">Clear</button></div>
           <p id="app-settings-error" role="alert" hidden></p>
         </section>
@@ -162,44 +271,106 @@
           <h2>About</h2><p>See the app name and version.</p><button id="app-settings-about" class="button button-secondary" type="button">About StackPad</button>
         </section>
       </section>
-      <dialog id="environment-file-save-dialog" class="environment-profile-dialog" aria-labelledby="environment-file-save-title" aria-describedby="environment-file-destination environment-file-warning"><h2 id="environment-file-save-title">Write plaintext environment file?</h2><p id="environment-file-destination"></p><p id="environment-file-warning"></p><div class="dialog-actions"><button id="environment-file-cancel" class="button button-secondary" type="button">Cancel</button><button id="environment-file-confirm" class="button button-primary" type="button">Write .env</button></div></dialog>
-      <dialog id="dependency-setup-dialog" aria-labelledby="dependency-setup-title" aria-describedby="dependency-setup-description">
-        <h2 id="dependency-setup-title">Install project dependencies?</h2>
-        <p id="dependency-setup-description">Review each command and folder before running. Package scripts may run during installation, and a regular install may create a lockfile.</p>
-        <ol id="dependency-setup-steps"></ol>
-        <p id="dependency-setup-progress" role="status" hidden></p>
-        <p id="dependency-setup-error" role="alert" hidden></p>
-        <div id="dependency-setup-results" aria-live="polite"></div>
-        <div class="dialog-actions dependency-setup-actions">
-          <button id="dependency-setup-install" class="button button-primary" type="button">Install and save</button>
-          <button id="dependency-setup-save" class="button button-secondary" type="button">Save without installing</button>
-          <button id="dependency-setup-retry" class="button button-secondary" type="button" hidden>Retry failed</button>
-          <button id="dependency-setup-done" class="button button-secondary" type="button" hidden>Done</button>
-          <button id="dependency-setup-back" class="button button-secondary" type="button">Back to editing</button>
+      <dialog id="environment-file-save-dialog" class="app-dialog" aria-labelledby="environment-file-save-title" aria-describedby="environment-file-destination environment-file-tracking environment-file-warning">
+        <div class="dialog-body">
+          <h2 id="environment-file-save-title">Write plaintext environment file?</h2>
+          <p id="environment-file-destination"></p>
+          <div class="dialog-warning">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 2 1 14h14L8 2zm0 4v4m0 2v1" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>
+            <div><strong id="environment-file-tracking"></strong><p id="environment-file-warning"></p></div>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button id="environment-file-cancel" class="button button-secondary" type="button" autofocus>Cancel</button>
+          <button id="environment-file-confirm" class="button button-danger" type="button">Write .env</button>
         </div>
       </dialog>
-      <dialog id="draft-guard" aria-labelledby="draft-guard-title" aria-describedby="draft-guard-description">
-        <h2 id="draft-guard-title">Unsaved settings</h2><p id="draft-guard-description">Save your changes before leaving, discard them, or keep editing.</p><p id="guard-error" role="alert" hidden></p>
-        <div class="dialog-actions"><button id="guard-save" class="button button-primary" type="button">Save</button><button id="guard-discard" class="button button-secondary" type="button">Discard</button><button id="guard-keep" class="button button-secondary" type="button">Keep editing</button></div>
+      <dialog id="dependency-setup-dialog" class="app-dialog" aria-labelledby="dependency-setup-title" aria-describedby="dependency-setup-description">
+        <div class="dialog-body">
+          <h2 id="dependency-setup-title" tabindex="-1">Install project dependencies?</h2>
+          <p id="dependency-setup-description">Review each command and working folder before running it.</p>
+          <p class="dependency-setup-notice">Package scripts may run and a regular install may create a lockfile.</p>
+          <ol id="dependency-setup-steps" role="list"></ol>
+          <p id="dependency-setup-progress" role="status"></p>
+          <p id="dependency-setup-error" role="alert" hidden></p>
+        </div>
+        <div class="dialog-actions">
+          <button id="dependency-setup-back" class="button button-secondary" type="button" autofocus>Back to editing</button>
+          <button id="dependency-setup-save" class="button button-secondary" type="button">Save without installing</button>
+          <button id="dependency-setup-install" class="button button-primary" type="button">Install and save</button>
+          <button id="dependency-setup-busy" class="button button-secondary" type="button" disabled hidden>Installing…</button>
+          <button id="dependency-setup-done" class="button button-primary" type="button" hidden>Done</button>
+          <button id="dependency-setup-retry" class="button button-primary" type="button" hidden>Retry failed</button>
+        </div>
       </dialog>
-      <dialog id="about-dialog" aria-labelledby="about-title">
-        <div class="about-heading"><span class="brand-icon about-logo" aria-hidden="true">›_</span><div><h2 id="about-title">About StackPad</h2><p class="about-version">Version <span id="about-version">—</span></p></div></div>
+      <dialog id="delete-project-dialog" class="app-dialog" aria-labelledby="delete-project-title" aria-describedby="delete-project-description">
+        <div class="dialog-body">
+          <h2 id="delete-project-title"></h2>
+          <p id="delete-project-description">The project is removed from StackPad. Project files will not be deleted.</p>
+        </div>
+        <div class="dialog-actions">
+          <button id="delete-project-cancel" class="button button-secondary" type="button" autofocus>Cancel</button>
+          <button id="delete-project-confirm" class="button button-danger" type="button">Delete</button>
+        </div>
+      </dialog>
+      <dialog id="delete-profile-dialog" class="app-dialog" aria-labelledby="delete-profile-title" aria-describedby="delete-profile-description delete-profile-draft">
+        <div class="dialog-body">
+          <h2 id="delete-profile-title">Delete environment profile?</h2>
+          <p id="delete-profile-description"></p>
+          <p id="delete-profile-draft" hidden>Deleting this profile also discards your unsaved changes to it.</p>
+        </div>
+        <div class="dialog-actions">
+          <button id="delete-profile-cancel" class="button button-secondary" type="button" autofocus>Cancel</button>
+          <button id="delete-profile-confirm" class="button button-danger" type="button">Delete</button>
+        </div>
+      </dialog>
+      <dialog id="draft-guard" class="app-dialog" aria-labelledby="draft-guard-title" aria-describedby="draft-guard-description">
+        <div class="dialog-body">
+          <h2 id="draft-guard-title">Unsaved settings</h2>
+          <p id="draft-guard-description">Save your changes before leaving, discard them, or keep editing.</p>
+          <p id="guard-error" role="alert" hidden></p>
+        </div>
+        <div class="dialog-actions">
+          <button id="guard-keep" class="button button-secondary" type="button">Keep editing</button>
+          <button id="guard-discard" class="button button-danger" type="button">Discard</button>
+          <button id="guard-save" class="button button-primary" type="button">Save</button>
+        </div>
+      </dialog>
+      <dialog id="about-dialog" class="app-dialog" aria-labelledby="about-title">
+        <div class="dialog-body about-heading"><span class="brand-icon about-logo" aria-hidden="true">›_</span><div><h2 id="about-title">About StackPad</h2><p class="about-version">Version <span id="about-version">—</span></p></div></div>
         <div class="dialog-actions"><button id="about-close" class="button button-secondary" type="button" aria-label="Close">Close</button></div>
       </dialog>
-      <dialog id="quit-dialog" aria-labelledby="quit-title" aria-describedby="quit-description">
-        <div class="quit-heading"><span class="quit-icon" aria-hidden="true">□</span><button id="quit-close" class="quit-close" type="button" aria-label="Cancel quit">×</button></div>
-        <h2 id="quit-title">Instances still running</h2>
-        <p id="quit-description">Instances are still running. Quitting will stop them and close StackPad.</p>
-        <p>Your projects and settings will be saved.</p>
-        <div class="dialog-actions"><button id="quit-cancel" class="button button-secondary" type="button">Cancel</button><button id="quit-confirm" class="button quit-confirm" type="button">Stop all and quit</button></div>
+      <dialog id="quit-dialog" class="app-dialog" aria-labelledby="quit-title" aria-describedby="quit-description quit-saved">
+        <div class="dialog-body">
+          <h2 id="quit-title">Instances still running</h2>
+          <p id="quit-description">Quitting will stop the active instances and close StackPad.</p>
+          <p id="quit-saved">Your projects and settings will be saved.</p>
+        </div>
+        <div class="dialog-actions">
+          <button id="quit-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button id="quit-confirm" class="button button-danger" type="button">Stop all and quit</button>
+        </div>
       </dialog>
         </main>
-      <dialog id="vault-dialog" aria-labelledby="vault-title"><form id="vault-form"><svg class="vault-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><h2 id="vault-title">Unlock vault</h2><label for="vault-passphrase">Password</label><input id="vault-passphrase" type="password" autocomplete="off" required><p id="vault-error" role="alert" hidden></p><button id="vault-submit" class="button button-primary" type="submit">Unlock</button><button id="vault-cancel" class="button button-secondary" type="button">Cancel</button></form></dialog>
+      <dialog id="vault-dialog" class="app-dialog" aria-labelledby="vault-title" aria-describedby="vault-description">
+        <form id="vault-form">
+          <div class="dialog-body">
+            <h2 class="vault-heading"><img src="./src/vault-lock.svg" width="20" height="20" alt=""><span id="vault-title">Unlock vault</span></h2>
+            <p id="vault-description">Enter your password to use saved environment values.</p>
+            <label for="vault-passphrase">Password</label>
+            <input id="vault-passphrase" type="password" placeholder="Enter password" autocomplete="off" required>
+            <p id="vault-error" role="alert" hidden></p>
+          </div>
+          <div class="dialog-actions">
+            <button id="vault-cancel" class="button button-secondary" type="button">Cancel</button>
+            <button id="vault-submit" class="button button-primary" type="submit">Unlock</button>
+          </div>
+        </form>
+      </dialog>
       </div>
       <footer class="status-bar" aria-label="Workspace status">
           <span class="status-count"><i aria-hidden="true"></i><span id="running-total">— instances running</span></span>
           <span id="cpu-total">CPU&nbsp; —</span><span id="memory-total">Memory&nbsp; —</span>
-          <span class="status-workspace">Local workspace</span>
       </footer>
     </div>
     <script type="module" src="./src/main.ts"></script>

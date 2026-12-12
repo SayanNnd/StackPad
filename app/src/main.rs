@@ -164,6 +164,21 @@ enum EnvironmentChangeInput {
     Remove { key: String },
 }
 
+#[derive(serde::Deserialize)]
+#[serde(from = "EnvironmentChangeInput")]
+struct EnvironmentProfileEntryInput(stackpad_core::store::EnvironmentChange);
+
+impl From<EnvironmentChangeInput> for EnvironmentProfileEntryInput {
+    fn from(input: EnvironmentChangeInput) -> Self {
+        use stackpad_core::store::EnvironmentChange;
+
+        Self(match input {
+            EnvironmentChangeInput::Set { key, value } => EnvironmentChange::Set { key, value },
+            EnvironmentChangeInput::Remove { key } => EnvironmentChange::Remove { key },
+        })
+    }
+}
+
 #[tauri::command]
 async fn instance_environment_save(
     project_id: String,
@@ -214,6 +229,82 @@ async fn environment_profile_create(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         state.environment_profile_create(&project_id, &instance_id, &name)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_delete(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    expected_working_dir: String,
+    expected_revision: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_delete(
+            &project_id,
+            &instance_id,
+            &name,
+            std::path::Path::new(&expected_working_dir),
+            &expected_revision,
+        )
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_import_preview(
+    project_id: String,
+    instance_id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentProfileImportPreview, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_import_preview(&project_id, &instance_id)
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_create_with_entries(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    entries: Vec<EnvironmentProfileEntryInput>,
+    import: Option<stackpad_app::EnvironmentProfileImport>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), stackpad_app::CommandError> {
+    let entries: Vec<_> = entries.into_iter().map(|entry| entry.0).collect();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_create_with_entries(
+            &project_id,
+            &instance_id,
+            &name,
+            &entries,
+            import,
+        )
+    })
+    .await
+    .map_err(|_| vault_ipc_error())?
+}
+
+#[tauri::command]
+async fn environment_profile_editor(
+    project_id: String,
+    instance_id: String,
+    name: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<stackpad_app::EnvironmentProfileEditor, stackpad_app::CommandError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.environment_profile_editor(&project_id, &instance_id, &name)
     })
     .await
     .map_err(|_| vault_ipc_error())?
@@ -1047,11 +1138,18 @@ async fn instance_settings_save(
     project_id: String,
     instance_id: String,
     settings: stackpad_app::InstanceSettings,
+    expected_settings: Option<stackpad_app::InstanceSettings>,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<stackpad_app::InstanceSettingsSaveResult, stackpad_app::CommandError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state.instance_settings_save(&project_id, &instance_id, settings)
+    tauri::async_runtime::spawn_blocking(move || match expected_settings {
+        Some(expected_settings) => state.instance_settings_save_with_baseline(
+            &project_id,
+            &instance_id,
+            settings,
+            expected_settings,
+        ),
+        None => state.instance_settings_save(&project_id, &instance_id, settings),
     })
     .await
     .unwrap_or_else(|_| {
@@ -1328,6 +1426,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instance_environment_save,
             environment_profile_names,
             environment_profile_create,
+            environment_profile_delete,
+            environment_profile_import_preview,
+            environment_profile_create_with_entries,
+            environment_profile_editor,
             environment_profile_keys,
             environment_profile_reveal,
             default_environment_keys,
@@ -1619,13 +1721,13 @@ mod window_chrome {
                             && *bottom <= client_rect.bottom
                     })
                     .unwrap_or_else(|| {
-                        let width = (108.0 * scale) as i32;
-                        let button = (54.0 * scale) as i32;
+                        let client_right = f64::from(client_rect.right);
+                        let button_width = 46.0 * scale;
                         [
-                            client_rect.right - width,
+                            (client_right - 2.0 * button_width).round() as i32,
                             0,
-                            client_rect.right - button,
-                            (72.0 * scale) as i32,
+                            (client_right - button_width).round() as i32,
+                            (57.0 * scale).round() as i32,
                         ]
                     });
                 if client_point.x >= left
