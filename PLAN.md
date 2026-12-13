@@ -74,17 +74,16 @@ The [visual reference](docs/StackPad%20UI.fig) contains the approved Ember scree
 
 Clone decisions for 16.1: full history versus shallow clone, opt-in submodules and Git LFS, and whether Git output supports determinate progress. A GitHub account picker is not part of this phase.
 
-### Phase 17: Completed polish
+### Phase 17: Completed polish and packaging
 
+- [x] **17.1 [A] Windows x64 build:** built the v0.1.0 NSIS installer and portable ZIP and verified both SHA-256 checksums. The ZIP contains the matching x64 executable and MIT license.
 - [x] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
 - [x] **17.3 [A] App icon, About dialog, version number.**
 - [x] **17.4 [A] README with screenshots and a quick start.** Do not mention Cargo support (see post-MVP queue item 7) in the README, screenshots, or release notes; list only the stacks the project advertises.
 
 ## Remaining Phase 17 work: Windows release
 
-Review and verify the final polish, then commit, fast-forward into `main`, and push. Deployment requires separate maintainer approval after checking the merged app. Complete packaging before beginning post-MVP work.
-
-- [ ] **17.1 [A] Windows deployment:** build a Windows x64 portable ZIP and Tauri NSIS installer. The installer provisions WebView2 if missing; the portable build requires it already installed. Verify both on Windows without developer tools before publishing.
+- [ ] **Release verification and publishing:** verify the installer and portable ZIP on Windows without developer tools before publishing. Confirm the installer provisions WebView2 when missing and the portable build launches with WebView2 already installed.
 
 ---
 
