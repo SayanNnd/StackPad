@@ -47,49 +47,17 @@ The [visual reference](docs/StackPad%20UI.fig) contains the approved Ember scree
 | [12B — Extensible stack detection](docs/review-notes/012b-phase-12b.md) | [x] Shared stack detection, Cargo discovery and saved commands, and desktop Cargo terminals with interactive input, mirrored logs, and isolated stop behavior. |
 | [13 — Instance settings, browser button, Expo QR](docs/review-notes/013-phase-13.md) | [x] Editable instance settings, vault controls, browser and Expo QR actions, instance creation from Project Detail, and quit confirmation with process cleanup. |
 | [13A — Pre-MVP cleanup](docs/review-notes/013a-phase-13a.md) | [x] Single-folder drag-and-drop, custom Windows controls, App Settings, responsive sizing, and per-instance Environment visibility. |
-
-### Phase 14: Named environment profiles (pre-MVP)
-
-- [x] **14.1 [A] Named profiles:** save multiple named environment configurations in the encrypted vault, including a default profile. Mask saved values by default and never log them.
-- [x] **14.2 [A] Per-instance selection:** inject the selected profile at launch without rewriting `.env`. Instances in the same folder can use different profiles concurrently. Changes apply on next launch; users can explicitly restart to apply them now.
-
-### Phase 14A: First-add dependency setup (pre-MVP)
-
-- [x] **14A.1 [A] Detect missing dependencies:** preview setup for selected Node, Vite, and Expo instances being added. Use the project's package manager, skip projects with installed dependencies, and group instances that share a package workspace into one install. Preserve existing lockfiles; explain when a regular install may create one.
-- [x] **14A.2 [A] Confirm and run setup:** show each command and working folder before running anything. Let users install, save without installing, or retry failed work without repeating successful installs. Use StackPad's owned process lifecycle.
-
-### Phase 15: `.env` onboarding (pre-MVP)
-
-- [x] **15.1 [A] Template discovery:** on opening a project, including a fresh clone, read `.env.example` as data. Show keys in a form and example values only as input placeholders. Do not prefill, save, or apply them, or automatically create `.env`.
-- [x] **15.2 [A] Existing `.env`:** leave the file unchanged. Offer to import its values into the default profile only with user consent. Warn if Git tracks the file.
-- [x] **15.3 [A] Explicit `.env` creation:** offer **Write `.env`** for tools that need a file or for running outside StackPad. Warn that the file is plaintext and outside vault protection. Never overwrite an existing `.env`.
-
-### Phase 16: Clone from Git, UI refinement, and release review
-
-- [x] **16.1 [M] Design and safety review:** review the Charcoal redesign and Clone from URL flow. Approve the Git invocation, credential handling, destination and cleanup rules, and confirm scope before implementation.
-- [x] **16.2 [A] Clone from URL:** add a GitHub clone option to Add Project next to Browse folder and drag-and-drop. Accept HTTPS and SSH repository URLs, and resolve supported GitHub `/tree/<branch>` links to a repository and branch. Choose the destination parent folder (default from App Settings), confirm the folder name, and show progress and cancellation. After cloning, run detection and open the existing editable setup and `.env` onboarding. Do not install dependencies, build, or start instances without an explicit user action.
-- [x] **16.3 [A] Clone safety and recovery:** use the user's installed `git` with its credential helper or SSH keys; StackPad does not store credentials or install Git. Show distinct errors for missing Git, authentication, repository not found, network failure, and destination conflicts. Never overwrite or merge into a non-empty folder. On failure or cancellation, clean up only the partial clone created by this operation. Test with a local bare repository; core tests stay offline.
-- [x] **16.4 [A] UI refinement:** apply the approved redesign across the current app and clone flow. Verify the shared sidebar, active local runs, controls, spacing, and key states at minimum, normal, and maximized sizes.
-- [x] **16.5 [M] Release review:** complete the development review using automated pre-MVP coverage and real-project smoke tests, including clone-to-review. Record results and outstanding integration checks in `docs/dogfood.md`; review those checks before approving deployment.
-
-Clone decisions for 16.1: full history versus shallow clone, opt-in submodules and Git LFS, and whether Git output supports determinate progress. A GitHub account picker is not part of this phase.
-
-### Phase 17: Completed polish and packaging
-
-- [x] **17.1 [A] Windows x64 build:** built the v0.1.0 NSIS installer and portable ZIP and verified both SHA-256 checksums. The ZIP contains the matching x64 executable and MIT license.
-- [x] **17.2 [A] Crash safety:** on unexpected app exit, kill-on-close ensures no orphans; a test covers it.
-- [x] **17.3 [A] App icon, About dialog, version number.**
-- [x] **17.4 [A] README with screenshots and a quick start.** Do not mention Cargo support (see post-MVP queue item 7) in the README, screenshots, or release notes; list only the stacks the project advertises.
-
-## Remaining Phase 17 work: Windows release
-
-- [ ] **Release verification and publishing:** verify the installer and portable ZIP on Windows without developer tools before publishing. Confirm the installer provisions WebView2 when missing and the portable build launches with WebView2 already installed.
+| [14 — Named environment profiles](docs/review-notes/014-phase-14.md) | [x] Encrypted named and default profiles, masked values, and per-instance selection applied on the next launch or restart without changing `.env`. |
+| [14A — First-add dependency setup](docs/review-notes/014a-phase-14a.md) | [x] Detect missing dependencies, preview and confirm package-manager commands, group shared workspaces, preserve lockfiles, and retry failed installs independently. |
+| [15 — `.env` onboarding](docs/review-notes/015-phase-15.md) | [x] Template placeholders, opt-in import from existing `.env` with Git tracking warnings, and explicit plaintext creation without overwriting files. |
+| [16 — Clone from Git and UI refinement](docs/review-notes/016-phase-16.md) | [x] Clone GitHub HTTPS, SSH, and supported branch URLs using local Git credentials, with progress, cancellation, and partial-clone cleanup. Review detected setup before installing or running. Verified the redesign and clone flow in the [development release review](docs/dogfood.md). |
+| [17 — Windows release](docs/review-notes/017-phase-17.md) | [x] Crash cleanup coverage, app icon, About dialog, README and screenshots, Windows x64 NSIS installer and portable ZIP with verified SHA-256 checksums. The maintainer completed Windows verification and published v0.1.0. |
 
 ---
 
 ## Post-MVP queue
 
-Ship Phases 15 to 17 first and collect real usage feedback. Everything below is provisional: each item needs its own ADR before work starts, and the design details can change. The order is a proposal. Revisit it after the first release.
+Use feedback from the first release to prioritize this queue. Each item is provisional and needs its own ADR before work starts.
 
 **Auto-update (do right after the first release):** add the Tauri updater with signed releases. Open questions: update channel, signing key storage, and behavior when instances are running.
 

@@ -52,7 +52,7 @@ docs/review-notes/          one note per finished phase
 |---|---|
 | Public core and desktop IPC contracts | Keep existing callers compatible. Breaking changes need an approved proposal. |
 | `docs/adr/**` | Agents draft, maintainer accepts. |
-| `PLAN.md`, `AGENTS.md`, `PROJECT_BRIEF.md` | The orchestrator may tick `PLAN.md` checkboxes for fully finished tasks. Other edits need explicit maintainer direction. |
+| `PLAN.md`, `AGENTS.md`, `PROJECT_BRIEF.md` | The orchestrator may tick finished tasks and move completed phases in `PLAN.md` as described in section 11. Other edits need explicit maintainer direction. |
 | `tests/fixtures/**` | Agents may add; never edit or delete existing fixtures without approval. |
 | Everything else | Agents own it, within the TDD rules. |
 
@@ -151,4 +151,4 @@ cargo +1.90.0 check --workspace --all-targets --locked
 
 **Per task:** Red seen for the right reason; full suite green with no warnings or skips; tests unchanged by the Implementer; Reviewer approved; checkbox ticked.
 
-**Per phase:** every task done; UI and real-stack checks recorded; no public contracts, existing fixtures, or plan text changed without approval; review note written; committed, fast-forwarded into `main`, and pushed.
+**Per phase:** after all tasks and maintainer gates are complete, record the UI and real-stack checks and write the review note. Before committing, fast-forwarding into `main`, and pushing, the orchestrator replaces the finished phase section with a row in the **Completed phases** table in `PLAN.md` and links its review note. Changes to public contracts, existing fixtures, or other plan text require approval.
