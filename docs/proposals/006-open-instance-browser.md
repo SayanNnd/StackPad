@@ -26,7 +26,7 @@ Detected URL state must be scoped to the current instance run. Clear it when tha
 
 ## UI
 
-Place **Open in browser** beside the URL field in the selected instance's Settings tab, as shown in `figma-images/05 Project — Settings.png`. Do not add it for Expo instances; 13.4 supplies Expo-specific UI. Add a `canOpenBrowser` boolean to each instance detail snapshot; it reflects the latest saved manual URL or detected URL for the current run. Disable the action while opening or when eligibility disappears. The command rechecks eligibility, so stale UI state cannot open a stale address. Show a concise inline error on failure.
+Place **Open in browser** beside the URL field in the selected instance's Settings tab, as shown on the Project Detail page of the [UI reference](../StackPad%20UI.fig). Do not add it for Expo instances; 13.4 supplies Expo-specific UI. Add a `canOpenBrowser` boolean to each instance detail snapshot; it reflects the latest saved manual URL or detected URL for the current run. Disable the action while opening or when eligibility disappears. The command rechecks eligibility, so stale UI state cannot open a stale address. Show a concise inline error on failure.
 
 ## Test seam and acceptance
 

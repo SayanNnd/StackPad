@@ -10,7 +10,7 @@
   <body>
     <div class="app-shell">
       <aside class="sidebar" aria-label="Primary navigation">
-        <a class="brand" href="#" aria-label="StackPad home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 7 5 5-5 5m8 0h5"/></svg></span><span class="sidebar-label">StackPad</span></a>
+        <a class="brand" href="#" aria-label="StackPad home"><img class="brand-icon" src="../icons/icon.svg" alt="" /><span class="sidebar-label">StackPad</span></a>
         <nav class="side-nav" aria-label="Pages">
           <button class="nav-item is-active" type="button" aria-current="page" aria-label="Projects">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg><span class="sidebar-label">Projects</span>
@@ -27,7 +27,7 @@
           <p class="active-run-empty">Checking local runs…</p>
         </section>
         <div class="sidebar-footer">
-          <button id="sidebar-add-project" class="button button-secondary" type="button" aria-label="Add project" title="Add project">
+          <button id="sidebar-add-project" class="button button-primary" type="button" aria-label="Add project" title="Add project">
             <span aria-hidden="true">+</span><span class="sidebar-label">Add project</span>
           </button>
         </div>
@@ -340,7 +340,7 @@
         </div>
       </dialog>
       <dialog id="about-dialog" class="app-dialog" aria-labelledby="about-title">
-        <div class="dialog-body about-heading"><span class="brand-icon about-logo" aria-hidden="true">›_</span><div><h2 id="about-title">About StackPad</h2><p class="about-version">Version <span id="about-version">—</span></p></div></div>
+        <div class="dialog-body about-heading"><img class="brand-icon about-logo" src="../icons/icon.svg" alt="" /><div><h2 id="about-title">About StackPad</h2><p class="about-version">Version <span id="about-version">—</span></p></div></div>
         <div class="dialog-actions"><button id="about-close" class="button button-secondary" type="button" aria-label="Close">Close</button></div>
       </dialog>
       <dialog id="quit-dialog" class="app-dialog" aria-labelledby="quit-title" aria-describedby="quit-description quit-saved">

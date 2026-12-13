@@ -29,7 +29,7 @@ Validation or persistence failure leaves the draft in the UI and the existing ru
 
 ## UI flow
 
-Use the existing selected-instance inspector, matching `figma-images/05 Project — Settings.png`: Command/Working folder and Flags/URL rows. The reference footer says changes apply on next start; this proposal intentionally deviates because approved behavior immediately restarts a running instance after Save. An idle instance remains idle. Browser opening remains Phase 13.3 scope.
+Use the existing selected-instance inspector, matching the Instance settings frame on the Project Detail page of the [UI reference](../StackPad%20UI.fig): Command/Working folder and Flags/URL rows. The reference footer says changes apply on next start; this proposal intentionally deviates because approved behavior immediately restarts a running instance after Save. An idle instance remains idle. Browser opening remains Phase 13.3 scope.
 
 When switching instances, leaving detail, or quitting with a dirty settings draft, offer **Save**, **Discard**, or **Keep editing**. Keep editing cancels navigation/quit. Discard drops only the draft. Save waits for the result before navigation; validation/persistence errors keep the draft, while saved runtime errors retain stored edits and show the failure. Quit Save semantics match other exits: resolve the save before allowing quit; active-run confirmation remains Phase 13.6.
 

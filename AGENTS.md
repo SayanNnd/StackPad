@@ -70,7 +70,7 @@ docs/review-notes/          one note per finished phase
 
 ## 5. UI direction and verification
 
-**Source of truth:** the approved **charcoal design** in `figma-images/`, opened through OpenPencil. Where [the visual brief](PROJECT_BRIEF.md#4-visual-direction) differs, the charcoal design wins. If it is unclear which version is approved, stop and ask. Define shared colors, spacing, and radii in `app/ui/src/theme.css` and reuse them.
+**Design reference:** Before editing UI, open [StackPad UI.fig](docs/StackPad%20UI.fig) in OpenPencil. It is the approved Ember reference and takes precedence over the written brief. Define shared colors, spacing, and radii in `app/ui/src/theme.css` and reuse them.
 
 **Visual parity:** before editing UI, open the relevant screens. Aim for an exact match of layout, alignment, spacing, typography hierarchy, and control states at 1440×900. Style new elements after the closest reference pattern. Where exact parity conflicts with readability, keyboard access, or working controls, keep those. Verify fit at the minimum and normal window sizes in `app/tauri.conf.json`. Fix every remaining difference or list it in the review note with its reason.
 

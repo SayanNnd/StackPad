@@ -32,7 +32,7 @@ Launch integration must not place plaintext overrides in session snapshots, work
 
 ## UI behavior
 
-Use the selected-instance inspector and `figma-images/06 Project — Environment.png`. Show masked rows with an eye toggle; each reveal fetches only that value. Hiding drops that reveal's plaintext from UI state; locking or leaving the current instance clears all reveal state and resolved drafts. Send only explicit changes; mask text and untouched rows never become submitted values. Use the unsaved-draft guard before any UI action that would discard edits.
+Use the selected-instance inspector and the Environment page of the [UI reference](../StackPad%20UI.fig). Show masked rows with an eye toggle; each reveal fetches only that value. Hiding drops that reveal's plaintext from UI state; locking or leaving the current instance clears all reveal state and resolved drafts. Send only explicit changes; mask text and untouched rows never become submitted values. Use the unsaved-draft guard before any UI action that would discard edits.
 
 Unlock is on demand, prompted only when reading/changing values or when launch preflight requires saved overrides. Failed unlock keeps the editor closed, clears passphrase input, leaves vault locked, and permits retry without discarding unrelated metadata. Save/remove failures retain the draft but never expose values in errors. Lock is explicit; app exit always locks. Locking must not affect running processes, their inherited environment, or project metadata.
 

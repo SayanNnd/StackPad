@@ -2308,7 +2308,11 @@ function render() {
   document.querySelector("#cpu-total")!.textContent = `CPU  ${snapshot.runningCount ? cpu : "—"}`;
   document.querySelector("#memory-total")!.textContent = `Memory  ${snapshot.runningCount ? memory : "—"}`;
   const count = query ? `${rows.length} of ${snapshot.totalCount} projects` : `${snapshot.totalCount} ${snapshot.totalCount === 1 ? "project" : "projects"}`;
-  const signature = rows.length ? JSON.stringify([count, rows, [...pending]]) : snapshot.totalCount ? "no-results" : "empty";
+  const yesterday = new Date();
+  const todayLabel = yesterday.toDateString();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayLabel = yesterday.toDateString();
+  const signature = rows.length ? JSON.stringify([count, rows, [...pending], todayLabel]) : snapshot.totalCount ? "no-results" : "empty";
   if (region.dataset.signature === signature) return;
   if (projectPointerId !== undefined) { deferredProjectRender = true; return; }
   projectsOnly.dataset.state = rows.length ? "ready" : signature;
@@ -2353,8 +2357,14 @@ function render() {
       instanceStatus.append(text("span", state.charAt(0).toUpperCase() + state.slice(1), `status-pill status-${state}`), instanceSummary);
       tr.append(instanceStatus);
       const lastRun = row.lastRunUnixSeconds === null ? null : new Date(row.lastRunUnixSeconds * 1000);
-      const date = text("td", lastRun?.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) ?? "Never", "last-run");
-      if (lastRun) date.title = lastRun.toLocaleString();
+      const date = text("td", "Never", "last-run");
+      if (lastRun) {
+        const day = lastRun.toDateString();
+        const relative = day === todayLabel ? "Today" : day === yesterdayLabel ? "Yesterday" : "";
+        date.textContent = relative ? `${relative}, ${lastRun.toLocaleTimeString(undefined, { timeStyle: "short" })}` :
+          lastRun.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+        date.title = lastRun.toLocaleString();
+      }
       tr.append(date);
       const actions = document.createElement("td");
       const buttons = document.createElement("div"); buttons.className = "row-actions";

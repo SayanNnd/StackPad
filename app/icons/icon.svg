@@ -1,6 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="StackPad">
-  <!-- Source artwork for app/icons/icon.ico: charcoal tile, accent terminal chevron + prompt. -->
-  <rect width="256" height="256" rx="56" fill="#B9D1FF"/>
-  <path d="M77 87 118 128 77 169" fill="none" stroke="#0D0D0F" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="138" y="154" width="46" height="16" rx="8" fill="#0D0D0F"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="768" height="768" viewBox="-14 -101.5 768 768">
+  <defs>
+    <linearGradient id="fold" x1="0%" y1="100%" x2="90%" y2="12%">
+      <stop stop-color="#ff8b62"/>
+      <stop offset="1" stop-color="#8e235b"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0%" y1="15%" x2="100%" y2="85%">
+      <stop stop-color="#ffc47a"/>
+      <stop offset="1" stop-color="#f4549a"/>
+    </linearGradient>
+    <linearGradient id="cursor" x1="0%" y1="5%" x2="100%" y2="95%">
+      <stop stop-color="#ffb56b"/>
+      <stop offset="1" stop-color="#d7337d"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#fold)" d="M235 261L376 336Q402 355 351 397L135 542C103 568 62 565 30 536C1 510-10 473 18 441L231 265Z"/>
+  <path fill="url(#ribbon)" d="M13 62C27 28 62 8 94 4C112 1 129 9 146 20L368 167Q406 193 406 227V319Q405 351 367 379Q382 358 352 339L58 153C18 128-1 98 13 62Z"/>
+  <rect x="354" y="434" width="380" height="96" rx="48" fill="url(#cursor)"/>
 </svg>

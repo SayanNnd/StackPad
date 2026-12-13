@@ -5,21 +5,22 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>StackPad — UI setup required</title>
     <style>
-      body { display: grid; min-height: 100vh; margin: 0; place-items: center; background: #101a26; color: #e5ebf3; font: 15px/1.6 "Segoe UI", Arial, sans-serif; }
+      :root { --text: #fbf4f7; --muted: #c8b7c3; }
+      body { display: grid; min-height: 100vh; margin: 0; place-items: center; background: #100d10; color: var(--text); font: 15px/1.6 "Segoe UI", Arial, sans-serif; }
       main { max-width: 560px; padding: 32px; }
       h1 { font-size: 24px; }
-      p { color: #a4b3c6; }
-      code { color: #e5ebf3; }
+      p { color: var(--muted); }
+      code { color: var(--text); }
       .window-controls { position: fixed; top: 0; right: 0; display: flex; height: 57px; }
-      .window-control { display: grid; width: 46px; height: 100%; place-items: center; padding: 0; border: 0; background: transparent; color: #a4b3c6; cursor: pointer; }
+      .window-control { display: grid; width: 46px; height: 100%; place-items: center; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
       .window-control svg { width: 11px; height: 11px; fill: none; stroke: currentColor; }
       .window-control:not(.window-control-close) svg { shape-rendering: crispEdges; }
       .window-control:not([data-maximized]) .restore-glyph,.window-control[data-maximized] .maximize-glyph { display: none; }
-      .window-control:hover { background: #263446; color: #e5ebf3; }
-      .window-control:active { background: #34465d; color: #e5ebf3; }
+      .window-control:hover { background: #2d242a; color: var(--text); }
+      .window-control:active { background: #3c3038; color: var(--text); }
       .window-control-close:is(:hover,:active) { background: #c42b1c; color: white; }
       .window-control-close:active { background: #a52418; }
-      .window-control:focus-visible { outline: 2px solid #a9cbff; outline-offset: -3px; }
+      .window-control:focus-visible { outline: 2px solid #ffb18c; outline-offset: -3px; }
     </style>
     <script src="./window-controls.js" defer></script>
   </head>

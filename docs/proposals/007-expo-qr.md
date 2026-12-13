@@ -28,7 +28,7 @@ Expose only a compact matrix (or equivalent row-major booleans) as part of the i
 
 ## UI and safety behavior
 
-- Replace the browser action with an Expo card only for the selected Expo instance. Match `figma-images/07 Project — Expo.png`: “Open in Expo Go”, brief scan/Wi-Fi guidance, selectable `exp://` address, QR aligned at right, and readiness/status text where supported by existing state. Do not invent readiness from URL presence alone.
+- Replace the browser action with an Expo card only for the selected Expo instance. Match the Expo QR frame on the Project Detail page of the [UI reference](../StackPad%20UI.fig): “Open in Expo Go”, brief scan/Wi-Fi guidance, selectable `exp://` address, QR aligned at right, and readiness/status text where supported by existing state. Do not invent readiness from URL presence alone.
 - Hide the card when there is no validated URL; keep layout stable as URLs/status change.
 - Render a dark module matrix on a light background, with at least four quiet-zone modules on every side, integer module sizing, and no rounded/smoothed module edges. Verify rendered codes at reference and minimum window sizes with an independent decoder or phone scanner.
 - QR has an accessible name identifying Expo Go and the URL; expose the URL as readable/selectable text. Preserve keyboard access and visible focus. QR is not a button.

@@ -1629,9 +1629,10 @@ mod window_chrome {
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
-                HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SM_CXSIZEFRAME,
-                SM_CYSIZEFRAME, SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_NOZORDER, SetWindowPos, ShowWindow, WM_NCHITTEST,
+                HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IsZoomed,
+                SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WM_GETICON,
+                WM_NCHITTEST, WM_SETICON,
             },
         },
     };
@@ -1655,8 +1656,15 @@ mod window_chrome {
         if unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        // SAFETY: hwnd is the live subclassed window on its owning UI thread; flags preserve size, position, and z-order.
+        // SAFETY: hwnd is the live subclassed window on its owning UI thread. The icon
+        // handle is borrowed from Tauri's window and stays valid for its lifetime.
+        // The position flags preserve size, position, and z-order.
         unsafe {
+            // Tauri sets the small icon; also provide it for the Windows shell.
+            let icon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as WPARAM, 0);
+            if icon != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icon);
+            }
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),

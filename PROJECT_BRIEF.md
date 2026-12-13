@@ -19,9 +19,9 @@ Select a folder; StackPad proposes runnable instances for Node, Vite, and Expo. 
 
 ## 4. Visual direction
 
-Dark navy surfaces, thin borders, rounded panels, and one blue accent. Use status colors for state and monospace for logs. Keep the sidebar, top search, and bottom runtime totals consistent across screens. Buttons in a shared action slot retain their size when their labels change.
+Use the Ember palette: warm dark surfaces, peach actions and focus, and plum selections. Use status colors for state and monospace for logs. Keep the sidebar, top search, and bottom runtime totals consistent across screens. Buttons in a shared action slot retain their size when their labels change.
 
-Use the [design reference](https://www.figma.com/design/pYiXRRLB1BNOPPlRhdJ3fp/Untitled?node-id=3-208) at 1440×900 for alignment. Keep controls readable and usable at minimum and normal window sizes.
+Use the [design reference](docs/StackPad%20UI.fig) in OpenPencil at 1440×900 for alignment. Keep controls readable and usable at minimum and normal window sizes.
 
 ## 5. Technical direction
 

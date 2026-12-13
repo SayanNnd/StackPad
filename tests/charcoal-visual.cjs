@@ -62,7 +62,10 @@ function project(id, name, stackBadges, instanceNames, runningCount, status) {
 const empty = { projects: [], totalCount: 0, runningCount: 0, cpuPercent: 0, memoryBytes: 0 };
 const populated = {
   projects: [
-    project("orbit", "Orbit workspace", ["Vite", "Node"], ["Frontend", "Mobile app", "API"], 2, "running"),
+    {
+      ...project("orbit", "Orbit workspace", ["Vite", "Node"], ["Frontend", "Mobile app", "API"], 2, "running"),
+      lastRunUnixSeconds: new Date().setHours(9, 37, 0, 0) / 1000,
+    },
     project("pocket", "Pocket mobile", ["Expo"], ["Expo server"], 0, "stopped"),
     project("docs", "Docs site", ["Vite"], ["Docs preview"], 0, "starting"),
     project("api-playground", "API playground", ["Node"], ["API sandbox"], 0, "stopped"),
@@ -195,12 +198,12 @@ async function screenshot(page, name) {
   await page.screenshot({ path: join(directory, `${name}.png`), timeout: 15000 });
 }
 
-// Geometry is measured against figma-images/charcoal-ui/01-projects at 1440×900.
+// Geometry is measured against the Projects page in docs/StackPad UI.fig at 1440×900.
 const statePanel = { x: 272, y: 174, width: 1140, height: 302 };
 const projectsPanel = page => page.locator("#projects-region");
 const projectSearch = page => page.getByRole("searchbox", { name: /search projects or instances/i });
 
-test("empty Projects and shared shell match the charcoal reference", async t => {
+test("empty Projects and shared shell match the Ember reference", async t => {
   const page = await openProjects(t, empty);
   const panel = projectsPanel(page);
   const sidebar = page.getByRole("complementary", { name: "Primary navigation" });
@@ -212,8 +215,13 @@ test("empty Projects and shared shell match the charcoal reference", async t => 
   check(!await page.getByText("CPU usage", { exact: true }).isVisible(), "empty Projects should hide summary cards");
   check(!await page.getByText(/projects stay on your machine/i).isVisible(), "empty Projects should hide the privacy line");
   await bounds("sidebar", sidebar, { x: 0, y: 0, width: 244, height: 900 }, 1);
+  const logo = sidebar.getByRole("link", { name: "StackPad home" }).locator("img");
+  await bounds("sidebar logo", logo, { width: 28, height: 28 }, 1);
+  if (await logo.count() === 1) {
+    check(await logo.evaluate(image => image.complete && image.naturalWidth > 0), "sidebar logo should load");
+  }
   await bounds("Projects navigation", sidebar.getByRole("button", { name: "Projects", exact: true }), { y: 66, height: 36 }, 1);
-  await bounds("sidebar add action", add, { x: 16, y: 829, width: 212, height: 36 });
+  await bounds("sidebar add action", add, { x: 16, y: 848, width: 212, height: 36 });
   await bounds("search frame", page.locator(".search-box"), { x: 569, y: 13, width: 350, height: 32 }, 1);
   check(await projectSearch(page).isVisible(), "searchbox should be visible");
   await bounds("workspace status footer", page.getByRole("contentinfo", { name: "Workspace status" }), { x: 244, y: 866, width: 1196, height: 34 }, 1);
@@ -274,6 +282,33 @@ test("populated Projects shows live rows, bounded summary and stable row actions
   }
   await screenshot(page, "projects-full");
   done();
+});
+
+test("Projects keeps the sidebar Add project button near the bottom with many active runs", async t => {
+  const projects = Array.from({ length: 12 }, (_, index) =>
+    project(`app-${index}`, `Workbench ${index + 1}`, ["Vite"], ["Frontend"], 1, "running"));
+  const page = await openProjects(t, { ...populated, projects, totalCount: 12, runningCount: 12 });
+  const sidebar = page.getByRole("complementary", { name: "Primary navigation" });
+  const add = sidebar.getByRole("button", { name: "Add project", exact: true });
+  await sidebar.getByRole("button", { name: /Workbench 12/ }).waitFor();
+  const headerAdd = page.getByRole("main").getByRole("button", { name: "Add project", exact: true });
+  assert.ok(await headerAdd.isVisible());
+  const colors = element => {
+    const style = getComputedStyle(element);
+    return [style.backgroundColor, style.color];
+  };
+  assert.deepEqual(await add.evaluate(colors), await headerAdd.evaluate(colors), "both Add project buttons should use the same colors");
+
+  for (const { width, height } of [{ width: 1440, height: 900 }, { width: 960, height: 480 }, { width: 720, height: 480 }]) {
+    await page.setViewportSize({ width, height });
+    const layout = checkLayout();
+    await layout.bounds("sidebar add action", add, { y: height - 52, height: 36 }, 1);
+    layout.done();
+  }
+  await add.click();
+  await page.getByRole("heading", { name: "Add project", exact: true }).waitFor();
+  await page.getByRole("button", { name: /back to projects/i }).click();
+  assert.ok(await add.evaluate(element => element === document.activeElement));
 });
 
 test("search matches instance names and enters and leaves the no-results state", async t => {
@@ -641,7 +676,7 @@ test("Detail shows a compact three-row table and a full-width selected-instance 
     const cell = getComputedStyle(element.cells[0]).backgroundColor;
     return cell === "rgba(0, 0, 0, 0)" ? getComputedStyle(element).backgroundColor : cell;
   });
-  layout.check(selectedFill === "rgb(32, 43, 67)", `selected row fill: ${selectedFill}, expected #202B43`);
+  layout.check(selectedFill === "rgb(65, 41, 56)", `selected row fill: ${selectedFill}, expected #412938`);
   await screenshot(page, "detail-logs");
   layout.done();
 });
@@ -1556,7 +1591,7 @@ test("Delete uses an in-page dialog and submits only after confirmation", async 
   const remove = button(projectsPanel(page), "Delete Pocket mobile");
   await remove.click();
   const dialog = page.getByRole("dialog", { name: /Remove Pocket mobile|Delete Pocket mobile/i });
-  assert.equal(nativeConfirm, false, "Delete should use the charcoal in-page dialog instead of native confirm");
+  assert.equal(nativeConfirm, false, "Delete should use the themed in-page dialog instead of native confirm");
   await dialog.waitFor();
   const layout = checkLayout();
   await centeredDialog(dialog, layout, "Delete");
@@ -1692,7 +1727,7 @@ test("Vault unlock is centered over the workspace and cancel keeps the launch st
   layout.done();
 });
 
-test("Vault unlock uses a blue backdrop and a 20px lock while regular dialogs use black", async t => {
+test("Vault unlock uses a warm backdrop and a 20px lock while regular dialogs use black", async t => {
   const page = await openDesktop(t, { project_run: { error: { code: "vault_locked" } } });
   await button(projectsPanel(page), "Run Pocket mobile").click();
   const vault = page.getByRole("dialog", { name: "Unlock vault" });
@@ -1703,7 +1738,7 @@ test("Vault unlock uses a blue backdrop and a 20px lock while regular dialogs us
     return backdrop === "rgba(0, 0, 0, 0)" ? getComputedStyle(dialog).backgroundColor : backdrop;
   });
   const [red, green, blue, alpha = 1] = scrim.match(/[\d.]+/g).map(Number);
-  layout.check(blue > green && green >= red && alpha > 0 && alpha < 1, `vault backdrop should be translucent blue; got ${scrim}`);
+  layout.check(red > blue && blue > green && alpha > 0 && alpha < 1, `vault backdrop should be translucent warm plum; got ${scrim}`);
   await layout.bounds("vault lock", vault.locator('svg[aria-hidden="true"], img[alt=""]'), { width: 20, height: 20 }, 0);
   await button(vault, "Cancel").click();
   const pane = await openEnvironment(page);
@@ -1998,6 +2033,32 @@ test("Disappearing .env returns focus to profile source without creating on Ente
 });
 
 // Slice 1 review regressions.
+test("Projects shows Today and Yesterday with a time and keeps the full timestamp on hover", async t => {
+  const recent = structuredClone(populated);
+  const today = new Date();
+  today.setHours(9, 37, 0, 0);
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const older = new Date(yesterday);
+  older.setDate(older.getDate() - 1);
+  for (const [i, date] of [today, yesterday, older].entries()) {
+    recent.projects[i].lastRunUnixSeconds = date.getTime() / 1000;
+  }
+  const page = await openProjects(t, recent);
+  for (const [i, label] of ["Today", "Yesterday", null].entries()) {
+    const cell = projectsPanel(page).getByRole("row", { name: new RegExp(recent.projects[i].name) }).locator(".last-run");
+    const date = [today, yesterday, older][i];
+    const expected = await page.evaluate(({ stamp, label }) => {
+      const date = new Date(stamp);
+      return label ? `${label}, ${date.toLocaleTimeString(undefined, { timeStyle: "short" })}` :
+        date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    }, { stamp: date.getTime(), label });
+    assert.equal(await cell.innerText(), expected);
+    assert.ok(await cell.getAttribute("title"));
+  }
+  assert.equal(await projectsPanel(page).getByText("Never", { exact: true }).count(), 1);
+});
+
 test("Projects review 1: last-run values and row actions fit at 801px and 720px", async t => {
   const recent = structuredClone(populated);
   recent.projects[0].lastRunUnixSeconds = Math.floor(Date.now() / 1000) - 90;
