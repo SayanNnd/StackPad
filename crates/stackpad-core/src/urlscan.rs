@@ -103,9 +103,7 @@ impl UrlScanner {
                     self.current.expo = Some(candidate.to_owned());
                     changed = true;
                 }
-            } else if (valid_port(authority, "localhost")
-                || valid_port(authority, "127.0.0.1")
-                || valid_port(authority, "[::1]"))
+            } else if (valid_port(authority, "localhost") || valid_port(authority, "127.0.0.1"))
                 && priority > self.browser_priority
             {
                 self.browser_priority = priority;

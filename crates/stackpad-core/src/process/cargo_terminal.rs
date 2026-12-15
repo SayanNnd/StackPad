@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    marker::PhantomData,
     mem::{size_of, zeroed},
     os::windows::{
         ffi::OsStrExt,
@@ -283,47 +282,31 @@ fn pipe() -> io::Result<(File, File)> {
     Ok((read, write))
 }
 
-pub(super) struct Attributes<'a>(Vec<usize>, PhantomData<&'a [HANDLE]>);
+pub(super) struct Attributes(Vec<usize>);
 
-impl<'a> Attributes<'a> {
-    pub(super) fn new(handles: &'a [HANDLE]) -> io::Result<Self> {
-        let mut attributes = Self::with_capacity(1)?;
-        // SAFETY: HANDLE_LIST takes an array of handles; callers keep them open through launch.
-        unsafe { attributes.set_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)? };
-        Ok(attributes)
-    }
-
-    pub(super) fn with_capacity(count: u32) -> io::Result<Self> {
+impl Attributes {
+    pub(super) fn new(handles: &[HANDLE]) -> io::Result<Self> {
         let mut bytes = 0usize;
         // SAFETY: null list queries the required allocation size.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         // SAFETY: storage is aligned and contains at least the requested bytes.
         if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes)
         } == 0
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(storage, PhantomData))
-    }
-
-    /// # Safety
-    /// The attribute must accept the supplied handle layout; handles must stay live through launch.
-    pub(super) unsafe fn set_handles(
-        &mut self,
-        attribute: u32,
-        handles: &'a [HANDLE],
-    ) -> io::Result<()> {
-        // SAFETY: the list is initialized, the slice outlives it, and the caller checks the layout.
+        let mut attributes = Self(storage);
+        // SAFETY: initialized list and handles remain live until CreateProcessW returns.
         if unsafe {
             UpdateProcThreadAttribute(
-                self.0.as_mut_ptr().cast(),
+                attributes.0.as_mut_ptr().cast(),
                 0,
-                attribute as usize,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_ptr().cast(),
                 std::mem::size_of_val(handles),
                 ptr::null_mut(),
@@ -333,7 +316,7 @@ impl<'a> Attributes<'a> {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(attributes)
     }
 
     pub(super) fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
@@ -358,7 +341,7 @@ impl Drop for ChildGuard {
     }
 }
 
-impl Drop for Attributes<'_> {
+impl Drop for Attributes {
     fn drop(&mut self) {
         // SAFETY: this list was successfully initialized and remains allocated.
         unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
