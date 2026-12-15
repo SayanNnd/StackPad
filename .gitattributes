@@ -1,2 +1,0 @@
-# The Windows packager verifies the exact bytes of the pinned notices.
-licenses/cloudflared-*.txt -text whitespace=-trailing-space

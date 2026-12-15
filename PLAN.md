@@ -135,17 +135,7 @@ From the GUI, use `git worktree` to run an extra instance pinned to a committed 
 
 ### 11. Public sharing
 
-Public preview links are delivered in phase 12 below.
-
-### 12. Share running builds (post-MVP)
-
-Give a running web build a temporary HTTPS URL a friend can open from another network. StackPad tunnels traffic to the selected local web service. The link works while the build and sharing are running.
-
-- [x] **12.1 ΓÇö ADR, OpenPencil UI, and security review.** Revise the [ADR](docs/adr/012-port-forwarding.md) and design Off, Starting, Live, and Failed states in Project Detail in [StackPad UI.fig](docs/StackPad%20UI.fig). Make Share build available for a detected local web origin with no separate install, account setup, or port entry. Show who can access the link before sharing. [M] Approve the bundled tunnel provider, distribution, access model, design, and security review before code.
-- [x] **12.2 ΓÇö Start a public preview.** After explicit consent, start an owned tunnel for one valid loopback HTTP origin of a running instance. Publish only a validated HTTPS URL from the selected provider. Surface setup and startup failures without stopping the build.
-- [x] **12.3 ΓÇö Stop sharing.** Shut down the owned tunnel on Stop sharing, instance exit or restart, and app quit. Clear stale links, handle cancellation during startup, and ensure callbacks from old runs cannot change newer shares. Sharing stays off after restart.
-- [x] **12.4 ΓÇö Wire the Project Detail UI.** Show the access notice and detected origin next to Share build; pressing Share build is the explicit start action. Show the current URL with Copy link and one-click Stop sharing. Handle errors and navigation without targeting the wrong instance. Verify keyboard access and reference, normal, and minimum window sizes.
-- [ ] **12.5 ΓÇö Verify and review.** With maintainer approval, share a disposable local site and verify its page and assets load from a separate network. Verify the link stops serving the site after sharing stops. Run the full suite, native UI and real-stack checks, and record evidence in the phase review note.
+Through a tunnel tool: clear warning, one-click stop, off by default. Needs a security review task before any code.
 
 ### Quality-of-life backlog (unordered)
 

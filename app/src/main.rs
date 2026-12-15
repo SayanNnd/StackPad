@@ -681,11 +681,11 @@ fn close_handshake_ready(state: tauri::State<'_, Arc<CloseHandshake>>) {
 }
 
 #[tauri::command]
-fn close_handshake_reply<R: tauri::Runtime>(
+fn close_handshake_reply(
     request_id: String,
     allow: bool,
     state: tauri::State<'_, Arc<CloseHandshake>>,
-    window: tauri::WebviewWindow<R>,
+    window: tauri::WebviewWindow,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("invalid window".into());
@@ -702,9 +702,9 @@ fn close_handshake_reply<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn close_handshake_check<R: tauri::Runtime>(
+async fn close_handshake_check(
     request_id: String,
-    window: tauri::WebviewWindow<R>,
+    window: tauri::WebviewWindow,
 ) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("invalid window".into());
@@ -746,10 +746,10 @@ async fn close_handshake_check<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn close_handshake_confirm<R: tauri::Runtime>(
+fn close_handshake_confirm(
     request_id: String,
     state: tauri::State<'_, Arc<CloseHandshake>>,
-    window: tauri::WebviewWindow<R>,
+    window: tauri::WebviewWindow,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("invalid window".into());
@@ -762,7 +762,7 @@ fn close_handshake_confirm<R: tauri::Runtime>(
     Ok(())
 }
 
-fn close_main_window<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+fn close_main_window(app: tauri::AppHandle) {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let forwarder = app.state::<Arc<InvalidationForwarder>>().inner().clone();
     let closing = app.state::<Arc<AtomicBool>>().inner().clone();
@@ -1027,7 +1027,7 @@ struct AppInfo {
 
 /// Canonical runtime identity, read from the packaged Tauri app instead of a UI constant.
 #[tauri::command]
-fn app_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> AppInfo {
+fn app_info(app: tauri::AppHandle) -> AppInfo {
     let package = app.package_info();
     AppInfo {
         name: package.name.clone(),
@@ -1036,8 +1036,8 @@ fn app_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> AppInfo {
 }
 
 #[tauri::command]
-async fn app_settings_pick_folder<R: tauri::Runtime>(
-    window: tauri::WebviewWindow<R>,
+async fn app_settings_pick_folder(
+    window: tauri::WebviewWindow,
 ) -> Result<Option<std::path::PathBuf>, stackpad_app::CommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         window
@@ -1178,60 +1178,8 @@ async fn instance_stop(
 }
 
 #[tauri::command]
-async fn share_status(
-    project_id: String,
-    instance_id: String,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<stackpad_app::ShareView, stackpad_app::CommandError> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state.share_status_for_view(&project_id, &instance_id)
-    })
-    .await
-    .map_err(|_| share_unavailable())?
-}
-
-#[tauri::command]
-async fn share_start(
-    project_id: String,
-    instance_id: String,
-    consent: bool,
-    start_guard: String,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<stackpad_app::ShareSnapshot, stackpad_app::CommandError> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state.share_start_guarded(&project_id, &instance_id, consent, &start_guard)
-    })
-    .await
-    .map_err(|_| share_unavailable())?
-}
-
-#[tauri::command]
-async fn share_stop(
-    project_id: String,
-    instance_id: String,
-    expected_generation: u64,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<stackpad_app::ShareSnapshot, stackpad_app::CommandError> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state.share_stop_guarded(&project_id, &instance_id, expected_generation)
-    })
-    .await
-    .map_err(|_| share_unavailable())?
-}
-
-fn share_unavailable() -> stackpad_app::CommandError {
-    stackpad_app::CommandError {
-        code: "share_unavailable".into(),
-        message: "Sharing is unavailable.".into(),
-    }
-}
-
-#[tauri::command]
-async fn add_project_pick_folder<R: tauri::Runtime>(
-    window: tauri::WebviewWindow<R>,
+async fn add_project_pick_folder(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Option<stackpad_app::ProjectDraft>, stackpad_app::CommandError> {
     let start = state
@@ -1263,8 +1211,8 @@ async fn add_project_pick_folder<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn open_local_html_preview<R: tauri::Runtime>(
-    window: tauri::WebviewWindow<R>,
+async fn open_local_html_preview(
+    window: tauri::WebviewWindow,
 ) -> Result<bool, stackpad_app::CommandError> {
     let open_failed = || stackpad_app::CommandError {
         code: "static_preview_open_failed".into(),
@@ -1455,15 +1403,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(not(windows))]
             let backend: Arc<dyn stackpad_core::process::ProcessBackend> =
                 Arc::new(UnsupportedBackend);
-            let state =
+            let state = Arc::new(
                 AppState::with_backend(root.join("projects.json"), root.join("logs"), backend)
-                    .with_expo_discovery(discover_expo);
-            #[cfg(windows)]
-            let state = match app.path().resource_dir() {
-                Ok(resource_root) => state.with_bundled_tunnel(resource_root, root),
-                Err(_) => state,
-            };
-            let state = Arc::new(state);
+                    .with_expo_discovery(discover_expo),
+            );
             let receiver = state.subscribe_invalidations();
             app.manage(state.clone());
             app.manage(Arc::new(CloneOperations::default()));
@@ -1504,7 +1447,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(invoke_handler())
+        .invoke_handler(tauri::generate_handler![
+            vault_get_state,
+            vault_unlock,
+            vault_lock,
+            instance_environment_list,
+            instance_environment_reveal,
+            instance_environment_save,
+            environment_profile_names,
+            environment_profile_create,
+            environment_profile_delete,
+            environment_profile_import_preview,
+            environment_profile_create_with_entries,
+            environment_profile_editor,
+            environment_profile_keys,
+            environment_profile_reveal,
+            default_environment_keys,
+            default_environment_reveal,
+            environment_file_preview,
+            environment_file_save,
+            environment_file_migrate,
+            environment_migration_sources,
+            instance_environment_legacy_migrate,
+            environment_profile_save,
+            instance_environment_profile,
+            instance_environment_profile_select,
+            projects_list,
+            project_detail,
+            instance_environment_example,
+            draft_environment_example,
+            draft_environment_file_preview,
+            draft_environment_file_save,
+            instance_logs,
+            instance_log_available,
+            clear_instance_logs,
+            open_instance_log,
+            app_settings_get,
+            app_settings_set_default_add_project_folder,
+            app_settings_open_logs_folder,
+            app_info,
+            app_settings_pick_folder,
+            instance_open_browser,
+            project_open_browser,
+            instance_start,
+            instance_restart,
+            instance_stop,
+            instance_settings_get,
+            instance_settings_save,
+            add_project_pick_folder,
+            open_local_html_preview,
+            add_project_detect_dropped_folder,
+            project_add,
+            dependency_setup_preview,
+            dependency_setup_install,
+            project_instance_detect,
+            project_instance_add,
+            project_run,
+            project_stop,
+            project_remove,
+            close_handshake_ready,
+            close_handshake_reply,
+            close_handshake_check,
+            close_handshake_confirm,
+            window_control,
+            window_control_state,
+            window_control_bounds,
+            github_clone_preview,
+            github_clone_start,
+            github_clone_cancel
+        ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -1535,91 +1546,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "../tests/support/share_ipc_cases.rs"]
-mod share_ipc_cases;
-
-fn invoke_handler<R: tauri::Runtime>()
--> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
-    tauri::generate_handler![
-        vault_get_state,
-        vault_unlock,
-        vault_lock,
-        instance_environment_list,
-        instance_environment_reveal,
-        instance_environment_save,
-        environment_profile_names,
-        environment_profile_create,
-        environment_profile_delete,
-        environment_profile_import_preview,
-        environment_profile_create_with_entries,
-        environment_profile_editor,
-        environment_profile_keys,
-        environment_profile_reveal,
-        default_environment_keys,
-        default_environment_reveal,
-        environment_file_preview,
-        environment_file_save,
-        environment_file_migrate,
-        environment_migration_sources,
-        instance_environment_legacy_migrate,
-        environment_profile_save,
-        instance_environment_profile,
-        instance_environment_profile_select,
-        projects_list,
-        project_detail,
-        instance_environment_example,
-        draft_environment_example,
-        draft_environment_file_preview,
-        draft_environment_file_save,
-        instance_logs,
-        instance_log_available,
-        clear_instance_logs,
-        open_instance_log,
-        app_settings_get,
-        app_settings_set_default_add_project_folder,
-        app_settings_open_logs_folder,
-        app_info,
-        app_settings_pick_folder,
-        instance_open_browser,
-        project_open_browser,
-        instance_start,
-        instance_restart,
-        instance_stop,
-        share_status,
-        share_start,
-        share_stop,
-        instance_settings_get,
-        instance_settings_save,
-        add_project_pick_folder,
-        open_local_html_preview,
-        add_project_detect_dropped_folder,
-        project_add,
-        dependency_setup_preview,
-        dependency_setup_install,
-        project_instance_detect,
-        project_instance_add,
-        project_run,
-        project_stop,
-        project_remove,
-        close_handshake_ready,
-        close_handshake_reply,
-        close_handshake_check,
-        close_handshake_confirm,
-        window_control,
-        window_control_state,
-        window_control_bounds,
-        github_clone_preview,
-        github_clone_start,
-        github_clone_cancel
-    ]
-}
-
 #[tauri::command]
-fn window_control<R: tauri::Runtime>(
-    action: String,
-    window: tauri::WebviewWindow<R>,
-) -> Result<(), String> {
+fn window_control(action: String, window: tauri::WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
         return Err("invalid window".into());
     }
@@ -1643,12 +1571,12 @@ fn window_control<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn window_control_bounds<R: tauri::Runtime>(
+fn window_control_bounds(
     left: f64,
     top: f64,
     right: f64,
     bottom: f64,
-    window: tauri::WebviewWindow<R>,
+    window: tauri::WebviewWindow,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("invalid window".into());
@@ -1680,9 +1608,7 @@ fn window_control_bounds<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn window_control_state<R: tauri::Runtime>(
-    window: tauri::WebviewWindow<R>,
-) -> Result<bool, String> {
+fn window_control_state(window: tauri::WebviewWindow) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("invalid window".into());
     }
@@ -1752,7 +1678,7 @@ mod window_chrome {
         Ok(())
     }
 
-    pub fn minimize<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) -> Result<(), String> {
+    pub fn minimize(window: tauri::WebviewWindow) -> Result<(), String> {
         let hwnd = window.hwnd().map_err(|_| "window unavailable")?.0 as usize;
         window
             .run_on_main_thread(move || {

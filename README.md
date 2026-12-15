@@ -57,20 +57,6 @@ npm run tauri:build -- --no-bundle
 & '..\target\release\stackpad-app.exe'
 ```
 
-## Package Windows release
-
-Install the prerequisites above, plus NSIS and the locked npm dependencies (`npm ci` in `app`). Download the official cloudflared v2026.12.0 Windows x64 executable separately and verify its SHA-256 against `app/src/sharing/provider.rs`. From the repository root, use a fresh package destination:
-
-```powershell
-pwsh -NoProfile -File scripts/package-windows.ps1 `
-  -Executable 'C:\path\to\cloudflared.exe' `
-  -Destination "$PWD\artifacts"
-```
-
-The script checks the pinned executable and canonical notices before building, uses the locked offline Cargo cache, and creates an x64 NSIS installer plus a root-layout `StackPad_<version>_x64-portable.zip` in the destination directory. It never overwrites an existing destination. To update cloudflared, obtain maintainer approval, verify the new official binary and notice file independently, then update the runtime and stager pins, canonical notices and their checksum, and the distribution test expectations together.
-
-The [Windows workflow](.github/workflows/windows.yml) checks Rust and the frontend on pushes and pull requests. Successful push or manual runs also build and verify both Windows packages. Download them from the run's **StackPad-Windows-x64** artifact. This workflow does not publish a GitHub Release or open a public tunnel.
-
 ## Try the CLI
 
 From the repository root, inspect a project without launching it or run a saved or newly detected project:
