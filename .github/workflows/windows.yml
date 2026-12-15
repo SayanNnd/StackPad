@@ -1,0 +1,73 @@
+name: Windows CI and packages
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Verify Rust workspace
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p stackpad-testhelper
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup toolchain install 1.90.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.90.0 check --workspace --all-targets --locked
+
+      - name: Build and test the frontend
+        run: |
+          npm --prefix app ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix app run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $browserTools = Join-Path $env:RUNNER_TEMP 'stackpad-browser-tests'
+          npm install --prefix $browserTools --no-save --no-package-lock playwright@1.66.0-alpha-2026-12-10
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:PLAYWRIGHT_MODULE = Join-Path $browserTools 'node_modules/playwright'
+          $env:PLAYWRIGHT_EXECUTABLE = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/Edge/Application/msedge.exe'
+          node --test tests/charcoal-visual.cjs
+
+      - name: Verify staging and build Windows packages
+        if: github.event_name != 'pull_request'
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP 'cloudflared.exe'
+          Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe' -OutFile $helper
+          pwsh -NoProfile -NonInteractive -File tests/windows-tunnel-staging.ps1 -ApprovedExecutable $helper
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts/package-windows.ps1 -Executable $helper -Destination artifacts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File tests/windows-distribution.ps1 -Artifacts artifacts -ApprovedExecutable $helper
+
+      - name: Upload installer and portable ZIP
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StackPad-Windows-x64
+          path: |
+            artifacts/*-setup.exe
+            artifacts/*-portable.zip
+          if-no-files-found: error

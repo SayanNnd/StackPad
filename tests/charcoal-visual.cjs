@@ -102,6 +102,13 @@ async function openProjects(t, snapshot, state = "ready", responses = {}) {
     const callbacks = new Map();
     const listeners = new Map();
     const pending = new Map();
+    const defer = key => {
+      let resolve;
+      let reject;
+      const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+      pending.set(key, { resolve, reject, promise });
+      return promise;
+    };
     const fixture = window.projectsFixture = {
       calls: 0,
       requests: [],
@@ -112,7 +119,19 @@ async function openProjects(t, snapshot, state = "ready", responses = {}) {
         if (!callback) throw new Error(`No listener for ${event}`);
         callbacks.get(callback)({ event, id: callback, payload });
       },
-      resolve(command, value) { pending.get(command).resolve(value); pending.delete(command); },
+      resolve(command, value, index) {
+        const key = index === undefined ? [...pending.keys()].find(candidate => candidate.startsWith(`${command}:`)) : `${command}:${index}`;
+        const request = pending.get(key);
+        if (!request) throw new Error(`No deferred request for ${command}${index === undefined ? "" : `:${index}`}`);
+        request.resolve(value); pending.delete(key);
+        return request.promise;
+      },
+      reject(command, error, index) {
+        const key = `${command}:${index}`;
+        const request = pending.get(key);
+        if (!request) throw new Error(`No deferred request for ${key}`);
+        request.reject(error); pending.delete(key);
+      },
     };
     window.__TAURI_INTERNALS__ = {
       transformCallback(callback) {
@@ -130,16 +149,18 @@ async function openProjects(t, snapshot, state = "ready", responses = {}) {
             response = response.byRepository[args.repository];
           }
           const { value, error, deferred, sequence } = response;
+          const requestIndex = fixture.requests.filter(request => request.command === command).length - 1;
           if (sequence) {
             const next = sequence.shift();
             if (!next) throw new Error(`Unexpected extra ${command}`);
             if ("error" in next) throw next.error;
             if (!next.deferred) return next.value;
+            return defer(`${command}:${requestIndex}`);
           } else {
             if (error) throw error;
             if (!deferred) return value;
           }
-          return new Promise((resolve, reject) => pending.set(command, { resolve, reject }));
+          return defer(`${command}:${requestIndex}`);
         }
         switch (command) {
           case "plugin:event|listen": listeners.set(args.event, args.handler); return args.handler;
@@ -150,8 +171,12 @@ async function openProjects(t, snapshot, state = "ready", responses = {}) {
             if (state === "error") throw { code: "load_failed" };
             return state === "loading" ? loading : snapshot;
           case "github_clone_cancel":
-            pending.get("github_clone_start").reject({ code: "clone_cancelled" });
-            pending.delete("github_clone_start");
+            {
+              const key = [...pending.keys()].find(candidate => candidate.startsWith("github_clone_start:"));
+              const request = pending.get(key);
+              if (request) request.reject({ code: "clone_cancelled" });
+              if (key) pending.delete(key);
+            }
             return true;
           default: throw new Error(`Unmocked Tauri command: ${command}`);
         }
@@ -499,6 +524,481 @@ test("caption buttons are flat and flush at normal and minimum window sizes", as
     layout.check(ink >= 8.5 && ink <= 11, `${name} glyph should be about 10px, measured ${ink}px`);
   }
   layout.done();
+});
+
+const shareOrigin = "http://127.0.0.1:5173";
+const shareUrl = "https://orbit-example.trycloudflare.com";
+const shareGeneration = 73;
+const shareGuard = "12@127.0.0.1:5173";
+
+async function openShare(page) {
+  await openDetail(page);
+  await button(page.locator("#detail-instances"), "Frontend").click();
+  const tab = inspector(page).getByRole("tab", { name: /share/i });
+  await tab.waitFor();
+  await tab.click();
+  const pane = inspector(page).getByRole("tabpanel", { name: /share/i });
+  await pane.waitFor();
+  return pane;
+}
+
+test("leaving Share hides its panel synchronously when Logs, Settings, or Environment is clicked", async t => {
+  for (const [id, label] of [["logs-tab", "Logs"], ["settings-tab", "Settings"], ["environment-tab", "Environment"]]) {
+    const page = await openDesktop(t, {
+      share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+    });
+    await openShare(page);
+    const result = await page.evaluate(id => {
+      const tab = document.getElementById(id);
+      tab.click();
+      return {
+        selected: tab.getAttribute("aria-selected"),
+        shareHidden: document.querySelector("#share-panel").hidden,
+      };
+    }, id);
+    assert.equal(result.selected, "true", `${label} click handler should select its tab`);
+    assert.equal(result.shareHidden, true, `${label} click handler should hide Share immediately, before polling`);
+  }
+});
+
+for (const [width, height] of [[1440, 900], [1100, 720], [720, 480]]) {
+  test(`Share tab stays alongside visible tabs at ${width}×${height}`, async t => {
+    const page = await openDesktop(t, {
+      share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+    });
+    await page.setViewportSize({ width, height });
+    await openDetail(page);
+    await button(page.locator("#detail-instances"), "Frontend").click();
+    const share = inspector(page).getByRole("tab", { name: "Share", exact: true });
+    await share.waitFor();
+    await page.locator("#logs-tab").scrollIntoViewIfNeeded();
+    const geometry = await page.locator("#inspector-tabs").evaluate(strip => {
+      const rect = element => {
+        const { left, right, top, bottom } = element.getBoundingClientRect();
+        return { left, right, top, bottom };
+      };
+      const tabs = [...strip.querySelectorAll('[role="tab"]')];
+      const share = tabs.find(tab => tab.id === "share-tab");
+      const preceding = tabs.slice(0, tabs.indexOf(share)).filter(tab =>
+        tab.getClientRects().length && getComputedStyle(tab).visibility === "visible");
+      return {
+        strip: rect(strip), share: rect(share), previous: rect(preceding.at(-1)),
+        logs: rect(strip.querySelector("#logs-tab")), settings: rect(strip.querySelector("#settings-tab")),
+        viewport: { right: innerWidth, bottom: innerHeight },
+      };
+    });
+    const layout = checkLayout();
+    layout.check(await share.isVisible(), "Share should be visible");
+    const gap = geometry.share.left - geometry.previous.right;
+    const referenceGap = geometry.settings.left - geometry.logs.right;
+    layout.check(Math.abs(gap - referenceGap) <= 1,
+      `Share gap ${gap}px should match Logs→Settings gap ${referenceGap}px`);
+    layout.check(geometry.share.left >= geometry.strip.left && geometry.share.right <= Math.min(geometry.strip.right, geometry.viewport.right)
+      && geometry.share.top >= geometry.strip.top && geometry.share.bottom <= Math.min(geometry.strip.bottom, geometry.viewport.bottom),
+    "Share should fit within the visible tab strip and viewport");
+    await share.click();
+    layout.check(await inspector(page).getByRole("tabpanel", { name: "Share" }).isVisible(), "selecting Share should open its panel");
+    layout.done();
+  });
+}
+
+test("Share build Off explains public access and origin; named Start is one-click consent", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+    share_start: { value: { status: "starting", origin: shareOrigin, generation: shareGeneration } },
+  });
+  const pane = await openShare(page);
+  assert.match(await pane.innerText(), /anyone with the link/i, "Off should explain public link access before Start");
+  assert.ok(await pane.getByText(shareOrigin, { exact: true }).isVisible(), "Off should show the local origin");
+  assert.deepEqual(await calls(page, "share_start"), [], "opening Share must not start a public tunnel");
+
+  const start = button(pane, "Share build");
+  assert.equal(await pane.getByRole("checkbox").count(), 0, "public-link notice replaces a separate consent checkbox");
+  assert.equal(await inspector(page).getByRole("tab", { name: "Share", exact: true }).count(), 1, "Share tab uses the approved label");
+  assert.equal(await start.isEnabled(), true, "visible access notice plus Start is sufficient consent");
+  assert.deepEqual(await calls(page, "share_start"), [], "no start before the explicit control activation");
+  await start.focus();
+  assert.deepEqual(await calls(page, "share_start"), [], "focus alone must not start sharing");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await calls(page, "share_start"), [{
+    projectId: "orbit", instanceId: "web", consent: true, startGuard: shareGuard,
+  }], "only explicit consented Start may invoke the guarded start command");
+});
+
+test("Share build Failed Try again starts the current guarded generation only on explicit activation", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: {
+      status: "failed", origin: shareOrigin, generation: shareGeneration,
+      startGuard: shareGuard, error: "The tunnel could not start.",
+    } },
+    share_start: { value: { status: "starting", origin: shareOrigin, generation: shareGeneration + 1 } },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  const retry = button(pane, "Try again");
+  await retry.waitFor();
+  assert.match(await pane.innerText(), /Sharing couldn’t start\. Your build is still running\./,
+    "Failed should retain its prior error before an explicit mutation");
+  assert.deepEqual(await calls(page, "share_start"), [], "opening Failed Share must not start a tunnel");
+
+  await retry.click();
+  assert.deepEqual(await calls(page, "share_start"), [{
+    projectId: "orbit", instanceId: "web", consent: true, startGuard: shareGuard,
+  }], "Try again must issue exactly one consented start guarded by current selection state");
+  await pane.getByRole("status").getByText(/Starting/).waitFor();
+  assert.match(await pane.innerText(), /Starting/,
+    "successful retry should replace Failed with the new Starting generation");
+  await button(pane, /cancel/i).click();
+  assert.deepEqual(await calls(page, "share_stop"), [{
+    projectId: "orbit", instanceId: "web", expectedGeneration: shareGeneration + 1,
+  }], "Starting must carry the generation returned by the successful retry");
+  assert.deepEqual(await calls(page, "share_status"), [{ projectId: "orbit", instanceId: "web" }],
+    "retry must not substitute a status refresh for the guarded start");
+});
+
+test("Share provider rate limit shows fixed retry guidance without exposing IPC details", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+    share_start: { value: {
+      status: "failed", origin: shareOrigin, generation: shareGeneration,
+      reason: "share_provider_rate_limited",
+    } },
+  });
+  const pane = await openShare(page);
+  await button(pane, "Share build").click();
+  const guidance = "The sharing provider is limiting requests. Wait a few minutes before trying again. Your build is still running.";
+  await pane.getByText(guidance, { exact: true }).waitFor();
+  assert.equal(await button(pane, "Try again").count(), 1, "Failed keeps its explicit retry action");
+  assert.deepEqual(await calls(page, "share_start"), [{
+    projectId: "orbit", instanceId: "web", consent: true, startGuard: shareGuard,
+  }], "opening and displaying Failed must not automatically retry");
+  assert.doesNotMatch(await pane.innerText(), /share_provider_rate_limited/,
+    "provider reason must not leak into UI");
+
+  await page.evaluate(() => window.projectsFixture.setResponse("share_start", {
+    status: "failed", origin: "http://127.0.0.1:5173", generation: 74,
+    reason: "arbitrary_private_provider_detail",
+  }));
+  await button(pane, "Try again").click();
+  await pane.getByText("Sharing couldn’t start. Your build is still running.", { exact: true }).waitFor();
+  assert.doesNotMatch(await pane.innerText(), /arbitrary_private_provider_detail/,
+    "unknown provider reasons keep generic copy and remain private");
+  assert.equal((await calls(page, "share_start")).length, 2,
+    "a second start occurs only after explicit Try again activation");
+});
+
+test("Share build Retry exposes Cancel before the pending Start completes", async t => {
+  const generation = shareGeneration + 1;
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { value: { status: "failed", origin: shareOrigin, generation: shareGeneration, startGuard: shareGuard, error: "The tunnel could not start." } },
+      { value: { status: "starting", origin: shareOrigin, generation } },
+    ] },
+    share_start: { deferred: true },
+    share_stop: { deferred: true },
+  });
+  const pane = await openShare(page);
+  await button(pane, "Try again").click();
+  assert.deepEqual(await calls(page, "share_start"), [{
+    projectId: "orbit", instanceId: "web", consent: true, startGuard: shareGuard,
+  }]);
+  let startPending = true;
+  let stopPending = false;
+  try {
+    await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+    const cancel = button(pane, "Cancel");
+    await cancel.waitFor();
+    await cancel.click();
+    stopPending = true;
+    assert.deepEqual(await calls(page, "share_stop"), [{
+      projectId: "orbit", instanceId: "web", expectedGeneration: generation,
+    }]);
+    await page.evaluate(origin => window.projectsFixture.resolve("share_stop", { status: "off", origin }), shareOrigin);
+    stopPending = false;
+    await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+    await page.evaluate(({ origin, generation, url }) => window.projectsFixture.resolve("share_start", {
+      status: "live", origin, generation, url,
+    }), { origin: shareOrigin, generation, url: shareUrl });
+    startPending = false;
+    await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+    assert.deepEqual(await calls(page, "share_stop"), [{
+      projectId: "orbit", instanceId: "web", expectedGeneration: generation,
+    }], "late Start must neither resurrect sharing nor issue another Stop");
+  } finally {
+    if (stopPending) await page.evaluate(origin => window.projectsFixture.resolve("share_stop", { status: "off", origin }), shareOrigin);
+    if (startPending) await page.evaluate(({ origin, generation }) => window.projectsFixture.resolve("share_start", { status: "starting", origin, generation }), { origin: shareOrigin, generation });
+  }
+});
+
+test("Share build pending Cancel disables repeated activation", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "starting", origin: shareOrigin, generation: shareGeneration } },
+    share_stop: { deferred: true },
+  });
+  const pane = await openShare(page);
+  const cancel = button(pane, "Cancel");
+  await cancel.click();
+  try {
+    assert.deepEqual(await calls(page, "share_stop"), [{
+      projectId: "orbit", instanceId: "web", expectedGeneration: shareGeneration,
+    }]);
+    assert.equal(await cancel.isDisabled(), true, "Cancel must disable immediately while Stop is pending");
+    await cancel.evaluate(element => element.click());
+    assert.equal((await calls(page, "share_stop")).length, 1, "repeated activation must not send another Stop");
+  } finally {
+    await page.evaluate(origin => window.projectsFixture.resolve("share_stop", { status: "off", origin }), shareOrigin);
+  }
+});
+
+test("Share build failed status refresh preserves pending Retry Starting and Cancel", async t => {
+  const generation = shareGeneration + 1;
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { value: { status: "failed", origin: shareOrigin, generation: shareGeneration, startGuard: shareGuard, error: "The tunnel could not start." } },
+      { value: { status: "starting", origin: shareOrigin, generation } },
+      { deferred: true },
+    ] },
+    share_start: { deferred: true },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  await button(pane, "Try again").click();
+  try {
+    await pane.getByRole("status").getByText(/Starting/).waitFor();
+    await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+    await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 3);
+    await page.evaluate(() => window.projectsFixture.reject("share_status", { code: "refresh_failed" }, 2));
+    await pane.getByRole("status").getByText(/Starting/).waitFor();
+    await button(pane, "Cancel").click();
+    assert.deepEqual(await calls(page, "share_stop"), [{
+      projectId: "orbit", instanceId: "web", expectedGeneration: generation,
+    }], "Cancel must target the generation exposed before the failed refresh");
+    await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+  } finally {
+    await page.evaluate(({ origin, generation }) => window.projectsFixture.resolve("share_start", { status: "starting", origin, generation }), { origin: shareOrigin, generation });
+  }
+});
+
+test("Share build ignores a late response after selection changes A→B→A", async t => {
+  const page = await openDesktop(t, {
+    share_status: { sequence: [{ deferred: true }, { deferred: true }, { deferred: true }] },
+  });
+  const pane = await openShare(page);
+  const instances = page.locator("#detail-instances");
+  await button(instances, "Backend API").click();
+  await inspector(page).getByRole("tab", { name: "Share", exact: true }).click();
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 2);
+  await button(instances, "Frontend").click();
+  await inspector(page).getByRole("tab", { name: "Share", exact: true }).click();
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 3);
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "live", origin: "http://127.0.0.1:5173", generation: 74, url: "https://fresh-a.trycloudflare.com",
+  }, 2));
+  const link = pane.getByRole("textbox", { name: "Public share link" });
+  await link.waitFor();
+  assert.equal(await link.inputValue(), "https://fresh-a.trycloudflare.com");
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "live", origin: "http://127.0.0.1:5173", generation: 75, url: "https://b-response.trycloudflare.com",
+  }, 1));
+  assert.equal(await link.inputValue(), "https://fresh-a.trycloudflare.com");
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "live", origin: "http://127.0.0.1:5173", generation: 73, url: "https://original-a.trycloudflare.com",
+  }, 0));
+  assert.equal(await link.inputValue(), "https://fresh-a.trycloudflare.com");
+  assert.deepEqual(await calls(page, "share_start"), []);
+  assert.deepEqual(await calls(page, "share_stop"), []);
+});
+
+test("Share build same-run status responses delivered out of order keep newest state", async t => {
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { deferred: true }, { deferred: true },
+    ] },
+  });
+  const pane = await openShare(page);
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 2);
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "live", origin: "http://127.0.0.1:5173", generation: 74, url: "https://newest.trycloudflare.com",
+  }, 1));
+  const link = pane.getByRole("textbox", { name: "Public share link" });
+  await link.waitFor();
+  assert.equal(await link.inputValue(), "https://newest.trycloudflare.com");
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "off", origin: "http://127.0.0.1:5173", startGuard: "12@127.0.0.1:5173",
+  }, 0));
+  assert.equal(await link.inputValue(), "https://newest.trycloudflare.com");
+  assert.equal(await button(pane, /^stop sharing$/i).count(), 1);
+  assert.deepEqual(await calls(page, "share_start"), []);
+  assert.deepEqual(await calls(page, "share_stop"), []);
+});
+
+test("Share build Starting badge is yellow without displaying generation and cancel carries it", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+    share_start: { value: { status: "starting", origin: shareOrigin, generation: shareGeneration } },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  await button(pane, /^(?:Share build|Start sharing)$/).click();
+  const status = pane.getByRole("status");
+  await status.waitFor();
+  assert.equal(await status.innerText(), "Starting");
+  assert.equal(await status.evaluate(element => getComputedStyle(element).color), "rgb(242, 204, 131)");
+  await button(pane, /cancel/i).click();
+  assert.deepEqual(await calls(page, "share_stop"), [{
+    projectId: "orbit", instanceId: "web", expectedGeneration: shareGeneration,
+  }], "cancel during Starting must stop exactly that generation");
+});
+
+test("Share build status refresh during Start keeps the original selection and never auto-stops", async t => {
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+      { deferred: true },
+      { deferred: true },
+    ] },
+    share_start: { deferred: true },
+  });
+  const pane = await openShare(page);
+  const consent = pane.getByRole("checkbox");
+  if (await consent.count()) await consent.check();
+  await button(pane, /^(?:Share build|Start sharing)$/).click();
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 2);
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "starting", origin: "http://127.0.0.1:5173", generation: 73,
+  }, 1));
+  await pane.getByRole("status").getByText(/Starting/).waitFor();
+  await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 3);
+  await page.evaluate(() => window.projectsFixture.resolve("share_status", {
+    status: "starting", origin: "http://127.0.0.1:5173", generation: 73,
+  }, 2));
+  await pane.getByRole("status").getByText(/Starting/).waitFor();
+  assert.deepEqual(await calls(page, "share_stop"), [], "status refresh must not automatically stop a share");
+  await page.evaluate(() => window.projectsFixture.resolve("share_start", {
+    status: "starting", origin: "http://127.0.0.1:5173", generation: 73,
+  }));
+  await pane.getByRole("status").getByText(/Starting/).waitFor();
+  assert.deepEqual(await calls(page, "share_stop"), [], "late Start completion after refresh must not automatically stop sharing");
+});
+
+test("Share build late Start after explicit Cancel does not issue a second automatic Stop", async t => {
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+      { value: { status: "starting", origin: shareOrigin, generation: shareGeneration } },
+    ] },
+    share_start: { deferred: true },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  const consent = pane.getByRole("checkbox");
+  if (await consent.count()) await consent.check();
+  await button(pane, /^(?:Share build|Start sharing)$/).click();
+  await pane.getByRole("status").getByText(/Starting/).waitFor();
+  await button(pane, "Cancel").click();
+  assert.equal((await calls(page, "share_stop")).length, 1, "explicit Cancel sends one guarded Stop");
+  await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+  await page.evaluate(() => window.projectsFixture.resolve("share_start", {
+    status: "live", origin: "http://127.0.0.1:5173", generation: 73, url: "https://orbit-example.trycloudflare.com",
+  }));
+  await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_stop").length >= 1);
+  assert.equal((await calls(page, "share_stop")).length, 1, "late Start must not trigger a duplicate automatic Stop");
+});
+
+test("Share build Live stops its generation with one explicit action", async t => {
+  const generation = 74;
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation, url: shareUrl } },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  await button(pane, /^stop sharing$/i).click();
+  assert.deepEqual(await calls(page, "share_stop"), [{
+    projectId: "orbit", instanceId: "web", expectedGeneration: generation,
+  }], "Live Stop must carry the displayed generation in one click");
+});
+
+test("Share build Live copies exact URL without navigation or storage", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+  });
+  await page.evaluate(() => {
+    window.clipboardWrites = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async value => window.clipboardWrites.push(value) },
+    });
+  });
+  const pane = await openShare(page);
+  const before = await page.evaluate(() => ({ href: location.href, storage: { ...localStorage } }));
+  await button(pane, /copy/i).click();
+  assert.deepEqual(await page.evaluate(() => window.clipboardWrites), [shareUrl], "Copy writes the exact public URL");
+  assert.deepEqual(await page.evaluate(() => ({ href: location.href, storage: { ...localStorage } })), before,
+    "Copy must not navigate or persist the public URL");
+  assert.deepEqual(await calls(page, "share_start"), [], "Copy must not start a tunnel");
+});
+
+test("Share link layout keeps ordered fixed actions at reference, normal, and minimum sizes", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+  });
+  const pane = await openShare(page);
+  const row = pane.locator(".share-live-row");
+  const field = pane.getByRole("textbox", { name: "Public share link" });
+  const stop = button(pane, /^stop sharing$/i);
+  const copy = button(pane, /copy/i);
+  const variations = [];
+
+  for (const [width, height] of [[1440, 900], [1100, 720], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    const geometry = await row.evaluate(element => {
+      const rect = node => {
+        const { x, y, width, height, right, bottom } = node.getBoundingClientRect();
+        return { x, y, width, height, right, bottom };
+      };
+      const children = [...element.children].map(node => ({
+        rect: rect(node), display: getComputedStyle(node).display,
+      }));
+      return {
+        row: rect(element), rowStyle: getComputedStyle(element), children,
+        fieldStyle: getComputedStyle(element.children[0]),
+        viewport: { width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth },
+      };
+    });
+    assert.equal(geometry.children.length, 3, `${width}×${height}: expected field, Stop, Copy`);
+    const [input, primary, optionalCopy] = geometry.children.map(child => child.rect);
+    assert.equal(primary.width, 150, `${width}×${height}: primary action width`);
+    assert.equal(primary.height, 36, `${width}×${height}: primary action height`);
+    assert.equal(optionalCopy.width, 112, `${width}×${height}: Copy width`);
+    assert.equal(optionalCopy.height, 36, `${width}×${height}: Copy height`);
+    assert.ok(Math.abs(input.x - geometry.row.x) <= 1, `${width}×${height}: field should align to row's left edge`);
+    if (width === 720) assert.ok(primary.y >= input.bottom,
+      `${width}×${height}: actions should wrap below the public link field`);
+    assert.ok(geometry.viewport.scrollWidth <= geometry.viewport.width,
+      `${width}×${height}: page has horizontal overflow (${geometry.viewport.scrollWidth}px)`);
+
+    const controls = [input, primary, optionalCopy];
+    const gaps = [];
+    for (let index = 1; index < controls.length; index++) {
+      const previous = controls[index - 1], current = controls[index];
+      if (Math.abs(previous.y - current.y) <= 1) {
+        assert.ok(Math.abs(previous.y + previous.height / 2 - (current.y + current.height / 2)) <= 1,
+          `${width}×${height}: same-row controls should be vertically centered`);
+        const gap = current.x - previous.right;
+        gaps.push(gap);
+        if (width === 1440) assert.equal(gap, 14, `${width}×${height}: reference gap after slot ${index}`);
+      } else {
+        assert.ok(current.y >= previous.bottom, `${width}×${height}: wrapped controls must remain in field/primary/Copy order`);
+        variations.push(`${width}×${height}: wrap between slots ${index - 1} and ${index}`);
+      }
+    }
+    if (gaps.some(gap => gap !== 14)) variations.push(`${width}×${height}: same-row gaps ${gaps.join(", ")}px`);
+    assert.ok(await field.isVisible() && await stop.isVisible() && await copy.isVisible(),
+      `${width}×${height}: field and both actions should remain visible`);
+  }
+  t.diagnostic(`Share layout variations: ${variations.length ? variations.join("; ") : "none"}`);
 });
 
 test("caption buttons expose hover and focus states and invoke window controls directly", async t => {

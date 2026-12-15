@@ -29,12 +29,17 @@ use std::{
 };
 
 mod github_clone;
+mod sharing;
 #[doc(hidden)]
 pub use github_clone::CloneCommitGate;
 pub use github_clone::{
     AddProjectAttempt, GitHubCloneError, add_project_clone, add_project_clone_with_detector,
     add_project_clone_with_gate, preview_github_clone,
 };
+use sharing::{
+    PendingShare, Share, SharePoll, ShareReply, ShareTarget, TunnelBackend, TunnelFailure,
+};
+pub use sharing::{ShareSnapshot, ShareView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubClonePlan {
@@ -714,14 +719,32 @@ fn serialize_environment_value(value: &str) -> String {
     }
 }
 
-fn environment_file(folder: &Path) -> Option<PathBuf> {
-    let path = folder.join(".env");
-    std::fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| metadata.file_type().is_file())
-        .then_some(path)
+fn selected_environment_path(folder: &Path) -> Result<PathBuf, CommandError> {
+    let env = folder.join(".env");
+    match std::fs::symlink_metadata(&env) {
+        Ok(metadata) if metadata.file_type().is_file() => return Ok(env),
+        Ok(_) => return Err(CommandError::new("environment_file_unavailable")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(CommandError::new("environment_file_unavailable")),
+    }
+    let local = folder.join(".env.local");
+    match std::fs::symlink_metadata(&local) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(local),
+        Ok(_) => Err(CommandError::new("environment_file_unavailable")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(env),
+        Err(_) => Err(CommandError::new("environment_file_unavailable")),
+    }
 }
 
-fn git_tracks_environment_file(folder: &Path) -> &'static str {
+fn environment_file_available(folder: &Path) -> bool {
+    selected_environment_path(folder).is_ok_and(|path| environment_path_available(&path))
+}
+
+fn environment_path_available(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn git_tracks_environment_file(folder: &Path, path: &Path) -> &'static str {
     use std::process::Command;
 
     let mut git = Command::new("git");
@@ -734,11 +757,11 @@ fn git_tracks_environment_file(folder: &Path) -> &'static str {
         "ls-files",
         "-z",
         "--",
-        ".env",
     ])
     .current_dir(folder)
     .stdin(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());
+    git.arg(path.file_name().unwrap_or_default());
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -768,12 +791,13 @@ fn git_tracks_environment_file(folder: &Path) -> &'static str {
         use std::os::windows::process::CommandExt;
         git.creation_flags(0x08000000);
     }
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
     match git.output() {
         Ok(output) if output.status.success() => {
             if output
                 .stdout
                 .split(|byte| *byte == 0)
-                .any(|path| path == b".env")
+                .any(|tracked| tracked == filename.as_bytes())
             {
                 "tracked"
             } else {
@@ -785,6 +809,13 @@ fn git_tracks_environment_file(folder: &Path) -> &'static str {
 }
 
 fn read_environment_example(folder: &Path) -> Result<EnvironmentExample, CommandError> {
+    let environment_path = selected_environment_path(folder).ok();
+    let has_env = environment_path
+        .as_deref()
+        .is_some_and(environment_path_available);
+    let git_tracking = environment_path
+        .as_deref()
+        .map_or("unknown", |path| git_tracks_environment_file(folder, path));
     let example_path = folder.join(".env.example");
     let metadata = match std::fs::symlink_metadata(&example_path) {
         Ok(metadata) if metadata.file_type().is_file() => metadata,
@@ -792,8 +823,8 @@ fn read_environment_example(folder: &Path) -> Result<EnvironmentExample, Command
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(EnvironmentExample {
                 exists: false,
-                has_env: environment_file(folder).is_some(),
-                git_tracking: git_tracks_environment_file(folder),
+                has_env,
+                git_tracking,
                 entries: Vec::new(),
             });
         }
@@ -837,8 +868,8 @@ fn read_environment_example(folder: &Path) -> Result<EnvironmentExample, Command
     }
     Ok(EnvironmentExample {
         exists: true,
-        has_env: environment_file(folder).is_some(),
-        git_tracking: git_tracks_environment_file(folder),
+        has_env,
+        git_tracking,
         entries,
     })
 }
@@ -930,7 +961,7 @@ pub enum ProjectStatus {
     Failed,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandError {
     pub code: String,
@@ -1004,6 +1035,10 @@ impl CommandError {
                 }
                 "run_failed" => "The project could not be started.",
                 "stop_failed" => "The project could not be stopped. Retry the operation.",
+                "share_consent_required" => "Confirm that anyone with the link can access the build.",
+                "share_not_running" => "Start the instance before sharing its build.",
+                "share_origin_unavailable" => "No eligible local HTTP origin was detected.",
+                "share_unavailable" => "Sharing is unavailable.",
                 "shutdown_failed" => "Some projects could not be stopped. Retry shutdown.",
                 "browser_unavailable" => "No usable browser URL is available.",
                 "browser_open_failed" => "Could not open the browser.",
@@ -1238,6 +1273,10 @@ enum WorkerCommand {
     Start(InstanceId, mpsc::Sender<Result<(), bool>>),
     RestartInstance(InstanceId, mpsc::Sender<Result<(), bool>>),
     StopInstance(InstanceId, mpsc::Sender<Result<(), ()>>),
+    StartShare(InstanceId, ShareTarget, ShareReply),
+    StopShare(InstanceId, ShareReply),
+    StopShareGuarded(InstanceId, u64, ShareReply),
+    CommitReadyShares(Vec<(InstanceId, u64)>),
     UpdateSettings(InstanceId, mpsc::Sender<InstanceSettingsSaveResult>),
     Stop(mpsc::Sender<Result<(), ()>>),
     Shutdown(mpsc::Sender<Result<(), ()>>),
@@ -1248,7 +1287,7 @@ enum WorkerCommand {
 }
 
 struct Worker {
-    tx: mpsc::Sender<WorkerCommand>,
+    tx: Arc<mpsc::Sender<WorkerCommand>>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -1285,11 +1324,61 @@ struct WorkerView {
 struct BrowserRun {
     requested: u64,
     observed: u64,
+    share_run_id: Option<u64>,
     active: bool,
     scanner: Option<UrlScanner>,
     discovered_expo: Option<String>,
     discovery_ports: BTreeSet<u16>,
     discovery_token: Option<Arc<()>>,
+    share_blocked_run: Option<u64>,
+    share: Option<(ShareTarget, ShareSnapshot)>,
+}
+
+impl WorkerView {
+    fn share_target(&self, id: &InstanceId) -> Result<ShareTarget, CommandError> {
+        let run = self
+            .browser_runs
+            .get(id.as_str())
+            .filter(|run| {
+                !self.stopping
+                    && self.states.get(id.as_str()) == Some(&InstanceState::Running)
+                    && run.active
+                    && run.requested == run.observed
+                    && run.share_run_id.is_some()
+                    && run.share_blocked_run != Some(run.observed)
+            })
+            .ok_or_else(|| CommandError::new("share_not_running"))?;
+        let origin = run
+            .scanner
+            .as_ref()
+            .and_then(|scanner| scanner.current().browser.as_deref())
+            .and_then(|url| sharing::local_origin(url).ok())
+            .ok_or_else(|| CommandError::new("share_origin_unavailable"))?;
+        Ok(ShareTarget {
+            run: run
+                .share_run_id
+                .ok_or_else(|| CommandError::new("share_not_running"))?,
+            origin,
+        })
+    }
+}
+
+static NEXT_SHARE_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_share_run_id() -> Option<u64> {
+    let mut current = NEXT_SHARE_RUN_ID.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match NEXT_SHARE_RUN_ID.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(current),
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 fn browser_url<'a>(instance: &'a Instance, view: Option<&'a WorkerView>) -> Option<&'a str> {
@@ -1617,7 +1706,10 @@ fn prepare_launches(
                     },
                 )
                 .map_err(|error| matches!(error, StoreError::VaultLocked))?;
-            let file_values = read_launch_env(&root.join(&instance.working_dir).join(".env"));
+            let env_folder = root.join(&instance.working_dir);
+            let file_values = selected_environment_path(&env_folder)
+                .map(|path| read_launch_env(&path))
+                .unwrap_or_default();
             for (key, value) in file_values {
                 if !instance
                     .environment
@@ -2084,15 +2176,25 @@ static SETTINGS_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 type LaunchProfileSelections = BTreeMap<(String, String), Option<String>>;
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum ShareWorkerObservation {
+    LiveProjected,
+    StopDispatched,
+}
+
 pub struct AppState {
     store: Arc<Mutex<ProjectStore>>,
     store_path: PathBuf,
     logs: Arc<LogStore>,
     backend: Arc<dyn ProcessBackend>,
+    tunnel_backend: Option<Arc<dyn TunnelBackend>>,
+    #[cfg(test)]
+    share_worker_observer: Option<mpsc::Sender<ShareWorkerObservation>>,
     workers: Mutex<BTreeMap<String, Worker>>,
     views: Arc<Mutex<BTreeMap<String, WorkerView>>>,
     operations: Mutex<()>,
-    shutting_down: Mutex<bool>,
+    shutting_down: Arc<Mutex<bool>>,
     dependency_setup: Mutex<DependencySetupState>,
     launch_profiles: Arc<Mutex<LaunchProfileSelections>>,
     invalidations: Arc<Mutex<Vec<mpsc::SyncSender<()>>>>,
@@ -2340,14 +2442,17 @@ impl AppState {
             store_path: path,
             logs: Arc::new(LogStore::new(logs)),
             backend,
+            tunnel_backend: None,
             workers: Mutex::new(BTreeMap::new()),
             views: Arc::new(Mutex::new(BTreeMap::new())),
             operations: Mutex::new(()),
-            shutting_down: Mutex::new(false),
+            shutting_down: Arc::new(Mutex::new(false)),
             dependency_setup: Mutex::new(DependencySetupState::default()),
             launch_profiles: Arc::new(Mutex::new(BTreeMap::new())),
             invalidations: Arc::new(Mutex::new(Vec::new())),
             expo_discovery: None,
+            #[cfg(test)]
+            share_worker_observer: None,
             environment_revision_key: std::hash::RandomState::new(),
         }
     }
@@ -2394,6 +2499,19 @@ impl AppState {
         discover: impl Fn(u16) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.expo_discovery = Some(Arc::new(discover));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn with_bundled_tunnel(
+        mut self,
+        resource_root: PathBuf,
+        workspace_parent: PathBuf,
+    ) -> Self {
+        self.tunnel_backend = Some(Arc::new(sharing::bundled_tunnel(
+            resource_root,
+            workspace_parent,
+        )));
         self
     }
 
@@ -2595,14 +2713,14 @@ impl AppState {
         let _operation = self.operation_guard()?;
         let (project, folder) = self.profile_folder(project, instance)?;
         let folder = self.load_project(&project)?.root.join(folder);
-        let path = folder.join(".env");
+        let path = selected_environment_path(&folder)?;
         let contents = inspect_environment_file(&path)?;
         let contents = contents.as_deref().map(Vec::as_slice);
         let keys = parse_profile_import(contents.unwrap_or_default())
             .into_keys()
             .map(str::to_owned)
             .collect();
-        let git_tracking = match git_tracks_environment_file(&folder) {
+        let git_tracking = match git_tracks_environment_file(&folder, &path) {
             "tracked" => EnvironmentGitTracking::Tracked,
             "untracked" => EnvironmentGitTracking::Untracked,
             _ => EnvironmentGitTracking::Unknown,
@@ -2630,7 +2748,7 @@ impl AppState {
             if !import.consent || import.keys.is_empty() {
                 return Err(CommandError::new("invalid_request"));
             }
-            let path = self.load_project(&project)?.root.join(&folder).join(".env");
+            let path = selected_environment_path(&self.load_project(&project)?.root.join(&folder))?;
             let contents = inspect_environment_file(&path)?
                 .ok_or_else(|| CommandError::new("environment_file_stale"))?;
             if environment_revision(&self.environment_revision_key, &path, Some(&contents))
@@ -2775,7 +2893,8 @@ impl AppState {
         let _operation = self.operation_guard()?;
         let (project, folder) = self.profile_folder(project, instance)?;
         let root = self.load_project(&project)?.root;
-        Ok(environment_file(&root.join(folder))
+        Ok(selected_environment_path(&root.join(folder))
+            .ok()
             .map(|path| read_launch_env(&path).into_keys().collect())
             .unwrap_or_default())
     }
@@ -2787,7 +2906,7 @@ impl AppState {
     ) -> Result<EnvironmentFilePreview, CommandError> {
         let _operation = self.operation_guard()?;
         let (project, folder) = self.profile_folder(project, instance)?;
-        let path = self.load_project(&project)?.root.join(folder).join(".env");
+        let path = selected_environment_path(&self.load_project(&project)?.root.join(folder))?;
         let contents = inspect_environment_file(&path)?;
         Ok(EnvironmentFilePreview {
             path: path.clone(),
@@ -2810,7 +2929,7 @@ impl AppState {
     ) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         let (project, folder) = self.profile_folder(project, instance)?;
-        let path = self.load_project(&project)?.root.join(folder).join(".env");
+        let path = selected_environment_path(&self.load_project(&project)?.root.join(folder))?;
         let original = inspect_environment_file(&path)?;
         let original = original.as_deref().map(Vec::as_slice);
         if environment_revision(&self.environment_revision_key, &path, original)
@@ -2848,11 +2967,8 @@ impl AppState {
     ) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         let (project_id, folder) = self.profile_folder(project, instance)?;
-        let path = self
-            .load_project(&project_id)?
-            .root
-            .join(folder.clone())
-            .join(".env");
+        let folder_path = self.load_project(&project_id)?.root.join(folder.clone());
+        let path = selected_environment_path(&folder_path)?;
         let original = inspect_environment_file(&path)?;
         let original = original.as_deref().map(Vec::as_slice);
         if environment_revision(&self.environment_revision_key, &path, original)
@@ -2937,7 +3053,8 @@ impl AppState {
         let _operation = self.operation_guard()?;
         let (project, folder) = self.profile_folder(project, instance)?;
         let root = self.load_project(&project)?.root;
-        environment_file(&root.join(folder))
+        selected_environment_path(&root.join(folder))
+            .ok()
             .and_then(|path| {
                 read_launch_env(&path)
                     .into_iter()
@@ -3253,9 +3370,8 @@ impl AppState {
                 });
                 let working_dir = project.root.join(&instance.working_dir);
                 let environment_available = working_dir.is_dir()
-                    && [".env", ".env.example"]
-                        .iter()
-                        .any(|name| working_dir.join(name).is_file())
+                    && (environment_file_available(&working_dir)
+                        || working_dir.join(".env.example").is_file())
                     || migration_sources
                         .get(&instance.id)
                         .copied()
@@ -3359,7 +3475,7 @@ impl AppState {
     ) -> Result<EnvironmentFilePreview, CommandError> {
         let _operation = self.operation_guard()?;
         let folder = canonical_draft_folder(root, working_dir)?;
-        let path = folder.join(".env");
+        let path = selected_environment_path(&folder)?;
         let contents = inspect_environment_file(&path)?;
         Ok(EnvironmentFilePreview {
             path: path.clone(),
@@ -3382,7 +3498,7 @@ impl AppState {
     ) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         let folder = canonical_draft_folder(root, working_dir)?;
-        let path = folder.join(".env");
+        let path = selected_environment_path(&folder)?;
         let original = inspect_environment_file(&path)?;
         let original = original.as_deref().map(Vec::as_slice);
         if environment_revision(&self.environment_revision_key, &path, original)
@@ -3763,6 +3879,195 @@ impl AppState {
             .map_err(|()| CommandError::new("stop_failed"))
     }
 
+    pub fn share_start(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        consent: bool,
+    ) -> Result<ShareSnapshot, CommandError> {
+        self.share_start_for_view(project_id, instance_id, consent, None)
+    }
+
+    fn share_start_for_view(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        consent: bool,
+        expected_guard: Option<&str>,
+    ) -> Result<ShareSnapshot, CommandError> {
+        let (_, instance) = self.load_saved_instance(project_id, instance_id)?;
+        if !consent {
+            return Err(CommandError::new("share_consent_required"));
+        }
+        let (target, _) = self.inspect_share(project_id, &instance)?;
+        if expected_guard.is_some_and(|guard| guard != target.start_guard()) {
+            return Err(CommandError::new("share_origin_unavailable"));
+        }
+        let operation = self.operation_guard().map_err(|error| {
+            if error.code == "shutdown_failed" {
+                CommandError::new("share_not_running")
+            } else {
+                error
+            }
+        })?;
+        let (reply, result) = mpsc::channel();
+        self.worker_tx(project_id)?
+            .send(WorkerCommand::StartShare(instance, target, reply))
+            .map_err(|_| CommandError::new("share_unavailable"))?;
+        drop(operation);
+        result
+            .recv()
+            .map_err(|_| CommandError::new("share_unavailable"))?
+    }
+
+    pub fn share_start_guarded(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        consent: bool,
+        start_guard: &str,
+    ) -> Result<ShareSnapshot, CommandError> {
+        self.share_start_for_view(project_id, instance_id, consent, Some(start_guard))
+    }
+
+    pub fn share_status(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<ShareSnapshot, CommandError> {
+        let (_, instance) = self.load_saved_instance(project_id, instance_id)?;
+        match self.inspect_share(project_id, &instance) {
+            Ok((_, snapshot)) => Ok(snapshot),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "share_not_running" | "share_origin_unavailable"
+                ) =>
+            {
+                Ok(ShareSnapshot::Off { origin: None })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn share_status_for_view(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<ShareView, CommandError> {
+        let (_, instance) = self.load_saved_instance(project_id, instance_id)?;
+        let (target, snapshot) = match self.inspect_share(project_id, &instance) {
+            Ok(result) => result,
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "share_not_running" | "share_origin_unavailable"
+                ) =>
+            {
+                return Ok(ShareView {
+                    snapshot: ShareSnapshot::Off { origin: None },
+                    start_guard: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(ShareView {
+            snapshot,
+            start_guard: Some(target.start_guard()),
+        })
+    }
+
+    pub fn share_stop(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+    ) -> Result<ShareSnapshot, CommandError> {
+        self.share_stop_expected(project_id, instance_id, None)
+    }
+
+    fn share_stop_expected(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<ShareSnapshot, CommandError> {
+        let (_, instance) = self.load_saved_instance(project_id, instance_id)?;
+        // Shutdown can hold the operations lock while waiting for provider cleanup.
+        if *self
+            .shutting_down
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?
+        {
+            return Err(CommandError::new("share_unavailable"));
+        }
+        let operation = self.operation_guard().map_err(|error| {
+            if error.code == "shutdown_failed" {
+                CommandError::new("share_unavailable")
+            } else {
+                error
+            }
+        })?;
+        let tx = match self.worker_tx(project_id) {
+            Ok(tx) => tx,
+            Err(error) if error.code == "project_not_found" => {
+                return Ok(ShareSnapshot::Off { origin: None });
+            }
+            Err(error) => return Err(error),
+        };
+        let (reply, result) = mpsc::channel();
+        let command = match expected_generation {
+            Some(generation) => WorkerCommand::StopShareGuarded(instance, generation, reply),
+            None => WorkerCommand::StopShare(instance, reply),
+        };
+        tx.send(command)
+            .map_err(|_| CommandError::new("share_unavailable"))?;
+        drop(operation);
+        result
+            .recv()
+            .map_err(|_| CommandError::new("share_unavailable"))?
+    }
+
+    pub fn share_stop_guarded(
+        &self,
+        project_id: &str,
+        instance_id: &str,
+        expected_generation: u64,
+    ) -> Result<ShareSnapshot, CommandError> {
+        self.share_stop_expected(project_id, instance_id, Some(expected_generation))
+    }
+
+    fn inspect_share(
+        &self,
+        project_id: &str,
+        instance: &InstanceId,
+    ) -> Result<(ShareTarget, ShareSnapshot), CommandError> {
+        let shutting_down = self
+            .shutting_down
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        if *shutting_down {
+            return Err(CommandError::new("share_not_running"));
+        }
+        let views = self
+            .views
+            .lock()
+            .map_err(|_| CommandError::new("store_unavailable"))?;
+        let view = views
+            .get(project_id)
+            .ok_or_else(|| CommandError::new("share_not_running"))?;
+        let target = view.share_target(instance)?;
+        let snapshot = view
+            .browser_runs
+            .get(instance.as_str())
+            .and_then(|run| run.share.as_ref())
+            .filter(|(current, _)| *current == target)
+            .map(|(_, snapshot)| snapshot.clone())
+            .unwrap_or_else(|| ShareSnapshot::Off {
+                origin: Some(target.origin_url()),
+            });
+        Ok((target, snapshot))
+    }
+
     pub fn project_stop(&self, id: &str) -> Result<(), CommandError> {
         let _operation = self.operation_guard()?;
         self.validate_saved(id)?;
@@ -4039,9 +4344,9 @@ impl AppState {
     ) -> Result<(Project, InstanceId), CommandError> {
         let project_key = ProjectId::new(project_id.to_owned())
             .map_err(|_| CommandError::new("invalid_request"))?;
-        let project = self.load_project(&project_key)?;
         let instance_key = InstanceId::new(instance_id.to_owned())
             .map_err(|_| CommandError::new("invalid_request"))?;
+        let project = self.load_project(&project_key)?;
         if !project
             .instances
             .iter()
@@ -4220,7 +4525,7 @@ impl AppState {
             .ok_or_else(|| CommandError::new("project_not_found"))
     }
 
-    fn worker_tx(&self, id: &str) -> Result<mpsc::Sender<WorkerCommand>, CommandError> {
+    fn worker_tx(&self, id: &str) -> Result<Arc<mpsc::Sender<WorkerCommand>>, CommandError> {
         self.workers
             .lock()
             .map_err(|_| CommandError::new("store_unavailable"))?
@@ -4233,7 +4538,7 @@ impl AppState {
         &self,
         id: &str,
         project: Project,
-    ) -> Result<mpsc::Sender<WorkerCommand>, CommandError> {
+    ) -> Result<Arc<mpsc::Sender<WorkerCommand>>, CommandError> {
         let mut workers = self
             .workers
             .lock()
@@ -4242,9 +4547,15 @@ impl AppState {
             return Ok(worker.tx.clone());
         }
         let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let worker_tx = Arc::downgrade(&tx);
         let (events_tx, events_rx) = mpsc::channel();
         let mut store = ProjectStore::open(self.store_path.clone());
         let backend = self.backend.clone();
+        let tunnel_backend = self.tunnel_backend.clone();
+        #[cfg(test)]
+        let share_worker_observer = self.share_worker_observer.clone();
+        let shutting_down = self.shutting_down.clone();
         let logs = self.logs.clone();
         let views = self.views.clone();
         let invalidations = self.invalidations.clone();
@@ -4437,8 +4748,10 @@ impl AppState {
                                 match status.state() {
                                     InstanceState::Starting => {
                                         run.observed += 1;
+                                        run.share_run_id = next_share_run_id();
                                         run.active = run.observed == run.requested;
                                         run.scanner = run.active.then(|| UrlScanner::new(None));
+                                        run.share = None;
                                         run.discovered_expo = None;
                                         run.discovery_ports.clear();
                                         run.discovery_token = Some(Arc::new(()));
@@ -4447,7 +4760,9 @@ impl AppState {
                                     | InstanceState::Failed
                                     | InstanceState::Stopped => {
                                         run.active = false;
+                                        run.share_run_id = None;
                                         run.scanner = None;
+                                        run.share = None;
                                         run.discovered_expo = None;
                                         run.discovery_ports.clear();
                                         run.discovery_token = None;
@@ -4476,8 +4791,287 @@ impl AppState {
                     }
                 }
             });
+            let mut shares: BTreeMap<InstanceId, Share> = BTreeMap::new();
+            let mut pending_shares: BTreeMap<InstanceId, PendingShare> = BTreeMap::new();
+            let poll_interval = std::time::Duration::from_millis(50);
+            let mut next_share_poll = Instant::now();
+            let share_target = |session: &Session<'_>, id: &InstanceId| {
+                let shutting_down = shutting_down
+                    .lock()
+                    .map_err(|_| CommandError::new("store_unavailable"))?;
+                if *shutting_down
+                    || session.status(id).map(|status| status.state())
+                        != Some(InstanceState::Running)
+                {
+                    return Err(CommandError::new("share_not_running"));
+                }
+                let all = views
+                    .lock()
+                    .map_err(|_| CommandError::new("store_unavailable"))?;
+                all.get(&worker_id)
+                    .ok_or_else(|| CommandError::new("share_not_running"))?
+                    .share_target(id)
+            };
+            let project_share =
+                |session: &Session<'_>,
+                 id: &InstanceId,
+                 share: Option<(ShareTarget, ShareSnapshot)>| {
+                    // Shutdown and share publication are ordered by this lock.
+                    let shutdown = shutting_down
+                        .lock()
+                        .map_err(|_| CommandError::new("store_unavailable"))?;
+                    if *shutdown && share.is_some() {
+                        return Err(CommandError::new("share_not_running"));
+                    }
+                    let mut all = views
+                        .lock()
+                        .map_err(|_| CommandError::new("store_unavailable"))?;
+                    let view = all
+                        .get_mut(&worker_id)
+                        .ok_or_else(|| CommandError::new("share_not_running"))?;
+                    if let Some((target, _)) = &share
+                        && view.share_target(id)? != *target
+                    {
+                        return Err(CommandError::new("share_origin_unavailable"));
+                    }
+                    let run = view
+                        .browser_runs
+                        .get_mut(id.as_str())
+                        .ok_or_else(|| CommandError::new("share_not_running"))?;
+                    let projection = share;
+                    if projection.is_some()
+                        && session.status(id).map(|status| status.state())
+                            != Some(InstanceState::Running)
+                    {
+                        return Err(CommandError::new("share_not_running"));
+                    }
+                    let changed = run.share != projection;
+                    if changed {
+                        run.share = projection;
+                        #[cfg(test)]
+                        if let Some(observer) = &share_worker_observer
+                            && matches!(run.share, Some((_, ShareSnapshot::Live { .. })))
+                        {
+                            let _ = observer.send(ShareWorkerObservation::LiveProjected);
+                        }
+                    }
+                    drop(all);
+                    drop(shutdown);
+                    if changed {
+                        publish_invalidation(&invalidations);
+                    }
+                    Ok(())
+                };
+            let block_share =
+                |id: &InstanceId,
+                 shares: &mut BTreeMap<InstanceId, Share>,
+                 pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                    let blocked_run = if let Ok(mut all) = views.lock()
+                        && let Some(run) = all
+                            .get_mut(&worker_id)
+                            .and_then(|view| view.browser_runs.get_mut(id.as_str()))
+                    {
+                        let newly_blocked = run.active
+                            && run.observed == run.requested
+                            && run.share_blocked_run != Some(run.requested);
+                        run.share_blocked_run = Some(run.requested);
+                        run.share = None;
+                        newly_blocked.then_some(run.requested)
+                    } else {
+                        None
+                    };
+                    if let Some(launch) = pending.get_mut(id) {
+                        launch.cancel("share_not_running");
+                    }
+                    publish_invalidation(&invalidations);
+                    shares.remove(id);
+                    blocked_run
+                };
+            let reap_cancelled_share =
+                |id: &InstanceId, pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                    if let Some(mut launch) = pending.remove(id) {
+                        launch.reap();
+                    }
+                };
+            let discard_previous_share =
+                |id: &InstanceId,
+                 shares: &mut BTreeMap<InstanceId, Share>,
+                 pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                    if shares.contains_key(id) || pending.contains_key(id) {
+                        block_share(id, shares, pending);
+                        reap_cancelled_share(id, pending);
+                    }
+                };
+            let stop_for_restart =
+                |session: &mut Session<'_>,
+                 id: &InstanceId,
+                 shares: &mut BTreeMap<InstanceId, Share>,
+                 pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                    let blocked_run = block_share(id, shares, pending);
+                    let active = session.status(id).is_some_and(|status| {
+                        matches!(
+                            status.state(),
+                            InstanceState::Running | InstanceState::Starting
+                        )
+                    });
+                    let result = if active { session.stop(id) } else { Ok(()) };
+                    // The replacement cannot start until the cancelled launch drops its tunnel.
+                    if result.is_ok() {
+                        reap_cancelled_share(id, pending);
+                    }
+                    if result.is_err()
+                        && let Some(blocked_run) = blocked_run
+                        && let Ok(mut all) = views.lock()
+                        && let Some(run) = all
+                            .get_mut(&worker_id)
+                            .and_then(|view| view.browser_runs.get_mut(id.as_str()))
+                        && run.active
+                        && run.requested == blocked_run
+                        && run.observed == blocked_run
+                        && run.share_blocked_run == Some(blocked_run)
+                        && session.status(id).map(|status| status.state())
+                            == Some(InstanceState::Running)
+                    {
+                        run.share_blocked_run = None;
+                        drop(all);
+                        publish_invalidation(&invalidations);
+                    }
+                    result
+                };
+            let mut refresh_shares =
+                |session: &Session<'_>,
+                 shares: &mut BTreeMap<InstanceId, Share>,
+                 pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                    if Instant::now() >= next_share_poll {
+                        let mut ready = Vec::new();
+                        shares.retain(|id, share| {
+                            if share_target(session, id).ok() == Some(share.target) {
+                                let current = match share.poll() {
+                                    SharePoll::Failed => project_share(
+                                        session,
+                                        id,
+                                        Some((share.target, share.snapshot.clone())),
+                                    )
+                                    .is_ok(),
+                                    SharePoll::Ready(generation) => {
+                                        ready.push((id.clone(), generation));
+                                        share_target(session, id).ok() == Some(share.target)
+                                    }
+                                    SharePoll::Unchanged => {
+                                        share_target(session, id).ok() == Some(share.target)
+                                    }
+                                };
+                                if current {
+                                    return true;
+                                }
+                            }
+                            let _ = project_share(session, id, None);
+                            false
+                        });
+                        // Give commands queued during polling their FIFO turn before publishing.
+                        if !ready.is_empty()
+                            && let Some(tx) = worker_tx.upgrade()
+                        {
+                            let _ = tx.send(WorkerCommand::CommitReadyShares(ready));
+                        }
+                        next_share_poll = Instant::now() + poll_interval;
+                    }
+                    pending.retain(|id, launch| {
+                        if share_target(session, id).ok() != Some(launch.target) {
+                            launch.cancel("share_not_running");
+                        }
+                        if !launch.is_finished() {
+                            return true;
+                        }
+                        if let Some((share, replies)) = launch.reap() {
+                            let outcome = match project_share(
+                                session,
+                                id,
+                                Some((share.target, share.snapshot.clone())),
+                            ) {
+                                Ok(()) => {
+                                    let snapshot = share.snapshot.clone();
+                                    shares.insert(id.clone(), share);
+                                    Ok(snapshot)
+                                }
+                                Err(error) => {
+                                    drop(share);
+                                    Err(error)
+                                }
+                            };
+                            for reply in replies {
+                                let _ = reply.send(outcome.clone());
+                            }
+                        } else {
+                            let _ = project_share(session, id, None);
+                        }
+                        false
+                    });
+                };
+            let cancel_pending = |pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                for launch in pending.values_mut() {
+                    launch.cancel("share_not_running");
+                }
+            };
+            let reap_pending = |pending: &mut BTreeMap<InstanceId, PendingShare>| {
+                for (_, mut launch) in std::mem::take(pending) {
+                    launch.reap();
+                }
+            };
+            let stop_snapshot = |session: &Session<'_>, id: &InstanceId| {
+                let origin = match share_target(session, id) {
+                    Ok(target) => Some(target.origin_url()),
+                    Err(error)
+                        if matches!(
+                            error.code.as_str(),
+                            "share_not_running" | "share_origin_unavailable"
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok(ShareSnapshot::Off { origin })
+            };
+            let stop_share = |session: &Session<'_>,
+                              shares: &mut BTreeMap<InstanceId, Share>,
+                              pending_shares: &mut BTreeMap<InstanceId, PendingShare>,
+                              id: InstanceId,
+                              expected_generation: Option<u64>,
+                              reply: ShareReply| {
+                #[cfg(test)]
+                if let Some(observer) = &share_worker_observer {
+                    let _ = observer.send(ShareWorkerObservation::StopDispatched);
+                }
+                let current_generation = pending_shares
+                    .get(&id)
+                    .map(|launch| launch.generation)
+                    .or_else(|| shares.get(&id).map(|share| share.generation));
+                if let (Some(expected), Some(current)) = (expected_generation, current_generation)
+                    && expected != current
+                {
+                    let _ = reply.send(Err(CommandError::new("share_unavailable")));
+                    return;
+                }
+                let outcome = (|| {
+                    if expected_generation.is_some() && current_generation.is_none() {
+                        return stop_snapshot(session, &id);
+                    }
+                    let share = shares.remove(&id);
+                    if share.is_some() || pending_shares.contains_key(&id) {
+                        project_share(session, &id, None)?;
+                    }
+                    drop(share);
+                    stop_snapshot(session, &id)
+                })();
+                if let Some(launch) = pending_shares.get_mut(&id) {
+                    launch.stop(reply, outcome);
+                } else {
+                    let _ = reply.send(outcome);
+                }
+            };
             loop {
-                let command = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                let command = match rx.recv_timeout(poll_interval) {
                     Ok(command) => Some(command),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4487,8 +5081,100 @@ impl AppState {
                 if woken {
                     publish_invalidation(&event_invalidations);
                 }
-                let Some(command) = command else { continue };
+                let Some(command) = command else {
+                    refresh_shares(&session, &mut shares, &mut pending_shares);
+                    continue;
+                };
                 match command {
+                    WorkerCommand::StartShare(id, target, reply) => {
+                        let outcome = (|| {
+                            if share_target(&session, &id)? != target {
+                                return Err(CommandError::new("share_origin_unavailable"));
+                            }
+                            if let Some(launch) = pending_shares.get_mut(&id) {
+                                return if launch.add_start(target, &reply) {
+                                    Ok(None)
+                                } else {
+                                    Err(CommandError::new("share_unavailable"))
+                                };
+                            }
+                            if let Some(share) = shares.get(&id)
+                                && share.active()
+                            {
+                                if share.target != target {
+                                    return Err(CommandError::new("share_unavailable"));
+                                }
+                                project_share(
+                                    &session,
+                                    &id,
+                                    Some((share.target, share.snapshot.clone())),
+                                )?;
+                                return Ok(Some(share.snapshot.clone()));
+                            }
+                            let backend = tunnel_backend
+                                .clone()
+                                .ok_or_else(|| CommandError::new("share_unavailable"))?;
+                            let belongs = session.run_process_membership(&id).ok_or_else(|| {
+                                CommandError::new(TunnelFailure::SetupUnavailable.code())
+                            })?;
+                            if share_target(&session, &id)? != target {
+                                return Err(CommandError::new("share_origin_unavailable"));
+                            }
+                            let share = Share::new(target)?;
+                            let generation = share.generation;
+                            project_share(
+                                &session,
+                                &id,
+                                Some((
+                                    target,
+                                    ShareSnapshot::Starting {
+                                        origin: target.origin_url(),
+                                        generation,
+                                    },
+                                )),
+                            )?;
+                            let launch = match PendingShare::spawn(share, backend, belongs, &reply)
+                            {
+                                Ok(launch) => launch,
+                                Err(error) => {
+                                    let _ = project_share(&session, &id, None);
+                                    return Err(error);
+                                }
+                            };
+                            pending_shares.insert(id, launch);
+                            Ok(None)
+                        })();
+                        if let Some(outcome) = outcome.transpose() {
+                            let _ = reply.send(outcome);
+                        }
+                    }
+                    WorkerCommand::StopShare(id, reply) => {
+                        stop_share(&session, &mut shares, &mut pending_shares, id, None, reply)
+                    }
+                    WorkerCommand::StopShareGuarded(id, generation, reply) => stop_share(
+                        &session,
+                        &mut shares,
+                        &mut pending_shares,
+                        id,
+                        Some(generation),
+                        reply,
+                    ),
+                    WorkerCommand::CommitReadyShares(ready) => {
+                        for (id, generation) in ready {
+                            if let Some(share) = shares.get_mut(&id)
+                                && share.commit_ready(generation)
+                                && project_share(
+                                    &session,
+                                    &id,
+                                    Some((share.target, share.snapshot.clone())),
+                                )
+                                .is_err()
+                            {
+                                let _ = project_share(&session, &id, None);
+                                shares.remove(&id);
+                            }
+                        }
+                    }
                     WorkerCommand::AddInstance(id, reply) => {
                         let instance = shared_store
                             .lock()
@@ -4549,23 +5235,19 @@ impl AppState {
                                 continue;
                             }
                         };
+                        for id in &targets {
+                            discard_previous_share(id, &mut shares, &mut pending_shares);
+                        }
                         if let Ok(mut all) = views.lock()
                             && let Some(view) = all.get_mut(&worker_id)
                         {
-                            for id in &instances {
-                                if session.status(id).is_none_or(|status| {
-                                    !matches!(
-                                        status.state(),
-                                        InstanceState::Running | InstanceState::Starting
-                                    )
-                                }) {
-                                    view.ports.remove(id.as_str());
-                                    view.exits.remove(id.as_str());
-                                    let run = view.browser_runs.entry(id.to_string()).or_default();
-                                    run.requested += 1;
-                                    run.active = false;
-                                    run.scanner = None;
-                                }
+                            for id in &targets {
+                                view.ports.remove(id.as_str());
+                                view.exits.remove(id.as_str());
+                                let run = view.browser_runs.entry(id.to_string()).or_default();
+                                run.requested += 1;
+                                run.active = false;
+                                run.scanner = None;
                             }
                         }
                         let mut result = Ok(());
@@ -4611,19 +5293,24 @@ impl AppState {
                                 InstanceState::Running | InstanceState::Starting
                             )
                         });
-                        if inactive
-                            && let Ok(mut all) = views.lock()
-                            && let Some(view) = all.get_mut(&worker_id)
-                        {
-                            view.ports.remove(id.as_str());
-                            let run = view.browser_runs.entry(id.to_string()).or_default();
-                            run.requested += 1;
-                            run.active = false;
-                            run.scanner = None;
-                        }
-                        let result = prepared.pop().ok_or(false).and_then(|launch| {
-                            session.start_prepared(&id, launch).map_err(|_| false)
-                        });
+                        let result = if inactive {
+                            discard_previous_share(&id, &mut shares, &mut pending_shares);
+                            if let Ok(mut all) = views.lock()
+                                && let Some(view) = all.get_mut(&worker_id)
+                            {
+                                view.ports.remove(id.as_str());
+                                let run = view.browser_runs.entry(id.to_string()).or_default();
+                                run.requested += 1;
+                                run.active = false;
+                                run.scanner = None;
+                            }
+                            prepared.pop().ok_or(false).and_then(|launch| {
+                                session.start_prepared(&id, launch).map_err(|_| false)
+                            })
+                        } else {
+                            // A concurrent exit must not turn an active Start into an unfenced launch.
+                            Err(false)
+                        };
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
                     }
@@ -4655,13 +5342,9 @@ impl AppState {
                                 continue;
                             }
                         };
-                        let active = session.status(&id).is_some_and(|status| {
-                            matches!(
-                                status.state(),
-                                InstanceState::Running | InstanceState::Starting
-                            )
-                        });
-                        if active && session.stop(&id).is_err() {
+                        if stop_for_restart(&mut session, &id, &mut shares, &mut pending_shares)
+                            .is_err()
+                        {
                             update_projection(&session, &views, &worker_id, &instances);
                             let _ = reply.send(Err(false));
                             continue;
@@ -4691,10 +5374,16 @@ impl AppState {
                             run.active = false;
                             run.scanner = None;
                         }
-                        publish_invalidation(&invalidations);
+                        let _ = block_share(&id, &mut shares, &mut pending_shares);
                         let result = session.stop(&id).map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
-                        let _ = reply.send(result);
+                        if result.is_ok()
+                            && let Some(launch) = pending_shares.get_mut(&id)
+                        {
+                            launch.reply_after_instance_stop_cleanup(reply);
+                        } else {
+                            let _ = reply.send(result);
+                        }
                     }
                     WorkerCommand::UpdateSettings(id, reply) => {
                         let active = session.status(&id).is_some_and(|status| {
@@ -4730,29 +5419,31 @@ impl AppState {
                                         "Saved settings, but the replacement run could not be prepared."
                                     }.into(),
                                 },
-                                Ok(launch) => if session.stop(&id).is_err() {
-                                    InstanceSettingsSaveResult::SavedButRuntimeError {
-                                        stage: "stop".into(),
-                                        message: "Saved settings, but the existing run could not be stopped.".into(),
-                                    }
-                                } else {
-                                    if let Ok(mut all) = views.lock()
-                                        && let Some(view) = all.get_mut(&worker_id)
-                                    {
-                                        let run = view.browser_runs.entry(id.to_string()).or_default();
-                                        run.requested += 1;
-                                        run.active = false;
-                                        run.scanner = None;
-                                    }
-                                    if session.start_prepared(&id, launch).is_err() {
+                                Ok(launch) => {
+                                     if stop_for_restart(&mut session, &id, &mut shares, &mut pending_shares).is_err() {
                                         InstanceSettingsSaveResult::SavedButRuntimeError {
-                                            stage: "start".into(),
-                                            message: "Saved settings, but the replacement run could not start.".into(),
+                                            stage: "stop".into(),
+                                            message: "Saved settings, but the existing run could not be stopped.".into(),
                                         }
                                     } else {
-                                        InstanceSettingsSaveResult::Restarted
+                                        if let Ok(mut all) = views.lock()
+                                            && let Some(view) = all.get_mut(&worker_id)
+                                        {
+                                            let run = view.browser_runs.entry(id.to_string()).or_default();
+                                            run.requested += 1;
+                                            run.active = false;
+                                            run.scanner = None;
+                                        }
+                                        if session.start_prepared(&id, launch).is_err() {
+                                            InstanceSettingsSaveResult::SavedButRuntimeError {
+                                                stage: "start".into(),
+                                                message: "Saved settings, but the replacement run could not start.".into(),
+                                            }
+                                        } else {
+                                            InstanceSettingsSaveResult::Restarted
+                                        }
                                     }
-                                },
+                                }
                             }
                         };
                         update_projection(&session, &views, &worker_id, &instances);
@@ -4765,14 +5456,24 @@ impl AppState {
                             for run in view.browser_runs.values_mut() {
                                 run.active = false;
                                 run.scanner = None;
+                                run.share_blocked_run = Some(run.requested);
+                                run.share = None;
                             }
                         }
+                        cancel_pending(&mut pending_shares);
                         publish_invalidation(&invalidations);
+                        shares.clear();
                         let result = session.stop_all().map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
+                        if result.is_ok() {
+                            reap_pending(&mut pending_shares);
+                        }
                         let _ = reply.send(result);
                     }
                     WorkerCommand::Shutdown(reply) => {
+                        shares.clear();
+                        cancel_pending(&mut pending_shares);
+                        reap_pending(&mut pending_shares);
                         let result = session.stop_all().map_err(|_| ());
                         update_projection(&session, &views, &worker_id, &instances);
                         let _ = reply.send(result);
@@ -4811,7 +5512,11 @@ impl AppState {
                         let _ = reply.send(active);
                     }
                 }
+                refresh_shares(&session, &mut shares, &mut pending_shares);
             }
+            drop(shares);
+            cancel_pending(&mut pending_shares);
+            reap_pending(&mut pending_shares);
             drop(session);
             let _ = event_thread.join();
         });

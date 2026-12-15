@@ -153,7 +153,7 @@
           </section>
           <section id="inspector" class="panel settings-panel" aria-label="Selected instance" hidden>
              <div class="settings-identity"><strong id="settings-instance"></strong><span id="settings-state" class="status-pill"></span></div>
-            <div id="inspector-tabs" class="settings-tabs" role="tablist" aria-label="Instance detail"><button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="log-panel">Logs</button><button id="settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">Settings</button><button id="environment-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="environment-panel">Environment</button></div>
+            <div id="inspector-tabs" class="settings-tabs" role="tablist" aria-label="Instance detail"><button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="log-panel">Logs</button><button id="settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">Settings</button><button id="environment-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="environment-panel">Environment</button><button id="share-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="share-panel">Share</button></div>
             <div id="environment-panel" role="tabpanel" aria-labelledby="environment-tab" hidden>
               <div id="environment-content">
                 <div class="launch-profile-bar"><label for="launch-profile">Launch profile</label><select id="launch-profile" aria-describedby="launch-profile-note"></select><span id="launch-profile-note">Resets to Default when StackPad closes. Applies on next launch.</span></div>
@@ -254,7 +254,8 @@
             </div>
             <p id="log-error" role="alert" hidden></p>
             <div id="log-output" class="log-output" role="log" aria-label="Log output" tabindex="0"></div>
-           </section>
+            </section>
+            <section id="share-panel" class="panel share-panel" role="tabpanel" aria-labelledby="share-tab" hidden></section>
           </section>
           </div>
           <p id="detail-error" role="alert" hidden></p>
