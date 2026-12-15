@@ -3,6 +3,14 @@ use std::sync::mpsc::Sender;
 
 pub trait ProcessHandle: Send + Sync {}
 
+/// Point-in-time observation of whether a PID belongs to a run's process tree.
+///
+/// A `true` result does not authorize relay I/O or guarantee membership after
+/// the observation. If the call overlaps `Stop`, `true` may linearize at its
+/// final stop/registry check before stop takes effect. Callers must invalidate
+/// or synchronize relay traffic separately.
+pub type RunProcessMembership = Box<dyn Fn(u32) -> bool + Send + Sync>;
+
 pub trait ProcessBackend: Send + Sync {
     fn start(
         &self,
@@ -12,6 +20,9 @@ pub trait ProcessBackend: Send + Sync {
     fn stop(&self, run: &dyn ProcessHandle) -> Result<(), ProcessError>;
     fn stop_all(&self) -> Result<(), ProcessError>;
     fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError>;
+    fn run_process_membership(&self, _run: &dyn ProcessHandle) -> Option<RunProcessMembership> {
+        None
+    }
 }
 
 pub enum ProcessEvent {
@@ -58,4 +69,7 @@ mod cargo_terminal;
 pub use cargo_terminal::run_cargo_terminal_helper;
 
 #[cfg(windows)]
-pub use windows::{make_windows_backend, make_windows_cargo_terminal_backend};
+pub use windows::{
+    PrivateWindowsChild, make_windows_backend, make_windows_cargo_terminal_backend,
+    start_private_windows_child,
+};
