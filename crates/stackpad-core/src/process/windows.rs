@@ -1,3 +1,7 @@
+mod private_child;
+
+pub use private_child::{PrivateWindowsChild, start_private_windows_child};
+
 use super::*;
 use crate::model::Instance;
 use std::{
@@ -47,8 +51,8 @@ use windows_sys::Win32::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
             EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId,
             GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-            ResumeThread, STARTUPINFOEXW, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_VM_READ, ResumeThread, STARTUPINFOEXW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -108,6 +112,9 @@ impl ProcessBackend for CargoTerminalBackend {
     }
     fn sample_metrics(&self, run: &dyn ProcessHandle) -> Result<ProcessMetrics, ProcessError> {
         self.backend.sample_metrics(run)
+    }
+    fn run_process_membership(&self, run: &dyn ProcessHandle) -> Option<RunProcessMembership> {
+        self.backend.run_process_membership(run)
     }
 }
 
@@ -255,6 +262,88 @@ impl ProcessBackend for WindowsBackend {
             return Err(ProcessError::RunEnded);
         }
         sample_job_metrics(&owned)
+    }
+    fn run_process_membership(&self, run: &dyn ProcessHandle) -> Option<RunProcessMembership> {
+        let key = (run as *const dyn ProcessHandle as *const ()) as usize;
+        let (weak, stopped) = self.runs.lock().ok()?.get(&key)?.clone();
+        if stopped {
+            return None;
+        }
+        if weak.upgrade()?.requested_stop.load(Ordering::Acquire) {
+            return None;
+        }
+        // Capture only the Weak run identity; membership must not extend a run's lifetime.
+        let runs = Arc::clone(&self.runs);
+        Some(Box::new(move |pid| {
+            if pid == 0 {
+                return false;
+            }
+            let Ok(registry) = runs.lock() else {
+                return false;
+            };
+            if registry
+                .get(&key)
+                .is_none_or(|(current, stopped)| *stopped || !Weak::ptr_eq(current, &weak))
+            {
+                return false;
+            }
+            drop(registry);
+            let Some(run) = weak.upgrade() else {
+                return false;
+            };
+            if run.requested_stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if !matches!(root_running(&run), Ok(true))
+                || !matches!(job_active_processes(&run), Ok(count) if count > 0)
+            {
+                return false;
+            }
+            // SAFETY: OpenProcess requests query and synchronize access for the supplied PID.
+            let process = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if process.is_null() {
+                return false;
+            }
+            // SAFETY: process is the valid handle returned by OpenProcess and is closed below.
+            let live = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
+            if !live {
+                // SAFETY: process was returned by OpenProcess and has not been closed.
+                unsafe { CloseHandle(process) };
+                return false;
+            }
+            // SAFETY: process is the valid handle returned by OpenProcess and is closed below.
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            let mut in_job = 0;
+            // SAFETY: both handles are live, owned handles; this only observes
+            // job membership at this point in time, not authorization for later I/O.
+            let query_ok = unsafe {
+                IsProcessInJob(
+                    process.as_raw_handle() as HANDLE,
+                    run.job.as_raw_handle() as HANDLE,
+                    &mut in_job,
+                )
+            } != 0;
+            // SAFETY: process is a valid process handle.
+            let live = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 0) }
+                == WAIT_TIMEOUT;
+            if !live || !query_ok || in_job == 0 || run.requested_stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let Ok(registry) = runs.lock() else {
+                return false;
+            };
+            registry.get(&key).is_some_and(|(current, stopped)| {
+                !stopped
+                    && Weak::ptr_eq(current, &weak)
+                    && !run.requested_stop.load(Ordering::Acquire)
+            })
+        }))
     }
 }
 

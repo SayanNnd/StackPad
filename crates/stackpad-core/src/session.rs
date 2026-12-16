@@ -4,7 +4,7 @@ use crate::{
     model::{
         Instance, InstanceId, InstanceState, InstanceStatus, LogLine, ProcessMetrics, Project,
     },
-    process::{ProcessBackend, ProcessEvent, ProcessHandle},
+    process::{ProcessBackend, ProcessEvent, ProcessHandle, RunProcessMembership},
     store::ProjectStore,
     urlscan::{InstanceUrls, UrlScanner},
 };
@@ -138,6 +138,11 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
+    pub fn run_process_membership(&self, id: &InstanceId) -> Option<RunProcessMembership> {
+        let run = self.runs.get(id)?;
+        self.backend.run_process_membership(run.handle.as_ref())
+    }
+
     pub fn new(
         project: Project,
         backend: &'a dyn ProcessBackend,
