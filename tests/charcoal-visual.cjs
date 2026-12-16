@@ -687,6 +687,50 @@ test("Share provider rate limit shows fixed retry guidance without exposing IPC 
     "a second start occurs only after explicit Try again activation");
 });
 
+test("Share failures explain known reasons without exposing IPC details or retrying automatically", async t => {
+  for (const [reason, guidance] of [
+    ["share_start_failed", /couldn’t start.*build is still running/i],
+    ["share_invalid_endpoint", /couldn’t verify.*public link/i],
+    ["share_unavailable", /sharing is unavailable.*try again/i],
+  ]) {
+    const privateDetail = `private-${reason}`;
+    const page = await openDesktop(t, {
+      share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+      share_start: { value: { status: "failed", origin: shareOrigin, generation: shareGeneration, reason, detail: privateDetail } },
+    });
+    const pane = await openShare(page);
+    await button(pane, "Share build").click();
+    assert.match(await pane.innerText(), guidance, `${reason} should have distinct actionable guidance`);
+    assert.equal(await button(pane, "Try again").count(), 1, `${reason} should retain explicit Try again`);
+    assert.equal((await calls(page, "share_start")).length, 1, `${reason} must not auto-retry`);
+    assert.doesNotMatch(await pane.innerText(), new RegExp(privateDetail), `${reason} must not expose private detail`);
+  }
+});
+
+test("Share Start IPC rejection stays sanitized and requires explicit Try again", async t => {
+  for (const [code, guidance] of [
+    ["share_not_running", /start (?:the )?instance before sharing/i],
+    ["share_origin_unavailable", /supported web build.*local (?:http )?url|local (?:http )?url.*supported web build/i],
+  ]) {
+    const page = await openDesktop(t, {
+      share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+      share_start: { error: { code, detail: "private backend detail" } },
+    });
+    const pane = await openShare(page);
+    await button(pane, "Share build").click();
+    await pane.getByText(guidance).waitFor();
+    assert.doesNotMatch(await pane.innerText(), new RegExp(`${code}|private backend detail|build is still running`));
+    assert.equal((await calls(page, "share_start")).length, 1, `${code} must not auto-retry`);
+    assert.equal(await button(pane, "Try again").count(), 1, `${code} keeps explicit retry as the only action`);
+    assert.equal(await pane.getByRole("button").count(), 1, `${code} exposes no automatic or secondary action`);
+    const beforeRefresh = (await calls(page, "share_status")).length;
+    await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+    await page.waitForFunction(count => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length > count, beforeRefresh);
+    assert.match(await pane.innerText(), guidance, `${code} guidance survives an Off refresh`);
+    assert.equal(await button(pane, "Try again").count(), 1, `${code} keeps explicit retry after refresh`);
+  }
+});
+
 test("Share build Retry exposes Cancel before the pending Start completes", async t => {
   const generation = shareGeneration + 1;
   const page = await openDesktop(t, {
@@ -920,7 +964,7 @@ test("Share build Live stops its generation with one explicit action", async t =
   }], "Live Stop must carry the displayed generation in one click");
 });
 
-test("Share build Live copies exact URL without navigation or storage", async t => {
+test("Share build Live copies exact URL and announces success for two seconds", async t => {
   const page = await openDesktop(t, {
     share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
   });
@@ -932,12 +976,124 @@ test("Share build Live copies exact URL without navigation or storage", async t 
     });
   });
   const pane = await openShare(page);
+  await page.clock.install({ time: new Date("2024-02-02T08:00:00") });
+  await page.clock.pauseAt(new Date("2024-02-02T10:00:00"));
   const before = await page.evaluate(() => ({ href: location.href, storage: { ...localStorage } }));
-  await button(pane, /copy/i).click();
+  const copy = button(pane, "Copy link");
+  await copy.focus();
+  await page.keyboard.press("Enter");
   assert.deepEqual(await page.evaluate(() => window.clipboardWrites), [shareUrl], "Copy writes the exact public URL");
+  await pane.getByRole("button", { name: /copied/i }).waitFor();
+  const copied = pane.getByRole("button", { name: /copied/i });
+  assert.equal(await copied.evaluate(element => element.querySelector("svg") !== null), true, "success state shows a checkmark icon");
+  const size = await copied.boundingBox();
+  assert.deepEqual({ width: size.width, height: size.height }, { width: 112, height: 36 }, "success label keeps the fixed Copy slot");
+  await page.clock.runFor(1999);
+  assert.equal(await pane.getByRole("button", { name: /copied/i }).count(), 1, "success remains visible before two seconds");
+  await page.clock.runFor(1);
+  await copy.waitFor();
+  assert.equal(await copy.innerText(), "Copy link", "success returns to Copy link after two seconds");
   assert.deepEqual(await page.evaluate(() => ({ href: location.href, storage: { ...localStorage } })), before,
     "Copy must not navigate or persist the public URL");
   assert.deepEqual(await calls(page, "share_start"), [], "Copy must not start a tunnel");
+});
+
+test("Share copy failure stays retryable and a later successful copy clears guidance", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+  });
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+    configurable: true, value: { writeText: async () => { throw new Error("private clipboard detail"); } },
+  }));
+  const pane = await openShare(page);
+  const copy = button(pane, "Copy link");
+  await copy.click();
+  await pane.getByRole("alert").getByText(/could not copy.*try again/i).waitFor();
+  assert.equal(await button(pane, "Copy link").count(), 1, "failure leaves Copy link available for retry");
+  assert.doesNotMatch(await pane.innerText(), /private clipboard detail/);
+  await page.evaluate(url => { navigator.clipboard.writeText = async () => { window.clipboardWrites = [url]; }; }, shareUrl);
+  await copy.click();
+  await pane.getByRole("button", { name: /copied/i }).waitFor();
+  assert.equal(await pane.getByRole("alert").count(), 0, "successful retry clears prior failure guidance");
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error("private retry detail"); }; });
+  await pane.getByRole("button", { name: /copied/i }).click();
+  await button(pane, "Copy link").waitFor();
+  await pane.getByRole("alert").getByText(/could not copy.*try again/i).waitFor();
+  assert.doesNotMatch(await pane.innerText(), /private retry detail/);
+});
+
+test("Share copy completion cannot update a different selected instance", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+  });
+  await page.evaluate(() => {
+    let resolve;
+    window.finishClipboardWrite = () => resolve();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { writeText: () => new Promise(done => { resolve = done; }) },
+    });
+  });
+  const pane = await openShare(page);
+  await button(pane, "Copy link").click();
+  await button(page.locator("#detail-instances"), "Backend API").click();
+  await inspector(page).getByRole("tab", { name: "Share", exact: true }).click();
+  const newPane = inspector(page).getByRole("tabpanel", { name: "Share" });
+  await newPane.waitFor();
+  await page.evaluate(() => window.finishClipboardWrite());
+  assert.equal(await newPane.getByRole("button", { name: "Copied", exact: true }).count(), 0,
+    "late clipboard completion must not announce success on a different selection");
+});
+
+test("Share same-link status refresh does not reset Copied feedback", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+  });
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+    configurable: true, value: { writeText: async () => {} },
+  }));
+  const pane = await openShare(page);
+  await page.clock.install();
+  await button(pane, "Copy link").click();
+  await pane.getByRole("button", { name: /copied/i }).waitFor();
+  const copied = pane.getByRole("button", { name: "Copied", exact: true });
+  await copied.focus();
+  assert.equal(await copied.evaluate(element => element === document.activeElement), true, "Copied control has focus before refresh");
+  const beforeRefresh = (await calls(page, "share_status")).length;
+  await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+  await page.waitForFunction(count => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length > count, beforeRefresh);
+  await pane.getByRole("button", { name: /copied/i }).waitFor();
+  assert.equal(await copied.evaluate(element => element === document.activeElement), true, "unchanged refresh preserves focus on the Copied control");
+  assert.equal(await button(pane, /stop sharing/i).count(), 1, "same-link refresh keeps the live share state");
+});
+
+test("Share Stop suppresses a pending clipboard completion", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "live", origin: shareOrigin, generation: shareGeneration, url: shareUrl } },
+    share_stop: { deferred: true },
+  });
+  await page.evaluate(() => {
+    let resolve;
+    window.finishClipboardWrite = () => resolve();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { writeText: () => new Promise(done => { resolve = done; }) },
+    });
+  });
+  const pane = await openShare(page);
+  await button(pane, "Copy link").click();
+  await button(pane, /^stop sharing$/i).click();
+  try {
+    assert.equal((await calls(page, "share_stop")).length, 1, "Stop remains pending while clipboard write is unresolved");
+    assert.equal(await pane.getByRole("button", { name: /copied/i }).count(), 0, "pending Stop suppresses Copied");
+    assert.equal(await pane.getByRole("alert").count(), 0, "pending Stop exposes no copy confirmation");
+    await page.evaluate(origin => window.projectsFixture.resolve("share_stop", { status: "off", origin }), shareOrigin);
+    await pane.getByRole("status").getByText(/Not sharing/).waitFor();
+    assert.equal(await pane.getByRole("button", { name: /copied/i }).count(), 0, "Off state has no Copied control");
+    await page.evaluate(() => window.finishClipboardWrite());
+    assert.equal(await pane.getByRole("button", { name: /copied/i }).count(), 0, "late clipboard completion cannot announce Copied after Off");
+    assert.equal(await pane.getByRole("alert").count(), 0, "late completion exposes no confirmation");
+  } finally {
+    await page.evaluate(() => window.finishClipboardWrite());
+  }
 });
 
 test("Share link layout keeps ordered fixed actions at reference, normal, and minimum sizes", async t => {

@@ -1184,9 +1184,20 @@ type ShareState = { status: "off"; origin: string | null; startGuard?: string | 
 const sharePanel = document.querySelector<HTMLElement>("#share-panel")!;
 let shareState: ShareState = { status: "off", origin: null }, shareGuard: string | undefined;
 let shareContext = 0, shareRequest = 0, shareAction = 0, shareBusy = false, shareStartPending = false;
+let shareLocalFailure = false;
+let shareCopyWrite = 0;
+let shareCopyTimer: ReturnType<typeof setTimeout> | undefined;
+function shareCopyKey(state: Extract<ShareState, { status: "live" }>) {
+  return `${shareContext}\0${selectedProject ?? ""}\0${selectedInstance ?? ""}\0${state.generation}\0${state.url}`;
+}
+function shareFailureReason(error: unknown) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  return typeof code === "string" && ["share_not_running", "share_origin_unavailable"].includes(code) ? code : "";
+}
 function startShare(origin: string) {
   const projectId = selectedProject, instanceId = selectedInstance, context = shareContext, startGuard = shareGuard, initialState = shareState;
   if (!projectId || !instanceId || !startGuard || shareBusy) return;
+  shareLocalFailure = false;
   const action = ++shareAction; ++shareRequest;
   shareBusy = true; shareStartPending = true; renderShare();
   void invoke<ShareState>("share_start", { projectId, instanceId, consent: true, startGuard }).then(result => {
@@ -1194,7 +1205,7 @@ function startShare(origin: string) {
     shareBusy = false; shareStartPending = false;
     if (shareState === initialState || shareState.status === "off" || (shareState.status === "starting" && result.status !== "off" && result.generation === shareState.generation)) shareState = result;
     renderShare();
-  }).catch(() => { if (action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId) { shareBusy = false; shareStartPending = false; shareState = { status: "failed", origin, generation: 0, reason: "" }; renderShare(); } });
+  }).catch(error => { if (action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId) { shareBusy = false; shareStartPending = false; shareLocalFailure = true; shareState = { status: "failed", origin, generation: 0, reason: shareFailureReason(error) }; renderShare(); } });
   const probe = () => { if (!shareStartPending || action !== shareAction || context !== shareContext || selectedProject !== projectId || selectedInstance !== instanceId) return; void invoke<ShareState>("share_status", { projectId, instanceId }).then(view => {
     if (!shareStartPending || action !== shareAction || context !== shareContext || selectedProject !== projectId || selectedInstance !== instanceId || view.status !== "starting" || shareState !== initialState || (initialState.status === "failed" && view.generation <= initialState.generation)) return;
     shareState = view; shareBusy = false; renderShare();
@@ -1206,6 +1217,9 @@ const safeShareUrl = (value: string) => {
   catch { return undefined; }
 };
 function renderShare() {
+  ++shareCopyWrite;
+  if (shareCopyTimer) clearTimeout(shareCopyTimer);
+  shareCopyTimer = undefined;
   const state = shareState;
   sharePanel.replaceChildren();
   const card = document.createElement("div"); card.className = "share-card";
@@ -1228,7 +1242,7 @@ function renderShare() {
     const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "button button-secondary share-action"; cancel.textContent = "Cancel"; cancel.disabled = shareBusy;
     cancel.onclick = () => {
       const projectId = selectedProject, instanceId = selectedInstance, context = shareContext, generation = state.generation;
-      if (!projectId || !instanceId || shareBusy || shareState !== state) return; const action = ++shareAction; ++shareRequest; shareBusy = true; shareStartPending = false; renderShare();
+      if (!projectId || !instanceId || shareBusy || shareState !== state) return; shareLocalFailure = false; const action = ++shareAction; ++shareRequest; shareBusy = true; shareStartPending = false; renderShare();
       void invoke<ShareState>("share_stop", { projectId, instanceId, expectedGeneration: generation }).then(result => {
         if (action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId) { shareBusy = false; shareState = result; renderShare(); }
       }).catch(() => { if (action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId) { shareBusy = false; shareState = { status: "failed", origin: state.origin, generation, reason: "" }; renderShare(); } });
@@ -1237,35 +1251,73 @@ function renderShare() {
   } else if (state.status === "live") {
     const url = safeShareUrl(state.url);
     if (url) {
+      const copyKey = shareCopyKey(state);
       const row = document.createElement("div"); row.className = "share-action-row share-live-row";
       const field = document.createElement("input"); field.readOnly = true; field.value = url; field.setAttribute("aria-label", "Public share link");
       const stop = document.createElement("button"); stop.type = "button"; stop.className = "button button-secondary share-stop"; stop.textContent = "Stop sharing"; stop.disabled = shareBusy;
-      const copy = document.createElement("button"); copy.type = "button"; copy.className = "button button-primary share-copy"; copy.textContent = "Copy link"; copy.disabled = shareBusy;
-      copy.onclick = async () => { if (shareState !== state || !safeShareUrl(state.url)) return; try { await navigator.clipboard.writeText(url); } catch { const message = document.querySelector<HTMLElement>("#share-copy-error")!; message.hidden = false; } };
+      const copy = document.createElement("button"); copy.type = "button"; copy.className = "button button-primary share-copy"; copy.disabled = shareBusy;
+      const setCopyLabel = (copied: boolean) => {
+        copy.replaceChildren();
+        if (copied) {
+          const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg"); icon.setAttribute("viewBox", "0 0 16 16"); icon.setAttribute("width", "16"); icon.setAttribute("height", "16"); icon.setAttribute("aria-hidden", "true");
+          const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); path.setAttribute("d", "m3 8 3 3 7-7"); path.setAttribute("fill", "none"); path.setAttribute("stroke", "currentColor"); path.setAttribute("stroke-width", "2"); path.setAttribute("stroke-linecap", "round"); path.setAttribute("stroke-linejoin", "round"); icon.append(path);
+          copy.append(icon, document.createTextNode("Copied")); copy.setAttribute("aria-label", "Copied");
+        } else { copy.textContent = "Copy link"; copy.removeAttribute("aria-label"); }
+      };
+      setCopyLabel(false);
+      copy.onclick = async () => {
+        if (shareState.status !== "live" || shareCopyKey(shareState) !== copyKey || !safeShareUrl(shareState.url)) return;
+        const write = ++shareCopyWrite;
+        if (shareCopyTimer) clearTimeout(shareCopyTimer);
+        shareCopyTimer = undefined;
+        setCopyLabel(false); copyError.hidden = true; copyStatus.textContent = "";
+        const action = shareAction, context = shareContext;
+        const current = () => write === shareCopyWrite && action === shareAction && context === shareContext && !shareBusy && copy.isConnected && shareState.status === "live" && shareCopyKey(shareState) === copyKey;
+        try {
+          await navigator.clipboard.writeText(url);
+          if (!current()) return;
+          setCopyLabel(true); copyStatus.textContent = "Link copied.";
+          shareCopyTimer = setTimeout(() => {
+            if (!current()) return;
+            setCopyLabel(false); copyStatus.textContent = ""; shareCopyTimer = undefined;
+          }, 2000);
+        } catch {
+          if (!current()) return;
+          copyError.hidden = false;
+        }
+      };
       stop.onclick = () => {
-        const projectId = selectedProject, instanceId = selectedInstance, context = shareContext;
-        if (!projectId || !instanceId || shareBusy || shareState !== state) return; ++shareAction; ++shareRequest; shareBusy = true; renderShare();
+      const projectId = selectedProject, instanceId = selectedInstance, context = shareContext;
+        if (!projectId || !instanceId || shareBusy || shareState !== state) return; shareLocalFailure = false; ++shareAction; ++shareRequest; shareBusy = true; renderShare();
         void invoke<ShareState>("share_stop", { projectId, instanceId, expectedGeneration: state.generation }).then(result => {
           if (context === shareContext && selectedProject === projectId && selectedInstance === instanceId) { shareBusy = false; shareState = result; renderShare(); }
         }).catch(() => { if (context === shareContext) { shareBusy = false; shareState = { status: "failed", origin: state.origin, generation: state.generation, reason: "" }; renderShare(); } });
       };
       row.append(field, stop, copy); card.append(row);
       const copyError = text("p", "Could not copy the link. Try again.", "share-error"); copyError.id = "share-copy-error"; copyError.hidden = true; copyError.setAttribute("role", "alert"); card.append(copyError);
+      const copyStatus = text("span", "", "visually-hidden"); copyStatus.setAttribute("role", "status"); copyStatus.setAttribute("aria-live", "polite"); card.append(copyStatus);
     } else card.append(text("p", "The share link is unavailable.", "share-error"));
   } else {
-    card.append(text("p", state.reason === "share_provider_rate_limited"
+    const failure = state.reason === "share_provider_rate_limited"
       ? "The sharing provider is limiting requests. Wait a few minutes before trying again. Your build is still running."
-      : "Sharing couldn’t start. Your build is still running.", "share-error"));
+      : state.reason === "share_invalid_endpoint" ? "Couldn’t verify the public link. Try again to request a new link."
+      : state.reason === "share_unavailable" ? "Sharing is unavailable right now. Try again later."
+      : state.reason === "share_not_running" ? "Start the instance before sharing."
+      : state.reason === "share_origin_unavailable" ? "A supported web build must expose a local HTTP URL before sharing."
+      : "Sharing couldn’t start. Your build is still running.";
+    card.append(text("p", failure, "share-error"));
     const retry = document.createElement("button"); retry.type = "button"; retry.className = "button button-primary share-start"; retry.textContent = "Try again"; retry.disabled = !state.origin || shareBusy || shareStartPending;
     retry.onclick = async () => {
       const projectId = selectedProject, instanceId = selectedInstance, context = shareContext, action = shareAction;
       if (!projectId || !instanceId || !state.origin || shareBusy) return;
+      shareLocalFailure = false;
       if (shareGuard) { startShare(state.origin); return; }
       try {
         const view = await invoke<ShareState & { startGuard?: string }>("share_status", { projectId, instanceId });
         if (action !== shareAction || context !== shareContext || selectedProject !== projectId || selectedInstance !== instanceId || shareState !== state || shareBusy) return;
         shareGuard = view.startGuard ?? undefined;
-        if (shareGuard) startShare(state.origin);
+        if (shareGuard) { shareLocalFailure = false; startShare(state.origin); }
+        else shareLocalFailure = true;
       } catch { /* keep the sanitized failure state */ }
     };
     card.append(retry);
@@ -1280,9 +1332,18 @@ async function refreshShare() {
   try {
     const view = await invoke<ShareState & { startGuard?: string }>("share_status", { projectId, instanceId });
     if (request !== shareRequest || action !== shareAction || context !== shareContext || selectedProject !== projectId || selectedInstance !== instanceId || (shareBusy && !shareStartPending)) return;
+    if (shareLocalFailure && shareState.status === "failed" && view.status === "off") {
+      shareGuard = view.startGuard ?? undefined;
+      const origin = view.origin ?? "";
+      if (origin !== shareState.origin) { shareState = { ...shareState, origin }; renderShare(); }
+      return;
+    }
+    shareLocalFailure = false;
     if ((shareStartPending && (view.status === "off" || (shareState.status === "failed" && (view.status !== "starting" || view.generation <= shareState.generation)) || (shareState.status === "starting" && view.generation < shareState.generation))) || (shareState.status === "live" && view.status === "starting" && shareState.generation === view.generation)) return;
-    shareState = view; shareGuard = view.startGuard ?? undefined; if (shareStartPending && view.status === "starting") shareBusy = false; renderShare();
-  } catch { if (request === shareRequest && action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId && !shareBusy && shareState.status !== "starting") { shareState = { status: "failed", origin: "", generation: 0, reason: "" }; shareGuard = undefined; renderShare(); } }
+    const unchangedLive = shareState.status === "live" && view.status === "live" && shareState.origin === view.origin && shareState.generation === view.generation && shareState.url === view.url;
+    shareState = view; shareGuard = view.startGuard ?? undefined; if (shareStartPending && view.status === "starting") shareBusy = false;
+    if (!unchangedLive) renderShare();
+  } catch { if (request === shareRequest && action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId && !shareBusy && shareState.status !== "starting" && !shareLocalFailure) { shareState = { status: "failed", origin: "", generation: 0, reason: "" }; shareGuard = undefined; renderShare(); } }
 }
 let detailExampleGeneration = 0;
 let detailExampleFor: string | undefined;
@@ -1361,7 +1422,7 @@ async function refreshLogs() {
 function selectInstance(id: string) {
   if (id === selectedInstance && settings) return;
   if (settingsDirty() || environmentDirty() || environmentBusy) { guardDraft(() => selectInstance(id)); return; }
-  if (id !== selectedInstance) { ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; shareState = { status: "off", origin: null }; shareGuard = undefined; sharePanel.hidden = true; ++detailExampleGeneration; detailExampleFor = undefined; renderEnvironmentExample([], false); ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs"); ++settingsGeneration; settingsPanel.hidden = true; settings = undefined; }
+  if (id !== selectedInstance) { ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; shareLocalFailure = false; shareState = { status: "off", origin: null }; shareGuard = undefined; sharePanel.hidden = true; ++detailExampleGeneration; detailExampleFor = undefined; renderEnvironmentExample([], false); ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs"); ++settingsGeneration; settingsPanel.hidden = true; settings = undefined; }
   selectedInstance = id; ++logGeneration; logSnapshot = ""; logOpen.disabled = true; logOutput.replaceChildren(); clearLogError();
   if (selectedProject) void loadDetailExample(selectedProject, id);
   const projectId = selectedProject, generation = ++settingsGeneration;
@@ -1398,7 +1459,7 @@ async function showDetail(id: string, opener?: string) {
     detailOpener = opener;
     ++detailExampleGeneration;
     ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
-    ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; shareState = { status: "off", origin: null }; shareGuard = undefined; sharePanel.hidden = true;
+    ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; shareLocalFailure = false; shareState = { status: "off", origin: null }; shareGuard = undefined; sharePanel.hidden = true;
     ++detailGeneration; ++logGeneration; ++settingsGeneration; logSnapshot = ""; logOpen.disabled = true; detail = undefined; selectedInstance = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; logOutput.replaceChildren(); clearLogError();
     document.querySelector<HTMLElement>("#inspector")!.hidden = true;
     projectsOnly.hidden = summary.hidden = true; detailPage.hidden = false; page.classList.add("is-detail");
@@ -1435,7 +1496,7 @@ function leaveDetail() {
   if (settingsDirty() || environmentDirty() || environmentBusy) { guardDraft(leaveDetail); return; }
   ++detailExampleGeneration; detailExampleFor = undefined; renderEnvironmentExample([], false); ++selectionGeneration; clearEnvironment(); environmentPanel.hidden = true; setInspectorTab("logs");
   const projectId = selectedProject;
-  ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; sharePanel.hidden = true;
+  ++shareContext; ++shareRequest; ++shareAction; shareBusy = false; shareStartPending = false; shareLocalFailure = false; sharePanel.hidden = true;
   ++detailGeneration; ++logGeneration; ++settingsGeneration; selectedProject = undefined; selectedInstance = undefined; detail = undefined; settings = undefined; settingsPanel.hidden = true; settingsError.hidden = true; logPanel.hidden = true; document.querySelector<HTMLElement>("#inspector")!.hidden = true;
   detailPage.hidden = true; projectsOnly.hidden = summary.hidden = false; page.classList.remove("is-detail");
   renderTopbar();
