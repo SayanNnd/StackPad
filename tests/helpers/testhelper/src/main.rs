@@ -967,6 +967,33 @@ fn main() {
         process::exit(code);
     }
     match args.as_slice() {
+        [_, command, pid] if command == "send-ctrl-c" => {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn AttachConsole(process_id: u32) -> i32;
+                fn GenerateConsoleCtrlEvent(event: u32, process_group_id: u32) -> i32;
+                fn SetConsoleCtrlHandler(handler: *mut std::ffi::c_void, add: i32) -> i32;
+            }
+
+            let Ok(pid) = pid.parse::<u32>() else {
+                process::exit(2);
+            };
+            // This helper starts detached, so attaching changes only its console membership.
+            // SAFETY: pid is supplied by the test for its owned private-console CLI process.
+            if unsafe { AttachConsole(pid) } == 0 {
+                process::exit(2);
+            }
+            // Ignore the broadcast in this sender; don't restore it before exiting, avoiding a
+            // window where the sender could itself terminate from the Ctrl+C it just sent.
+            // SAFETY: a null handler with add=1 installs the documented ignore handler.
+            if unsafe { SetConsoleCtrlHandler(std::ptr::null_mut(), 1) } == 0 {
+                process::exit(2);
+            }
+            // SAFETY: event targets all processes attached to the private console just joined.
+            if unsafe { GenerateConsoleCtrlEvent(0, 0) } == 0 {
+                process::exit(2);
+            }
+        }
         [_, command, ..] if command == "package-command" => {
             process::exit(package_command(&args));
         }

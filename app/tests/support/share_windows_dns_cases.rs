@@ -63,16 +63,37 @@ fn wire_both_name_not_found_are_retryable_without_local_probe() {
 }
 
 #[test]
-fn wire_mixed_nxdomain_errors_and_empty_answers_are_terminal() {
+fn wire_mixed_nxdomain_and_global_answers_are_retryable_after_local_probe() {
+    for public_v4 in [true, false] {
+        let outcomes = || {
+            if public_v4 {
+                (
+                    Ok(WireOutcome::Addresses(vec![PUBLIC_V4])),
+                    Ok(WireOutcome::NameNotFound),
+                )
+            } else {
+                (
+                    Ok(WireOutcome::NameNotFound),
+                    Ok(WireOutcome::Addresses(vec![PUBLIC_V6])),
+                )
+            }
+        };
+        let (result, queries, enumerated) = wire_resolve(outcomes().0, outcomes().1, vec![]);
+        assert_eq!(result, Ok(LookupProof::NameNotFound));
+        assert_eq!(queries, [DNS_TYPE_A, DNS_TYPE_AAAA]);
+        assert!(enumerated, "local interfaces were not checked");
+
+        assert_eq!(
+            wire_resolve(outcomes().0, outcomes().1, vec![PUBLIC_V4, PUBLIC_V6]).0,
+            Err(TunnelFailure::InvalidEndpoint),
+            "local address collision was accepted"
+        );
+    }
+}
+
+#[test]
+fn wire_mixed_nxdomain_with_invalid_answers_errors_and_empty_answers_is_terminal() {
     for (v4, v6) in [
-        (
-            Ok(WireOutcome::Addresses(vec![PUBLIC_V4])),
-            Ok(WireOutcome::NameNotFound),
-        ),
-        (
-            Ok(WireOutcome::NameNotFound),
-            Ok(WireOutcome::Addresses(vec![PUBLIC_V6])),
-        ),
         (
             Ok(WireOutcome::NameNotFound),
             Err(TunnelFailure::StartupFailed),
@@ -92,6 +113,30 @@ fn wire_mixed_nxdomain_errors_and_empty_answers_are_terminal() {
         (
             Ok(WireOutcome::Addresses(vec![PUBLIC_V4])),
             Ok(WireOutcome::Addresses(vec![PRIVATE_V6])),
+        ),
+        (
+            Ok(WireOutcome::Addresses(vec![PRIVATE_V4])),
+            Ok(WireOutcome::NameNotFound),
+        ),
+        (
+            Ok(WireOutcome::NameNotFound),
+            Ok(WireOutcome::Addresses(vec![PRIVATE_V6])),
+        ),
+        (
+            Ok(WireOutcome::Addresses(vec![PUBLIC_V6])),
+            Ok(WireOutcome::NameNotFound),
+        ),
+        (
+            Ok(WireOutcome::NameNotFound),
+            Ok(WireOutcome::Addresses(vec![PUBLIC_V4])),
+        ),
+        (
+            Ok(WireOutcome::Addresses(vec![])),
+            Ok(WireOutcome::NameNotFound),
+        ),
+        (
+            Ok(WireOutcome::NameNotFound),
+            Ok(WireOutcome::Addresses(vec![])),
         ),
     ] {
         assert_eq!(

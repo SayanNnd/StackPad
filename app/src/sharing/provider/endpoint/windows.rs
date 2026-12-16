@@ -72,11 +72,17 @@ pub(super) fn resolve_wire_with(
     let rooted_host = format!("{host}.");
     let ipv4 = query(&rooted_host, DNS_TYPE_A, QUERY_FLAGS);
     let ipv6 = query(&rooted_host, DNS_TYPE_AAAA, QUERY_FLAGS);
-    let (ipv4, ipv6) = match (ipv4, ipv6) {
+    let (ipv4, ipv6, mixed_nxdomain) = match (ipv4, ipv6) {
         (Ok(WireOutcome::NameNotFound), Ok(WireOutcome::NameNotFound)) => {
             return Ok(super::super::lookup::LookupProof::NameNotFound);
         }
-        (Ok(WireOutcome::Addresses(ipv4)), Ok(WireOutcome::Addresses(ipv6))) => (ipv4, ipv6),
+        (Ok(WireOutcome::Addresses(ipv4)), Ok(WireOutcome::Addresses(ipv6))) => (ipv4, ipv6, false),
+        (Ok(WireOutcome::NameNotFound), Ok(WireOutcome::Addresses(ipv6))) if !ipv6.is_empty() => {
+            (Vec::new(), ipv6, true)
+        }
+        (Ok(WireOutcome::Addresses(ipv4)), Ok(WireOutcome::NameNotFound)) if !ipv4.is_empty() => {
+            (ipv4, Vec::new(), true)
+        }
         _ => return Err(TunnelFailure::InvalidEndpoint),
     };
     if ipv4.iter().any(|address| !address.is_ipv4())
@@ -94,7 +100,11 @@ pub(super) fn resolve_wire_with(
     {
         return Err(TunnelFailure::InvalidEndpoint);
     }
-    Ok(super::super::lookup::LookupProof::Verified)
+    Ok(if mixed_nxdomain {
+        super::super::lookup::LookupProof::NameNotFound
+    } else {
+        super::super::lookup::LookupProof::Verified
+    })
 }
 
 struct DnsRecords(*mut DNS_RECORDA);

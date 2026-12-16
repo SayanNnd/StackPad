@@ -473,22 +473,13 @@ fn run_project_ctrl_c_stops_every_owned_instance() {
 
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CTRL_C_EVENT: u32 = 0;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0;
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetWindowThreadProcessId(window: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetConsoleWindow() -> *mut std::ffi::c_void;
-        fn FreeConsole() -> i32;
-        fn AttachConsole(process_id: u32) -> i32;
-        fn GenerateConsoleCtrlEvent(event: u32, process_group_id: u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut std::ffi::c_void;
         fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
@@ -549,34 +540,35 @@ fn run_project_ctrl_c_stops_every_owned_instance() {
         .expect("spawn private-console run-project");
     let pids = wait_for_workers(&root, &mut child);
 
-    let mut original_console_pid = 0;
-    // SAFETY: obtains the PID owning this test process's current console window.
-    let original_window = unsafe { GetConsoleWindow() };
-    if !original_window.is_null() {
-        // SAFETY: output pointer is valid for the call.
-        unsafe { GetWindowThreadProcessId(original_window, &mut original_console_pid) };
-    }
-    // SAFETY: detach only this test process, then attach to the test-owned CLI console.
-    let detached = unsafe { FreeConsole() } != 0;
-    // SAFETY: CLI owns a private console created for this test.
-    let attached = unsafe { AttachConsole(child.id()) } != 0;
-    if !attached {
+    let signal = Command::new(helper())
+        .arg("send-ctrl-c")
+        .arg(child.id().to_string())
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|mut sender| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(status) = sender.try_wait()? {
+                    return Ok(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = sender.kill();
+                    let _ = sender.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Ctrl+C sender timed out",
+                    ));
+                }
+                std::thread::yield_now();
+            }
+        });
+    if !matches!(signal, Ok(status) if status.success()) {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("attach to private run-project console");
-    }
-    // SAFETY: CTRL_C_EVENT is broadcast only on this private console.
-    let signaled = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } != 0;
-    // SAFETY: detach from the private console after dispatching the event.
-    unsafe { FreeConsole() };
-    if detached && original_console_pid != 0 {
-        // SAFETY: restore this test process's original console.
-        unsafe { AttachConsole(original_console_pid) };
-    }
-    if !signaled {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("send Ctrl+C to private run-project console");
+        panic!("detached helper failed to send Ctrl+C to private run-project console: {signal:?}");
     }
 
     let status = wait_cli(&mut child);
