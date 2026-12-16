@@ -7,15 +7,7 @@ fn cli() -> Command {
 }
 
 fn helper() -> std::path::PathBuf {
-    let path = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
-    assert!(path.is_file(), "build stackpad-testhelper before this test");
-    path
+    testhelper_path::resolve()
 }
 
 fn run(args: &[&str]) -> Output {
@@ -92,3 +84,5 @@ fn run_without_command_prints_usage_and_exits_two() {
             .contains("Usage: stackpad-cli run <command> [args...]")
     );
 }
+#[path = "../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;

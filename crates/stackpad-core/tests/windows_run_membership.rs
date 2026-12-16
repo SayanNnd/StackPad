@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg(windows)]
+#[path = "../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
 
 use std::{
     collections::BTreeMap,
@@ -25,13 +27,7 @@ impl Drop for TempTree {
 }
 
 fn helper_exe() -> std::path::PathBuf {
-    std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe")
+    crate::testhelper_path::resolve()
 }
 
 fn instance(id: InstanceId, helper: &std::path::Path, cwd: &std::path::Path) -> Instance {

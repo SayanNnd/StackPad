@@ -30,15 +30,7 @@ impl Drop for TempDir {
 }
 
 fn helper() -> PathBuf {
-    let path = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
-    assert!(path.is_file(), "build stackpad-testhelper before this test");
-    path
+    testhelper_path::resolve()
 }
 
 fn project(root: &Path, relative: &str, code: i32) -> PathBuf {
@@ -598,3 +590,5 @@ fn run_project_ctrl_c_stops_every_owned_instance() {
         std::thread::yield_now();
     }
 }
+#[path = "../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;

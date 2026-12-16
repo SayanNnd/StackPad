@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg(windows)]
+#[path = "../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
 
 use std::{
     collections::BTreeMap,
@@ -48,13 +50,7 @@ impl Drop for TestDirectory {
 }
 
 fn helper_exe() -> PathBuf {
-    let exe = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let exe = crate::testhelper_path::resolve();
     assert!(exe.is_file(), "build stackpad-testhelper before this test");
     exe
 }

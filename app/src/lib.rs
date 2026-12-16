@@ -30,6 +30,9 @@ use std::{
 
 mod github_clone;
 mod sharing;
+#[cfg(all(test, windows))]
+#[path = "../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
 #[doc(hidden)]
 pub use github_clone::CloneCommitGate;
 pub use github_clone::{

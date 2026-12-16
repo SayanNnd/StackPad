@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg(windows)]
+#[path = "../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, mpsc};
@@ -46,13 +48,7 @@ fn wait_for_file(path: &std::path::Path, message: &str) {
 }
 
 fn helper_exe() -> std::path::PathBuf {
-    std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe")
+    crate::testhelper_path::resolve()
 }
 
 #[test]
@@ -861,13 +857,7 @@ fn windows_backend_launches_with_cwd_environment_redirected_pipes_and_job_assign
         },
     };
 
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1001,13 +991,7 @@ fn windows_backend_launches_with_cwd_environment_redirected_pipes_and_job_assign
 fn windows_backend_streams_crlf_lf_and_final_partial_lines_per_stream() {
     use std::time::Duration;
 
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1094,13 +1078,7 @@ fn dropping_active_run_token_stops_process_and_drains_events() {
         }
     }
 
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1168,13 +1146,7 @@ fn dropping_active_run_token_stops_process_and_drains_events() {
 
 #[test]
 fn natural_exit_reports_exit_code_and_cause() {
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1250,13 +1222,7 @@ fn force_stop_terminates_grandchild_and_reports_requested_exit() {
         }
     }
 
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1593,13 +1559,7 @@ fn explicit_cmd_name_resolves_and_preserves_arguments_with_spaces() {
 
 #[test]
 fn empty_path_entry_searches_working_directory() {
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1678,13 +1638,7 @@ fn empty_path_entry_searches_working_directory() {
 
 #[test]
 fn cmd_argument_with_parentheses_is_rejected_before_launch() {
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"
@@ -1743,13 +1697,7 @@ fn cmd_argument_with_parentheses_is_rejected_before_launch() {
 
 #[cfg(windows)]
 fn assert_cmd_launcher(executable: &str) {
-    let helper = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let helper = crate::testhelper_path::resolve();
     assert!(
         helper.is_file(),
         "build stackpad-testhelper before this test"

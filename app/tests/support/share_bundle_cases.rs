@@ -81,13 +81,7 @@ fn launch_path_uses_true_nt_object_root() {
 
 #[cfg(windows)]
 fn copy_verified_test_helper(resources: &Path) -> (super::BundledHelper, PathBuf) {
-    let source = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let source = crate::testhelper_path::resolve();
     let path = tunnel_dir(resources).join("cloudflared.exe");
     let length = fs::copy(source, &path).expect("copy Cargo-built stackpad-testhelper");
     let mut file = fs::File::open(&path).expect("open copied helper to compute the test pin");

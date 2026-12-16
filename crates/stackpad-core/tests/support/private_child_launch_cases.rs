@@ -1,3 +1,6 @@
+#[path = "../../../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
+
 use super::{
     LaunchHooks, ProcessError, STOP_TIMEOUT, launch_private_windows_child,
     launch_private_windows_child_with_carrier_hook, terminate_suspended,
@@ -33,13 +36,7 @@ use windows_sys::Win32::{
 };
 
 fn helper_exe() -> PathBuf {
-    let exe = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let exe = testhelper_path::resolve();
     assert!(exe.is_file(), "build stackpad-testhelper before this test");
     exe
 }

@@ -1882,6 +1882,13 @@ fn last_launch_error() -> ProcessError {
 
 #[cfg(test)]
 mod tests {
+    mod testhelper_path {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/helpers/testhelper_path.rs"
+        ));
+    }
+
     use super::*;
     use std::{
         collections::BTreeMap,
@@ -1946,13 +1953,7 @@ mod tests {
 
     #[test]
     fn assignment_failure_terminates_suspended_child() {
-        let helper = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("profile directory")
-            .join("stackpad-testhelper.exe");
+        let helper = testhelper_path::resolve();
         assert!(
             helper.is_file(),
             "build stackpad-testhelper before this test"
@@ -2034,13 +2035,7 @@ mod tests {
 
     #[test]
     fn completion_monitor_stops_on_permanent_job_accounting_failure() {
-        let helper = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("profile directory")
-            .join("stackpad-testhelper.exe");
+        let helper = testhelper_path::resolve();
         assert!(
             helper.is_file(),
             "build stackpad-testhelper before this test"
@@ -2086,13 +2081,7 @@ mod tests {
         let backend = WindowsBackend {
             runs: Arc::new(Mutex::new(HashMap::new())),
         };
-        let helper = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("stackpad-testhelper.exe");
+        let helper = testhelper_path::resolve();
         assert!(
             helper.is_file(),
             "build stackpad-testhelper before this test"
@@ -2125,13 +2114,7 @@ mod tests {
 
     #[test]
     fn stop_all_attempts_every_run_outside_registry_lock_and_returns_first_error() {
-        let helper = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("profile directory")
-            .join("stackpad-testhelper.exe");
+        let helper = testhelper_path::resolve();
         assert!(
             helper.is_file(),
             "build stackpad-testhelper before this test"
@@ -2220,13 +2203,7 @@ mod tests {
 
     #[test]
     fn stopping_already_exited_run_preserves_unrequested_exit_cause() {
-        let helper = std::env::current_exe()
-            .expect("test executable path")
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("profile directory")
-            .join("stackpad-testhelper.exe");
+        let helper = testhelper_path::resolve();
         assert!(
             helper.is_file(),
             "build stackpad-testhelper before this test"

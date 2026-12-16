@@ -70,13 +70,7 @@ impl Fixture {
     }
 
     fn install_helper(&self) -> [u8; 32] {
-        let exe = std::env::current_exe().unwrap();
-        let helper = exe
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("stackpad-testhelper.exe");
+        let helper = crate::testhelper_path::resolve();
         let bundled = self.resources.join("tunnel").join("cloudflared.exe");
         fs::copy(helper, &bundled).expect("copy Cargo-built stackpad-testhelper");
         test_helper_digest(&bundled)

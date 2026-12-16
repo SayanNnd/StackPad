@@ -210,12 +210,7 @@ mod native {
     }
 
     fn native_cmd_child_origin_forwards_and_rebound_foreign_socket_gets_no_bytes(family: &str) {
-        let helper = env::current_exe()
-            .expect("test executable")
-            .parent()
-            .and_then(|deps| deps.parent())
-            .expect("Cargo profile directory")
-            .join("stackpad-testhelper.exe");
+        let helper = crate::testhelper_path::resolve();
         assert!(helper.is_file(), "build stackpad-testhelper before testing");
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)

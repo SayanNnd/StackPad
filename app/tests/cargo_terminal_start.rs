@@ -1,4 +1,6 @@
 #![cfg(windows)]
+#[path = "../../tests/helpers/testhelper_path.rs"]
+mod testhelper_path;
 
 use std::{
     fs,
@@ -48,13 +50,7 @@ impl Drop for RunGuard {
 }
 
 fn helper() -> PathBuf {
-    let path = std::env::current_exe()
-        .expect("test executable path")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("stackpad-testhelper.exe");
+    let path = crate::testhelper_path::resolve();
     assert!(path.is_file(), "build stackpad-testhelper before this test");
     path
 }
