@@ -216,8 +216,10 @@ mod native {
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
-        let root =
-            env::temp_dir().join(format!("stackpad origin relay {}-{unique}", process::id()));
+        let root = env::temp_dir().join(format!(
+            "stackpad origin relay {}-{family}-{unique}",
+            process::id()
+        ));
         fs::create_dir(&root).expect("create relay test scratch directory");
         let scratch = Scratch(root);
         let launcher = scratch.0.join("run origin.cmd");

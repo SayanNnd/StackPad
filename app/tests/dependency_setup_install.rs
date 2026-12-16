@@ -378,11 +378,12 @@ fn shutdown_cancels_active_install_and_does_not_start_next_step_or_save() {
     let install_state = state.clone();
     let install = std::thread::spawn(move || install_state.dependency_setup_install(&draft, &plan));
 
+    let started = started_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
     assert_eq!(
-        started_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap(),
-        root.join("good").display().to_string()
+        fs::canonicalize(started).unwrap(),
+        fs::canonicalize(root.join("good")).unwrap()
     );
     let idle_shutdown = state.shutdown_if_idle().unwrap();
     if !idle_shutdown {

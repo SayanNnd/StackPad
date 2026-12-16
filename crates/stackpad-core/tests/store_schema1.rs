@@ -1,14 +1,23 @@
 use stackpad_core::model::{Command, DetectedStack, Instance, InstanceId, Project, ProjectId};
 use stackpad_core::store::ProjectStore;
-use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+
+static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempFile(PathBuf);
 
 impl TempFile {
     fn new() -> Self {
         Self(std::env::temp_dir().join(format!(
-            "stackpad-r7-{}-{}.json",
+            "stackpad-r7-{}-{}-{}.json",
             std::process::id(),
+            TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()

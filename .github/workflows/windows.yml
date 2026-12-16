@@ -23,6 +23,9 @@ jobs:
           cache-dependency-path: app/package-lock.json
 
       - name: Verify Rust workspace
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cargo fmt --all -- --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -626,19 +626,6 @@ fn package_command_hold_reports_pid_and_waits_for_marker_removal() {
     });
 
     let pid_path = frontend.join("worker.pid");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !pid_path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "worker PID marker was not created"
-        );
-        thread::yield_now();
-    }
-    let pid = std::fs::read_to_string(pid_path)
-        .expect("read worker PID")
-        .parse::<u32>()
-        .expect("parse worker PID");
-    assert_eq!(pid, child.0.id());
     let stdout_lines: Vec<String> = [
         "draft=frontend cwd=frontend",
         "frontend package stdout",
@@ -656,6 +643,11 @@ fn package_command_hold_reports_pid_and_waits_for_marker_removal() {
         expected.to_owned()
     })
     .collect();
+    let pid = std::fs::read_to_string(pid_path)
+        .expect("read worker PID")
+        .parse::<u32>()
+        .expect("parse worker PID");
+    assert_eq!(pid, child.0.id());
     assert!(
         child.0.try_wait().expect("poll helper status").is_none(),
         "helper exited while hold marker exists"
