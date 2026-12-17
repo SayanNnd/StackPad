@@ -1,0 +1,7 @@
+# Share running builds — Phase 12.5 review
+
+The Windows portable preview shared a compiled disposable Next.js site through the opt-in Tunnelmole provider. Edge loaded the page and JavaScript and rendered the same-origin API response with no browser errors. Sharing remained Live past the 15-second startup deadline. **Stop sharing** removed the link; the public API returned 404 while localhost kept returning 200. Test-owned processes, sockets, listeners and windows were cleaned up. The bundled Cloudflare helper remains the default.
+
+Regression tests reproduced both defects before the fixes: an established tunnel expired at its startup deadline, and a same-link refresh made the visible Stop button silently ignore clicks. Independent review approved both fixes. Verification passed: 617 locked Rust tests in a serial run after timing-sensitive parallel failures, formatting, strict Clippy, Rust 1.90, 95 Edge UI tests and 15 bundled-helper staging assertions. The native normal and minimum windows fit the disclosure and fixed-width action; all ten Share states in OpenPencil contain the matching notice.
+
+The maintainer confirmed sharing worked in their own test and closed the phase. The recorded visitor browser used the same network as the host. Access and revocation from a separate network are still unverified. Expo web was not exercised; native Expo Go phone sharing is a separate post-MVP item. The disposable Next.js development server returned 403 for a script in Edge; the successful run used a compiled build.

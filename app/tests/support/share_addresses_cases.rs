@@ -67,6 +67,17 @@ fn public_preview_url_accepts_one_provider_label() {
 }
 
 #[test]
+fn public_preview_url_accepts_one_tunnelmole_label() {
+    for input in [
+        "https://preview.tunnelmole.net",
+        "https://preview.tunnelmole.net/",
+        "https://a-1.tunnelmole.net",
+    ] {
+        assert_eq!(public_preview_url(input), Ok(input));
+    }
+}
+
+#[test]
 fn public_preview_url_rejects_invalid_urls() {
     for input in [
         "http://preview.trycloudflare.com",
@@ -86,6 +97,21 @@ fn public_preview_url_rejects_invalid_urls() {
         "https://preview.trycloudflare.com#x",
         " https://preview.trycloudflare.com",
         "https://preview.trycloudflare.com\n",
+        "http://preview.tunnelmole.net",
+        "https://tunnelmole.net",
+        "https://a.b.tunnelmole.net",
+        "https://preview.tunnelmole.net.evil.test",
+        "https://eviltunnelmole.net",
+        "https://-bad.tunnelmole.net",
+        "https://bad-.tunnelmole.net",
+        "https://UPPER.tunnelmole.net",
+        "https://user@preview.tunnelmole.net",
+        "https://preview.tunnelmole.net:443",
+        "https://preview.tunnelmole.net/path",
+        "https://preview.tunnelmole.net?x",
+        "https://preview.tunnelmole.net#x",
+        " https://preview.tunnelmole.net",
+        "https://preview.tunnelmole.net\n",
     ] {
         assert_eq!(
             public_preview_url(input),

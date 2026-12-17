@@ -408,6 +408,46 @@ test("Projects fits normal and minimum windows without document horizontal overf
   done();
 });
 
+test("Add project hides Detected setup until a local folder is detected", async t => {
+  const page = await openDesktop(t);
+  await openAdd(page);
+  const setup = page.locator("#detected-setup");
+  assert.equal(await setup.isVisible(), false, "empty Local folder screen should hide the entire Detected setup box");
+  assert.equal(await button(addScreen(page), "Open local HTML").isVisible(), true, "local HTML control remains available");
+  assert.equal(await button(addScreen(page), "Browse folder").isVisible(), true, "folder picker remains available");
+  await button(addScreen(page), "Browse folder").click();
+  await setup.getByRole("heading", { name: "Detected setup", exact: true }).waitFor();
+  assert.equal(await setup.isVisible(), true, "successful folder detection should show Detected setup");
+  assert.equal(await setup.locator(".setup-card").count(), 2, "detected instances should remain reviewable");
+  assert.equal(await saveProject(page).isVisible(), true, "save control remains available for the detected draft");
+});
+
+test("Add project keeps folder detection failure visible and retries successfully", async t => {
+  const page = await openDesktop(t, {
+    add_project_pick_folder: { sequence: [
+      { error: { code: "detection_failed" } },
+      { value: draft },
+    ] },
+  });
+  await openAdd(page);
+  const add = addScreen(page);
+  const setup = page.locator("#detected-setup");
+  const error = page.locator("#draft-error");
+
+  await button(add, "Browse folder").click();
+  await error.waitFor({ state: "visible" });
+  assert.equal(await error.textContent(), "Could not read project metadata. Check folder permissions and try again.");
+  assert.equal(await setup.isVisible(), false, "failed detection must not show Detected setup");
+  assert.equal(await button(add, "Browse folder").isEnabled(), true, "Browse folder remains available for retry");
+  assert.equal(await button(add, "Open local HTML").isEnabled(), true, "Open local HTML remains available after failure");
+
+  await button(add, "Browse folder").click();
+  await setup.getByRole("heading", { name: "Detected setup", exact: true }).waitFor();
+  assert.equal(await setup.isVisible(), true, "successful retry should show Detected setup");
+  assert.equal(await error.isVisible(), false, "successful retry should clear the detection error");
+  assert.equal((await calls(page, "add_project_pick_folder")).length, 2, "retry should invoke folder picking again");
+});
+
 const root = "C:\\dev\\orbit";
 const repository = "https://github.com/acme/orbit/tree/preview";
 const expoUrl = "exp://192.0.2.8:8081";
@@ -609,6 +649,7 @@ test("Share build Off explains public access and origin; named Start is one-clic
   });
   const pane = await openShare(page);
   assert.match(await pane.innerText(), /anyone with the link/i, "Off should explain public link access before Start");
+  assert.ok(await pane.getByText("Anyone with the link can access this build while sharing is on. The link may include your public IP address.", { exact: true }).isVisible(), "Off should disclose public link access and public IP exposure before Start");
   assert.ok(await pane.getByText(shareOrigin, { exact: true }).isVisible(), "Off should show the local origin");
   assert.deepEqual(await calls(page, "share_start"), [], "opening Share must not start a public tunnel");
 
@@ -623,6 +664,28 @@ test("Share build Off explains public access and origin; named Start is one-clic
   assert.deepEqual(await calls(page, "share_start"), [{
     projectId: "orbit", instanceId: "web", consent: true, startGuard: shareGuard,
   }], "only explicit consented Start may invoke the guarded start command");
+});
+
+test("Share Off panel ends at its action row with only normal bottom padding", async t => {
+  const page = await openDesktop(t, {
+    share_status: { value: { status: "off", origin: shareOrigin, startGuard: shareGuard } },
+  });
+  const pane = await openShare(page);
+  for (const [width, height] of [[1440, 900], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    const measurement = await pane.evaluate(panel => {
+      const panelRect = panel.getBoundingClientRect();
+      const contentRect = panel.querySelector(".share-action-row").getBoundingClientRect();
+      return {
+        gap: panelRect.bottom - contentRect.bottom,
+        padding: Number.parseFloat(getComputedStyle(panel).paddingBottom),
+      };
+    });
+    assert.ok(Math.abs(measurement.gap - measurement.padding) <= 1,
+      `${width}×${height}: panel should end after Share content with ${measurement.padding}px bottom padding, got ${measurement.gap}px`);
+    assert.equal(await button(pane, "Share build").evaluate(element => element.getBoundingClientRect().height), 36,
+      `${width}×${height}: Share build button keeps its fixed height`);
+  }
 });
 
 test("Share build Failed Try again starts the current guarded generation only on explicit activation", async t => {
@@ -962,6 +1025,39 @@ test("Share build Live stops its generation with one explicit action", async t =
   assert.deepEqual(await calls(page, "share_stop"), [{
     projectId: "orbit", instanceId: "web", expectedGeneration: generation,
   }], "Live Stop must carry the displayed generation in one click");
+});
+
+test("Share Live Stop still works after a same-link status refresh", async t => {
+  const generation = 74;
+  const page = await openDesktop(t, {
+    share_status: { sequence: [
+      { value: { status: "live", origin: shareOrigin, generation, url: shareUrl } },
+      { deferred: true },
+    ] },
+    share_stop: { value: { status: "off", origin: shareOrigin } },
+  });
+  const pane = await openShare(page);
+  const stop = button(pane, /^stop sharing$/i);
+  await stop.waitFor();
+  await stop.evaluate(element => { window.originalShareStop = element; });
+
+  await page.evaluate(() => window.projectsFixture.emit("stackpad://app-event", {}));
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 2);
+  await page.evaluate(({ origin, generation, url }) => window.projectsFixture.resolve("share_status", {
+    status: "live", origin, generation, url,
+  }, 1), { origin: shareOrigin, generation, url: shareUrl });
+  await page.waitForFunction(() => window.projectsFixture.requests.filter(({ command }) => command === "share_status").length === 2);
+  await pane.getByRole("textbox", { name: "Public share link" }).waitFor();
+  assert.equal(await page.evaluate(() => window.originalShareStop.isConnected), true,
+    "same-link status refresh must preserve the original Stop button node");
+  assert.equal(await page.evaluate(() => window.originalShareStop === document.querySelector("#share-panel button")), true,
+    "the original Stop button remains the active DOM control after refresh");
+
+  await page.evaluate(() => window.originalShareStop.click());
+  assert.deepEqual(await calls(page, "share_stop"), [{
+    projectId: "orbit", instanceId: "web", expectedGeneration: generation,
+  }], "the preserved Live Stop button must still issue its guarded request");
+  assert.equal((await calls(page, "share_status")).length, 2, "no extra status request may supersede the refresh");
 });
 
 test("Share build Live copies exact URL and announces success for two seconds", async t => {
@@ -1951,16 +2047,14 @@ test("App Settings drops the Detail breadcrumb when entered from Add instance", 
 });
 
 // 02 Add Project and Instance, 08 Clone from URL.
-test("Add entry separates source tabs from the folder card and fills the empty detected area", async t => {
+test("Add entry separates source tabs from the folder card and hides empty Detected setup", async t => {
   const page = await openDesktop(t);
   await openAdd(page);
   const add = addScreen(page);
   const layout = checkLayout();
   await layout.bounds("source tabs", add.getByRole("group", { name: "Add project source" }), { x: 272, y: 157, height: 36 });
   await layout.bounds("folder picker card", add.locator("#folder-card"), { x: 272, y: 216, width: 1140, height: 82 });
-  const placeholder = add.getByText(/choose a folder or clone a repository to detect/i);
-  layout.check(await placeholder.isVisible(), "no folder should show a dedicated detected setup placeholder");
-  if (await placeholder.isVisible()) await layout.bounds("detected setup instruction", placeholder, { x: 288, y: 376 }, 5);
+  layout.check(!await add.locator("#detected-setup").isVisible(), "no folder should hide Detected setup");
   layout.check(await saveProject(page).isDisabled(), "Save should be disabled before choosing a folder");
   await layout.bounds("disabled Save slot", saveProject(page), { y: 783, height: 36 }, 4);
   await screenshot(page, "add-entry");
@@ -2023,7 +2117,7 @@ for (const [outcome, response] of [
     }
 
     assert.ok(await add.getByRole("heading", { name: "Add project", exact: true }).isVisible());
-    assert.ok(await add.getByText(/choose a folder or clone a repository to detect/i).isVisible());
+    assert.equal(await add.locator("#detected-setup").isVisible(), false, "no folder should keep Detected setup hidden");
     assert.equal(await add.getByRole("article").count(), 0);
     assert.ok(await saveProject(page).isDisabled());
     assert.ok(await browse.isEnabled());

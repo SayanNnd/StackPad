@@ -20,7 +20,7 @@ pub(super) fn bundled_tunnel(
     resource_root: PathBuf,
     workspace_parent: PathBuf,
 ) -> impl TunnelBackend {
-    provider::BundledTunnelBackend::new(resource_root, workspace_parent)
+    provider::SelectedTunnelBackend::new(resource_root, workspace_parent)
 }
 
 pub(super) trait TunnelBackend: Send + Sync {
@@ -371,12 +371,20 @@ pub(crate) fn local_origin(raw: &str) -> Result<LocalOrigin, AddressError> {
 }
 
 pub(crate) fn public_preview_url(raw: &str) -> Result<&str, AddressError> {
+    preview_url_with_suffix(raw, &[".trycloudflare.com", ".tunnelmole.net"])
+}
+
+pub(super) fn quick_preview_url(raw: &str) -> Result<&str, AddressError> {
+    preview_url_with_suffix(raw, &[".trycloudflare.com"])
+}
+
+fn preview_url_with_suffix<'a>(raw: &'a str, suffixes: &[&str]) -> Result<&'a str, AddressError> {
     let host = raw
         .strip_prefix("https://")
         .ok_or(AddressError::PublicPreviewUrl)?
         .strip_suffix('/')
         .unwrap_or(raw.strip_prefix("https://").unwrap_or(""));
-    let Some(label) = host.strip_suffix(".trycloudflare.com") else {
+    let Some(label) = suffixes.iter().find_map(|suffix| host.strip_suffix(suffix)) else {
         return Err(AddressError::PublicPreviewUrl);
     };
     if label.is_empty()

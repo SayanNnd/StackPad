@@ -13,6 +13,8 @@ mod origin_probe;
 mod readiness;
 #[cfg(windows)]
 mod runtime;
+#[cfg(windows)]
+mod tunnelmole;
 
 // Official cloudflared v2026.12.0 Windows x64 executable.
 #[cfg(windows)]
@@ -25,6 +27,39 @@ const CLOUDFLARED_SHA256: [u8; 32] = [
 pub(in crate::sharing) struct BundledTunnelBackend {
     resource_root: PathBuf,
     workspace_parent: PathBuf,
+}
+
+#[cfg(windows)]
+pub(in crate::sharing) enum SelectedTunnelBackend {
+    Cloudflare(BundledTunnelBackend),
+    Tunnelmole(tunnelmole::TunnelmoleBackend),
+}
+
+#[cfg(windows)]
+impl SelectedTunnelBackend {
+    pub(in crate::sharing) fn new(resource_root: PathBuf, workspace_parent: PathBuf) -> Self {
+        if std::env::var_os("STACKPAD_SHARE_PROVIDER").as_deref()
+            == Some(std::ffi::OsStr::new("tunnelmole"))
+        {
+            Self::Tunnelmole(tunnelmole::TunnelmoleBackend)
+        } else {
+            Self::Cloudflare(BundledTunnelBackend::new(resource_root, workspace_parent))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl super::TunnelBackend for SelectedTunnelBackend {
+    fn start(
+        &self,
+        origin: super::LocalOrigin,
+        belongs: stackpad_core::process::RunProcessMembership,
+    ) -> Result<Box<dyn super::ActiveTunnel>, super::TunnelFailure> {
+        match self {
+            Self::Cloudflare(backend) => backend.start(origin, belongs),
+            Self::Tunnelmole(backend) => backend.start(origin, belongs),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

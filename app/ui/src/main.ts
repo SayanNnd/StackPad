@@ -1226,7 +1226,7 @@ function renderShare() {
   const badge = text("span", state.status === "off" ? "Not sharing" : state.status === "starting" ? "Starting" : state.status === "live" ? "Live" : "Could not start", `share-status${state.status === "starting" ? " share-status-starting" : ""}`); badge.setAttribute("role", "status");
   card.append(badge);
   card.append(text("h3", "Share this build"));
-  card.append(text("p", "Anyone with the link can access this build while sharing is on. Only share it with people you trust.", "share-notice"));
+  card.append(text("p", "Anyone with the link can access this build while sharing is on. The link may include your public IP address.", "share-notice"));
   if (state.status === "off") {
     if (state.origin) {
       card.append(text("p", "Local origin", "share-label"));
@@ -1341,7 +1341,7 @@ async function refreshShare() {
     shareLocalFailure = false;
     if ((shareStartPending && (view.status === "off" || (shareState.status === "failed" && (view.status !== "starting" || view.generation <= shareState.generation)) || (shareState.status === "starting" && view.generation < shareState.generation))) || (shareState.status === "live" && view.status === "starting" && shareState.generation === view.generation)) return;
     const unchangedLive = shareState.status === "live" && view.status === "live" && shareState.origin === view.origin && shareState.generation === view.generation && shareState.url === view.url;
-    shareState = view; shareGuard = view.startGuard ?? undefined; if (shareStartPending && view.status === "starting") shareBusy = false;
+    if (!unchangedLive) shareState = view; shareGuard = view.startGuard ?? undefined; if (shareStartPending && view.status === "starting") shareBusy = false;
     if (!unchangedLive) renderShare();
   } catch { if (request === shareRequest && action === shareAction && context === shareContext && selectedProject === projectId && selectedInstance === instanceId && !shareBusy && shareState.status !== "starting" && !shareLocalFailure) { shareState = { status: "failed", origin: "", generation: 0, reason: "" }; shareGuard = undefined; renderShare(); } }
 }
@@ -1923,11 +1923,7 @@ function renderAddView() {
   document.querySelector<HTMLElement>("#clone-progress")!.hidden = cloneCancel.hidden = !cloning;
   document.querySelector<HTMLElement>("#clone-recovery")!.hidden = !recovering;
   document.querySelector<HTMLElement>("#clone-review")!.hidden = !reviewing;
-  document.querySelector<HTMLElement>("#detected-setup")!.hidden = !local && !reviewing;
-  document.querySelector<HTMLElement>("#setup-placeholder")!.hidden = !!draft;
-  document.querySelector<HTMLElement>("#setup-instruction")!.textContent = instance
-    ? "Choose a folder to detect runnable instances."
-    : "Choose a folder or clone a repository to detect runnable instances.";
+  document.querySelector<HTMLElement>("#detected-setup")!.hidden = !draft || (!local && !reviewing);
   document.querySelector<HTMLElement>("#setup-heading")!.hidden = !draft;
   const setupDescription = document.querySelector<HTMLElement>("#setup-description")!;
   setupDescription.hidden = reviewing;

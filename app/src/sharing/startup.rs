@@ -69,7 +69,7 @@ impl StartupOutput {
                 Announcement::WaitingForUrl | Announcement::WaitingForClosingBorder(_)
             ) {
                 let url = body
-                    .and_then(|body| super::public_preview_url(body).ok())
+                    .and_then(|body| super::quick_preview_url(body).ok())
                     .ok_or(StartupError::InvalidAnnouncement)?;
                 if matches!(self.announcement, Announcement::WaitingForClosingBorder(_)) {
                     return Err(StartupError::DuplicateAnnouncement);

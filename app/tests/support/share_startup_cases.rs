@@ -21,6 +21,25 @@ fn returns_url_once_after_announcement_and_registration() {
 }
 
 #[test]
+fn rejects_tunnelmole_domain_from_quick_announcement() {
+    let mut output = StartupOutput::default();
+    assert_eq!(output.observe(HEADING), Ok(None));
+    let candidate = b"2026-12-13T01:00:00Z INF |  https://preview.tunnelmole.net     |";
+    assert_eq!(
+        output.observe(candidate),
+        Err(StartupError::InvalidAnnouncement)
+    );
+    assert_eq!(
+        output.observe(BORDER),
+        Err(StartupError::InvalidAnnouncement)
+    );
+    assert_eq!(
+        output.observe(REGISTRATION),
+        Err(StartupError::InvalidAnnouncement)
+    );
+}
+
+#[test]
 fn accepts_terminal_cr_when_registration_arrives_first() {
     let mut output = StartupOutput::default();
     let with_cr = |line: &[u8]| [line, b"\r"].concat();
