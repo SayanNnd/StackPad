@@ -94,7 +94,7 @@ Let an instance wait for another to be ready (a port accepting connections, a lo
 Make stack definitions declarative (a rules file mapping marker files to commands and defaults) so new stacks and community contributions don't require core changes. First batch only; the long tail is in the deferred section. Builds on Phase 12B.
 
 - **Package managers and JS fallback:** extend existing npm, pnpm, Yarn, and `bun.lockb` detection to `bun.lock`. Resolve package managers at the workspace root and handle conflicting declarations and lockfiles deterministically. Use manager-appropriate commands for scripts that exist. For otherwise unrecognized JS projects, try `dev`, `start:dev`, `develop`, then `start`.
-- **First JS/TS framework:** Next.js, detected from manifest dependencies and config files. Prefer project scripts and locally installed tools; don't download a runner during detection.
+- **First JS/TS framework:** Next.js, detected from manifest dependencies and config files. When both `dev` and `start` are present and run `next dev` and `next start`, suggest `dev` for local development. Fall back to `start` when no usable development script exists and leave explicitly saved commands unchanged. Use the project's package manager and locally installed tools; don't download a runner during detection.
 - **Monorepos:** Turborepo, Nx, and npm, Yarn, and pnpm workspaces. Use declared workspace packages and configured tasks to suggest either a root orchestration command or independently runnable apps. Avoid starting the same app both ways.
 - **First web backends:** Django and FastAPI. Keep ambiguous entry points editable.
 - **Open questions:** rules file format and location; precedence between built-in detectors and rules; user-editable overrides.
@@ -103,6 +103,10 @@ Make stack definitions declarative (a rules file mapping marker files to command
 
 Detect `compose.yaml`, `compose.yml`, and `docker-compose.yml`; use tracked inputs to decide when to rerun setup. Check that Docker is installed, then that its engine is running. If needed, ask the user to open Docker Desktop and poll for readiness with a timeout and cancel option. On first run, show images and ports and ask for consent. Run `docker compose up -d --wait` before app instances, show services as instance rows with logs, and never run `down -v` automatically.
 
+- **Project startup:** On each Run of a configured project, bring up or reuse its Compose services and wait for readiness before starting dependent host instances. If Compose fails, show the failing service or setup step and leave dependent instances stopped. Treat successful one-shot steps such as migrations as complete.
+- **Browser links and duplicate detection:** Use resolved host ports for **Open in browser**, including environment-driven mappings such as `3001:3000`. Propose the Compose-managed frontend instead of a duplicate host `npm` instance when both describe the same app. Keep host launch opt-in and let users pass a host-reachable API URL through instance settings when the project supports it.
+- **Supporting services:** Show the API, database, mail catcher, and other Compose services with status and logs. Link browser-accessible services such as Mailpit at their published host URLs; services without published ports stay internal.
+- **Acceptance check:** With port `3000` occupied, run a Compose stack like IIITG_Solve with its frontend published on `3001`. Verify StackPad opens the Compose frontend, starts no duplicate host frontend, and a synthetic student's sign-in code arrives in the Mailpit UI and works on the same frontend origin.
 - **Open questions:** whether closing StackPad stops containers; how to report port conflicts; whether to offer a post-health command such as migrations.
 
 ### 7. Native Apps panel for compiled applications (provisional; conditional)
